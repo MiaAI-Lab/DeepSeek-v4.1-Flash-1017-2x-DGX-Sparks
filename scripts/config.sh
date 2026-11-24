@@ -131,7 +131,10 @@ CONTEXT="${CONTEXT:-1048576}"
 POOL="${POOL:-}"
 PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams, TF_DS_STREAMS; the family measured 4)
 ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
-MAX_TOKENS="${MAX_TOKENS:-8192}"      # a reply's budget when a request sets none
+MAX_TOKENS="${MAX_TOKENS:-16384}"     # a reply's budget when a request sets none. Must stay above
+                                      # Hermes' 10k summary ceiling: the compressor sends no max_tokens
+                                      # on purpose, so this default IS its wire cap. Bound aux runaway at
+                                      # the aux caller (auxiliary.*.max_tokens), not here.
 THINKING="${THINKING:-1}"              # think first unless a request turns it off
 # The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)
 REASONING_EFFORT="${REASONING_EFFORT:-}"
