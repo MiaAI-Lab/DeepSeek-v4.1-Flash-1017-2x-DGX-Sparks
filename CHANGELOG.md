@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `zig/patches/0069-dsv41-recurrent-loop.patch` (`TF_DS_LOOP=2`, `TF_DS_LOOP_DIR`, `TF_DS_LOOP_CD_OMEGA`, off by default):
+  opt-in support for Jason Titus's 35M-parameter recurrent-depth loop adapter (`R5-A@300` / `R4-B'@200`,
+  `jasontitus/dsv41-loop-eval`) + `LoopCD-Hidden` before coda L36, looping middle layers `L24..35` twice with isolated
+  per-pass 144-row SWA rings while keeping full 1M context (`CONTEXT=1048576`), CUDA graphs (`GRAPHS=1`), and lossless
+  DSpark drafting (`DRAFTS=1`). Unset or `1`: bit-exact stock. On a 2× DGX Spark pair (`EXL3 EAQ v1 2.9-bpw`, 1M ctx,
+  `R5-A@300`, `TF_DS_LOOP=2 TF_DS_LOOP_CD_OMEGA=0.15`), LiveCodeBench v6 `all33` climbs **26/33 (78.8%) → 29/33 (87.9%)**
+  strict (**30/33 = 90.9%** lenient, `−6.9%` mean tokens, `1.22×` total wall, `56.83%` DSpark accept, `+0.5–0.8 GiB/rank`,
+  `0` memguard kills), and `r13` hardest jumps **8/13 (61.5%) → 12/13 (92.3%, 0 regressions, 0 cap hits, −15.6% tokens)**.
+  By **Mike ([Mikehutu](https://github.com/Mikehutu))** adapting **Jason Titus ([jasontitus](https://github.com/jasontitus))**.
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with

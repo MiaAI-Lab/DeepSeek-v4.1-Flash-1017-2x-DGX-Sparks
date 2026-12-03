@@ -66,6 +66,12 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   **[making](https://github.com/making)** in
   [issue #40](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/issues/40) there; ported to
   this engine by **Hector Isaza** ([hecisaza](https://github.com/hecisaza)).
+- **`zig/patches/0069-dsv41-recurrent-loop.patch`** (`TF_DS_LOOP`, `TF_DS_LOOP_DIR`, `TF_DS_LOOP_CD_OMEGA`, off by
+  default): the recurrent-depth loop adapter (`R5-A@300` / `R4-B'@200`), `LoopCD-Hidden` spec, and LiveCodeBench v6
+  evaluation harness were authored by **Jason Titus** ([jasontitus](https://github.com/jasontitus)) in
+  [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval); ported into TensorFold's Zig/CUDA
+  engine and calibrated (`ω=0.15`) for EXL3 2.9-bpw at 1M context on 2× DGX Spark by **Mike**
+  ([Mikehutu](https://github.com/Mikehutu)).
 - **`tools/claims/0046-server-get-delete-body-discard.sh`** (checks that patch on a running server) was written by **Hector Isaza**
   ([hecisaza](https://github.com/hecisaza)) with the verify step of [inference-agent-kit](https://github.com/hecisaza/inference-agent-kit), in
   [hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold](https://github.com/hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold)

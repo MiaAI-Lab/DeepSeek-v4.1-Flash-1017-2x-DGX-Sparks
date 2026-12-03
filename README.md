@@ -113,6 +113,22 @@ Extra arguments to `./start.sh` go to rank 0's `tensorfold-native serve` after t
 `TENSORFOLD_TOOL_STREAM=hold` makes a stream with tools send its tool calls whole when the reply ends instead of as they
 decode (`live`, the default; `zig/patches/README.md`, `0065`).
 
+### Opt-in recurrent-depth loop (`TF_DS_LOOP=2`)
+
+Off by default (`TF_DS_LOOP=1` runs bit-exact stock). To enable **Jason Titus's** 35M-parameter `R5-A@300` recurrent-depth
+loop adapter (`jasontitus/dsv41-loop-eval`) at full 1M context with CUDA graphs and lossless DSpark intact:
+
+1. Download the `r5a-000300` adapter directory into your Hugging Face cache on both Sparks (`~/.cache/huggingface/dsv41-loop-adapters/r5a-000300/`, mapped to `/hf/...` inside the container).
+2. Export in your environment or `scripts/local.sh`:
+   ```bash
+   export TF_DS_LOOP=2
+   export TF_DS_LOOP_DIR=/hf/dsv41-loop-adapters/r5a-000300
+   export TF_DS_LOOP_CD_OMEGA=0.15   # calibrated for EXL3 2.9-bpw quantization
+   ```
+   On LiveCodeBench v6 (`all33`, 32K cap, `effort=high`) at 1M context, this raises Pass@1 from **26/33 (78.8%) → 29/33 (87.9%)**
+   strict (**30/33 = 90.9%** lenient) and **8/13 (61.5%) → 12/13 (92.3%, 0 regressions)** on the 13 hardest problems (`r13`), at
+   `~38.7 tok/s` single-stream (`1.22×` total suite wall-clock vs stock `63.6 tok/s`, `+0.5–0.8 GiB/rank` steady RAM).
+
 ## Documentation
 
 - [Requirements](docs/requirements.md): hardware, link, ssh, disk, NFS and what gets downloaded
