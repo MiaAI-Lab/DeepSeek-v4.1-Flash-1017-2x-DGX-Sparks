@@ -100,6 +100,12 @@
   unset or `0` leaves the existing behavior unchanged. Detector bytes retained; offline launcher coverage added.
   By **Pedro Gomes ([otherview](https://github.com/otherview))**, [pull request
   #138](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/138).
+- `zig/patches/0087-spill-expiry-memory-floor.patch` (`SPILL_TTL_H`, `SPILL_MEM_FLOOR_GIB`, both default off):
+  optional creation-age expiry drops durable points older than the TTL when the store is next used, and an
+  admission floor refuses new durable reads/writes when `MemAvailable` is below the floor plus the staging
+  reserve. Existing operations finish; an unreadable `MemAvailable` fails closed. By **Pedro Gomes
+  ([otherview](https://github.com/otherview))**, [pull request
+  #139](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/139).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with

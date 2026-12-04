@@ -29,3 +29,6 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 
 # Optional long verbatim reasoning-loop guard (reasoning history is retained).
 # LOOP_GUARD=1
+# Optional spill-v2 protections, effective only with SPILL_GIB > 0; both default off.
+# SPILL_TTL_H=24
+# SPILL_MEM_FLOOR_GIB=3.5
