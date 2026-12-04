@@ -94,6 +94,12 @@
   **Nguyen Phan ([NguyenPhan2810](https://github.com/NguyenPhan2810))**, [pull request
   #137](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/137).
 
+- `zig/patches/0086-long-loop-guard.patch` (`LOOP_GUARD`, default off): ports the long verbatim reasoning-loop
+  detector from ashhart/TensorFold `e9ba70f` and the allocation-safety follow-up `0ce409c`, adapted to the pinned
+  TP2 stream lifecycle. `LOOP_GUARD=1` (or `start.sh --loop-guard`) reserves a stop for a long verbatim cycle;
+  unset or `0` leaves the existing behavior unchanged. Detector bytes retained; offline launcher coverage added.
+  By **Pedro Gomes ([otherview](https://github.com/otherview))**, [pull request
+  #138](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/138).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
