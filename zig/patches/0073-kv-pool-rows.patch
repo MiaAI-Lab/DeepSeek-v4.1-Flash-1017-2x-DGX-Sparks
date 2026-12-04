@@ -10,23 +10,11 @@ family-neutral), read on the engine thread at each noteLive and published for st
 /metrics: kv_pool_rows, kv_pool_live, kv_pool_kept, kv_pool_free, kv_pool_streams; the status carries
 the same numbers under pool. A backend that publishes no pool shows nothing, as before.
 ---
- zig/src/core/engine_api.zig       |  6 ++++
- zig/src/core/lane_host.zig        | 11 +++++++
- zig/src/core/lanes/lanes.zig      |  1 +
- zig/src/core/lanes/pool.zig       | 25 ++++++++++++++++
- zig/src/families/dsv41/lanes.zig  | 50 +++++++++++++++++++++++++++++++
- zig/src/families/dsv41/native.zig |  6 +++-
- zig/src/families/dsv41/parts.zig  |  2 +-
- zig/src/native/cuda.zig           |  3 ++
- zig/src/server/metrics.zig        | 35 ++++++++++++++++++++++
- 9 files changed, 137 insertions(+), 2 deletions(-)
- create mode 100644 zig/src/core/lanes/pool.zig
-
 diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
-index 0bd41ab..fb74b89 100644
+index 8c7af98..19b9ebd 100644
 --- a/zig/src/core/engine_api.zig
 +++ b/zig/src/core/engine_api.zig
-@@ -355,6 +355,9 @@ pub const Status = struct {
+@@ -374,6 +374,9 @@ pub const Status = struct {
      cache: ?CacheStats = null,
      /// KV ownership's counters and parts (a backend that shards its pool over the ranks: dsv41's TF_DS_KV_SHARD).
      kv_parts: ?KvParts = null,
@@ -36,7 +24,7 @@ index 0bd41ab..fb74b89 100644
      /// The rank pair's robustness counters and state (a backend with a broken-pair policy, or the prompt cache's
      /// disk tier); null otherwise (no /health or /metrics output).
      pair: ?PairStatus = null,
-@@ -396,6 +399,9 @@ pub const PairStatus = struct {
+@@ -415,6 +418,9 @@ pub const PairStatus = struct {
  /// A backend's KV-ownership counters and every part's rows (lanes.kv_parts).
  pub const KvParts = lanes.kv_parts.Stats;
  
@@ -47,7 +35,7 @@ index 0bd41ab..fb74b89 100644
  
  pub const Engine = struct {
 diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
-index 5245739..220f658 100644
+index ace0248..6d128d1 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
 @@ -91,6 +91,10 @@ pub const LaneHost = struct {
@@ -61,7 +49,7 @@ index 5245739..220f658 100644
      // -- a broken rank pair (the backend's policy, set before start; null: off, nothing below runs) ---------------
      pair: ?PairPolicy = null,
      pair_state: std.atomic.Value(u8) = .init(0), // 0 whole, 1 a cause being recorded, 2 broken (why/drain/since set)
-@@ -416,6 +420,7 @@ pub const LaneHost = struct {
+@@ -419,6 +423,7 @@ pub const LaneHost = struct {
              .generation_tokens = h.live_generated,
              .cache = h.tele,
              .kv_parts = h.kv_tele,
@@ -69,7 +57,7 @@ index 5245739..220f658 100644
              .pair = h.pairStatus(now),
          };
      }
-@@ -937,6 +942,11 @@ pub const LaneHost = struct {
+@@ -961,6 +966,11 @@ pub const LaneHost = struct {
              parts = .{};
              src.read(src.ctx, &parts.?);
          }
@@ -81,7 +69,7 @@ index 5245739..220f658 100644
          h.lock();
          defer h.unlock();
          h.live_tokens.clearRetainingCapacity();
-@@ -947,6 +957,7 @@ pub const LaneHost = struct {
+@@ -971,6 +981,7 @@ pub const LaneHost = struct {
          };
          if (tele) |t| h.tele = t;
          if (parts) |p| h.kv_tele = p;
@@ -90,11 +78,11 @@ index 5245739..220f658 100644
  
      /// The filling job's next piece, when its turn has come; its first tokens once its prompt pass ends.
 diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
-index f07d04e..afc6263 100644
+index 6c359f8..50ce6f4 100644
 --- a/zig/src/core/lanes/lanes.zig
 +++ b/zig/src/core/lanes/lanes.zig
-@@ -21,6 +21,7 @@ pub const trail = @import("trail.zig");
- pub const engine = @import("engine.zig");
+@@ -23,6 +23,7 @@ pub const structure = @import("structure.zig");
+ pub const grammar = @import("grammar");
  pub const fake = @import("fake.zig");
  pub const kv_parts = @import("kv_parts.zig");
 +pub const pool = @import("pool.zig");
@@ -133,10 +121,10 @@ index 0000000..7facbec
 +    try std.testing.expectEqual(s.rows, s.live + s.kept + s.free);
 +}
 diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
-index 40006aa..ebdecc7 100644
+index 191bbb1..822c083 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
-@@ -473,6 +473,8 @@ pub const Lanes = struct {
+@@ -475,6 +475,8 @@ pub const Lanes = struct {
      kv: ?*kv_lanes.Kv = null, // TF_DS_KV_SHARD: the parts' planner (startKv, at open; null: the switch off)
      kv_stats: lanes.kv_parts.Stats = .{}, // the last parts' stats kvPartsFn built (the engine loop reads them every
      kv_stats_at: u64 = 0, //   iteration: rebuilt at most each kv_stats_ns, Model.now; 0: never built)
@@ -145,7 +133,7 @@ index 40006aa..ebdecc7 100644
      /// The pair's one rank_wire Leader (native.openPair: agreed with rank_identity's full fingerprint before anything
      /// spill- or shard-related crosses), shared by the spill tier and the KV parts; owned here (null: neither is on).
      rw: ?*rank_wire.Leader = null,
-@@ -769,6 +771,54 @@ pub const Lanes = struct {
+@@ -772,6 +774,54 @@ pub const Lanes = struct {
          self.kv_stats = out.*;
      }
  
@@ -201,7 +189,7 @@ index 40006aa..ebdecc7 100644
      const kv_stats_ns: u64 = 250 * std.time.ns_per_ms;
  
 diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
-index 51644e4..2e80036 100644
+index be7eac4..c799949 100644
 --- a/zig/src/families/dsv41/native.zig
 +++ b/zig/src/families/dsv41/native.zig
 @@ -130,6 +130,8 @@ pub const Loaded = struct {
@@ -213,7 +201,7 @@ index 51644e4..2e80036 100644
      /// The broken-pair policy's hooks (TF_DS_PAIR_BROKEN, exit by default; null: degrade). `ctx` is `ctx`.
      pair: ?Pair = null,
      /// Whether the model's stream is free of a CUDA graph capture (the lane host's service fence), with `ctx`.
-@@ -280,9 +282,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+@@ -282,9 +284,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
          tier = st.lanes.spill.?.tier();
      }
      const kv_parts: ?lanes.kv_parts.Source = if (st.m.kvs != null) .{ .ctx = &st.lanes, .read = L.kvPartsFn } else null;
@@ -240,7 +228,7 @@ index c0c5eb2..6c21afd 100644
          fn f(_: void, a: [2]usize, b: [2]usize) bool {
              return a[0] < b[0];
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
-index ecf4247..917a49a 100644
+index 0ca7003..8e01aa1 100644
 --- a/zig/src/native/cuda.zig
 +++ b/zig/src/native/cuda.zig
 @@ -162,6 +162,7 @@ const Host = struct {
@@ -259,7 +247,7 @@ index ecf4247..917a49a 100644
          if (h.spill) |sp| h.host.configure(sp); // (after the cache and its tier: Spill.unbound sees Status.cache)
          h.host.pair = h.pair;
          h.host.quiet = h.quiet;
-@@ -436,6 +438,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+@@ -442,6 +444,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
      });
      errdefer gpa.free(h.startup);
      if (@hasField(@TypeOf(loaded), "kv_parts")) h.kv_parts = loaded.kv_parts;
@@ -324,6 +312,3 @@ index 064410b..89bd644 100644
 +        "tensorfold:kv_pool_streams 2\n",
 +    }) |line| try std.testing.expect(std.mem.indexOf(u8, body, line) != null);
 +}
--- 
-2.43.0
-
