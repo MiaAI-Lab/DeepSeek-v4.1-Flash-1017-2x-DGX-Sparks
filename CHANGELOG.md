@@ -36,6 +36,12 @@
   test in `round.zig` and `tf-cuda-test capture-fork` on the GPU; not yet run on a pair in this exact form. By
   **ldenaeyer ([ldenaeyer](https://github.com/ldenaeyer))**, [pull request
   #119](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/119).
+- `zig/patches/0069-dsv41-cache-usable-without-spill.patch` (always on): with the spill tier off, the prompt cache
+  passed over a stale kept state only when the family supplied `usable`; `dsv41` set it only under `SPILL_GIB`, so a
+  stale longer state shadowed a usable shorter one and the turn prefilled from 0. The family now wires `usable`
+  regardless of tier, and keeping a state the family let go replaces the dead copy instead of refreshing it. Same
+  bits; two `prompt_cache_test` cases. By **pr0b3r7 ([pr0b3r7](https://github.com/pr0b3r7))**, [pull request
+  #134](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/134).
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
