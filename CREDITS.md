@@ -67,6 +67,7 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   [issue #40](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/issues/40) there; ported to
   this engine by **Hector Isaza** ([hecisaza](https://github.com/hecisaza)).
 - **`zig/patches/0091-prefill-slice.patch`** (`TF_DS_PREFILL_SLICE`, the layer-sliced prompt prefill) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #107](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/107), ported from his own engine line onto the pinned engine.
+- **`zig/patches/0092-expert-prune-cap.patch`** (`TF_DS_T13_EXPERT_PRUNE`, `TF_DS_T13_EXPERT_CAP` and `TF_DS_T15_PLACE_BOUND`; the default rule behind `TF_DS_T13_EXPERT_PRUNE=1`, p85k, is [Jay Leaton](https://github.com/jayleaton)'s rule) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #108](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/108), ported from his own engine line onto the pinned engine.
 - **`tools/claims/0046-server-get-delete-body-discard.sh`** (checks that patch on a running server) was written by **Hector Isaza**
   ([hecisaza](https://github.com/hecisaza)) with the verify step of [inference-agent-kit](https://github.com/hecisaza/inference-agent-kit), in
   [hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold](https://github.com/hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold)
