@@ -100,8 +100,9 @@ image_hash() {
     echo "$TF_REPO $TF_REF $INPUTS_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
-TAG_BASE="exl3-tp2"             # the image tag's prefix: <TAG_BASE>-<image hash>
+TAG_BASE="exl3-tp2-loop"        # the image tag's prefix: <TAG_BASE>-<image hash>
 IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
+PULL="${PULL:-0}"               # local build by default for the looped patch stack (PULL=1 pulls GHCR_IMAGE first)
 # A published image of these pins, if any (scripts/publish-image.sh pushes it; the registry handling is the GLM-5.3-Flash
 # recipe's): prepare.sh pulls $GHCR_IMAGE:<TAG_BASE>-<hash>, or, when IMAGE_TAG names that tag and IMAGE_DIGEST is set,
 # the pinned digest (a tag can be moved, a digest cannot), and builds locally when there is none. None is published yet.
@@ -131,7 +132,7 @@ CONTEXT="${CONTEXT:-1048576}"
 POOL="${POOL:-}"
 PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams, TF_DS_STREAMS; the family measured 4)
 ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
-MAX_TOKENS="${MAX_TOKENS:-32768}"      # a reply's budget when a request sets none
+MAX_TOKENS="${MAX_TOKENS:-65536}"      # a reply's budget when a request sets none (64K uncapped reasoning default)
 THINKING="${THINKING:-1}"              # think first unless a request turns it off
 # The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)
 REASONING_EFFORT="${REASONING_EFFORT:-}"
@@ -181,6 +182,11 @@ DATA_SUB="tensorfold-dsv41/${MODEL_REVISION:0:8}"
 [[ "$ABLIT" != 1 ]] || DATA_SUB+="-ablit-${ABLIT_REVISION:0:8}"
 DATA_DIR="$HF_CACHE/$DATA_SUB"
 KIT_SUB="tensorfold-dsv41/kit-${KIT_REF:0:8}"
+# Recurrent-depth loop adapters (Jason Titus's R5-A@300 and v4.1@60 checkpoints; ~140 MB each, staged under HF_CACHE
+# so rank 1 reads them over the existing read-only NFS volume).
+LOOP_ADAPTER_ID="${LOOP_ADAPTER_ID:-sliderforthewin/Looped-DeepSeek-V4.1-Flash}"
+LOOP_ADAPTER_REVISION="${LOOP_ADAPTER_REVISION:-d5e365f06811171207f852a415678db3db4d2b28}"
+LOOP_ADAPTERS_SUB="${LOOP_ADAPTERS_SUB:-dsv41-loop-adapters}"
 # The worker reads this Spark's HF_CACHE over NFS (the recipe's only mode: one copy of the 196 GiB checkpoint, here): a
 # read-only docker volume NFS_VOLUME on the worker that prepare.sh creates (no sudo there). This Spark must export
 # NFS_PATH (default: HF_CACHE; "/" for an NFSv4 export with fsid=0) to the worker's address on its link. NFS_SERVER: the
@@ -246,6 +252,7 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 # KV_SHARD_DECODE; it builds on POOL above): defaults, checks and their mapping to the engine's flags and variables in
 # scripts/port.sh (docs/PORT-RECIPE.md).
 source "$_cfg_root/scripts/port.sh"
+source "$_cfg_root/scripts/loop.sh"
 
 # Colours only on a terminal.
 _c() { [[ -t "$1" ]] && printf '\033[%sm' "$2" || true; }
@@ -294,7 +301,8 @@ prepared_state() {
   f=("model=$MODEL_ID@$(snapshot_rev)" "engram=$ENGRAM_ID@$(engram_rev)" "image=$(image_ident "$IMAGE")" "kit=$KIT_REF"
      "w=$(worker_host 1)" "wengram=$WORKER_ENGRAM_DIR" "wcache=$WORKER_CACHE_DIR" "ablit=$ABLIT"
      "overlay=$( [[ "$ABLIT" == 1 ]] && echo "$ABLIT_ID@$ABLIT_REVISION+stock-dtypes" || echo none)"
-     "hf=$HF_CACHE" "nfs_path=$NFS_PATH" "nfs_volume=$NFS_VOLUME" "template=$tpl")
+     "hf=$HF_CACHE" "nfs_path=$NFS_PATH" "nfs_volume=$NFS_VOLUME" "template=$tpl"
+     "loop_adapters=$LOOP_ADAPTER_ID@$LOOP_ADAPTER_REVISION")
   for i in 2 3; do [[ -z "$(worker_host "$i")" ]] || f+=("w$i=$(worker_host "$i")"); done
   for i in 1 2 3; do f+=("nfs$i=$(wval NFS_SERVER "$i")"); done
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)   # (a subshell: the caller's locale is left as it was)

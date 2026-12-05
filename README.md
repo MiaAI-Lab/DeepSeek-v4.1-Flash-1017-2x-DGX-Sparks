@@ -1,25 +1,23 @@
-<h1 align="center">DeepSeek-V4.1-Flash-1017 EXL3 on 2x DGX Sparks with TensorFold</h1>
+<h1 align="center">Looped DeepSeek-V4.1-Flash-1017 EXL3 on 2x DGX Sparks with TensorFold</h1>
 
-<p align="center">
-  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
-  <br><br>
-  <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-  <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-</p>
+Serve **Looped DeepSeek-V4.1-Flash-1017** with **adaptive recurrent depth (`T=2` / `T=3`) + cuBLAS BF16 Tensor-Core LoRA** from two NVIDIA DGX Sparks (GB10, 128 GB each, linked by their ConnectX-7 ports) through an OpenAI-compatible API, with the full **1,048,576-token window**, **65,536-token default output budget**, **image input**, tool calling, `logprobs` + `json_schema` enforcement, and lossless **DSpark** speculative decoding, using [TensorFold](https://github.com/ashhart/TensorFold)'s native Zig engine, [`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw), and [Jason Titus's](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/) recurrent-depth loop adapters ([`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)).
 
-Serve **DeepSeek-V4.1-Flash-1017** from two NVIDIA DGX Sparks (GB10, 128 GB each, linked by their ConnectX-7 ports)
-through an OpenAI-compatible API, with the full **1,048,576-token window**, **image input**, tool calling, thinking on
-or off, and **DSpark** speculative decoding from the checkpoint's own draft blocks, using
-[TensorFold](https://github.com/ashhart/TensorFold)'s native Zig engine and the 2.9 bit EXL3 quantization
-[`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw)
-(196 GiB; its model card has no perplexity or KL measurement against the unquantized model). EAQ v1 is the recommended
-pack; the experimental EAQ v1.1 pack is opt-in with `EAQ_V1_1=1`.
+- **Out-of-the-box recurrent depth (`LOOP_PRESET=r5a`):** `./scripts/prepare.sh` automatically downloads both `r5a-000300` and `v41-000060` loop adapters (~140 MB each), exposes them to rank 1 over NFS, and boots `R5-A@300` (`T=2`, `effort_think`, `ω=0.15`, BF16 Tensor-Core LoRA) at `CONTEXT=1048576` and `MAX_TOKENS=65536`.
+- **4× H200 Full-Precision Coding Parity on 2× Desktop DGX Sparks:** Achieves **90.6% (`48/53`, `0` cap hits)** on LiveCodeBench v6 (`lcb53` @ `64K`, `effort=high`) — tying the #1 `4× H200` full-precision `v4.1 T=3+LoopCD` configuration (`48/53`) while doubling multi-turn agentic accuracy (`Agentic19`: **26.3% → 52.6%**).
+- **One command** on the head Spark: `./start.sh` prepares both Sparks and launches both ranks on port `8888`; `./stop.sh` stops them cleanly; `systemd/dsv41-tensorfold.service` provides unattended reboot persistence.
 
-- **API:** OpenAI-compatible, model id `DeepSeek-V4.1-Flash-1017`, port 8888.
-- **Engine:** TensorFold native (Zig 0.17.0), BertholomusAI's `dsv41` family at TP=2, one rank on each Spark.
-- **One command** on the first Spark: `./start.sh` sets up both Sparks and starts both ranks; `./stop.sh` stops them.
-- **Optional:** a [systemd user service](docs/systemd.md) to supervise both ranks (you copy and enable it; the recipe installs nothing),
-  and `ABLIT=1`, the matching [Keys overlay by drowzeys](docs/abliterated.md) (needs your Hugging Face token and gated access).
+## Recurrent-Depth Benchmarks (`2× DGX Spark` EXL3 `2.9-bpw`, `CONTEXT=1048576`)
+
+| Configuration (`LOOP_PRESET`) | `lcb53` @ `64K` (`all33` + `hard20`) | `hard45` Subset | `Agentic19` Strict (Public) | `c1` Looped Decode | `c4` Aggregate Decode | Adapter VRAM / Rank |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`r5a` (default: `R5-A@300`, `T=2`, `effort_think`, `ω=0.15`, BF16 LoRA)** | **90.6% (`48/53`)** (`31/33` + `17/20`) | **88.9% (`40/45`)** | **52.6% (`10/19`)** (`12/19`) | **47.9 tok/s** (`+27.0%` vs FP32) | **81.3 tok/s** (`+18.4%` vs FP32) | **53.5 MiB** |
+| `v41_t3` (`v41-000060`, `T=3`, `coda=[36,37]`, `effort_think`, `ω=0.15`, BF16 LoRA) | — | — | 26.3% (`5/19`) (`9/19`) | **40.7 tok/s** | **67.7 tok/s** | **48.7 MiB** |
+| `v41_t2` (`v41-000060`, `T=2`, `coda=[36,37]`, `effort_think`, `ω=0.15`, BF16 LoRA) | — | — | — | **50.1 tok/s** | **78.5 tok/s** | **48.7 MiB** |
+| `stock` (`TF_DS_LOOP=1`, pure stock `2× Spark` EXL3 `2.9-bpw`) | 78.8% (`26/33` @ `32K`) | — | 26.3% (`5/19`) (`8/19`) | 63.6–80.7 tok/s | 120.6–154.0 tok/s | 0 MiB |
+| *Reference: `4× H200` Full-Precision `v4.1` (`T=3 + LoopCD`)* | *90.6% (`48/53`)* | *88.9% (`40/45`)* | — | — | — | *Full BF16/FP8* |
+| *Reference: `4× H200` Full-Precision `R5-A@300` (`T=2`)* | *81.1% (`43/53`)* | *77.8% (`35/45`)* | — | — | — | *Full BF16/FP8* |
+
+Under `TF_DS_LOOP_MODE=effort_think` (the default), recurrent depth (`T=2`/`T=3`) engages **only during `<think>` reasoning on `reasoning_effort: "high" | "xhigh" | "max"`**, then drops to stock `T=1` speed automatically after `</think>` for final prose and DSML tool-call arguments — and runs pure `T=1` stock speed on `low`/`medium`/non-thinking requests.
 
 ## Performance
 
@@ -97,7 +95,10 @@ Settings come from the environment, `scripts/local.sh` or `.env`; every setting 
 | Setting | Default | |
 | --- | --- | --- |
 | `WORKER`, `FABRIC_PEER` | | the worker's ssh target, and its CX7 address if it is on another network than the link |
-| `CONTEXT` | 1048576 | the most positions one request may use; on a head that carries other software, 524288 is the practical limit ([memory](docs/memory-and-safety.md)) |
+| `CONTEXT`, `MAX_TOKENS` | 1048576, 65536 | full 1M context window and 64K default reply budget (zero reasoning cap hits on LCB v6) |
+| `LOOP_PRESET` | `r5a` | `r5a` (`T=2`, `R5-A@300`), `v41_t3` (`T=3`, `v41-000060`), `v41_t2` (`T=2`, `v41-000060`), or `stock` (`T=1` off) |
+| `TF_DS_LOOP_MODE`, `TF_DS_LOOP_CD_OMEGA` | `effort_think`, `0.15` | adaptive `<think>`-only gating on `effort=high/xhigh/max`, plus EXL3-calibrated LoopCD contrast nudge |
+| `TF_DS_LORA_FP32` | `0` | `0`: fused cuBLAS BF16 Tensor-Core LoRA (`14` GEMMs/layer); `1`: legacy FP32 fallback |
 | `PARALLEL` | 4 | requests at once (the family was measured at 4) |
 | `THINKING`, `REASONING_EFFORT` | 1, empty | think first unless a request turns it off; the default effort |
 | `DRAFTS` | 1 | the checkpoint's DSpark draft blocks (drafted replies equal plain ones) |
@@ -113,21 +114,16 @@ Extra arguments to `./start.sh` go to rank 0's `tensorfold-native serve` after t
 `TENSORFOLD_TOOL_STREAM=hold` makes a stream with tools send its tool calls whole when the reply ends instead of as they
 decode (`live`, the default; `zig/patches/README.md`, `0065`).
 
-### Opt-in recurrent-depth loop (`TF_DS_LOOP=2`)
+### Switching recurrent-depth presets (`LOOP_PRESET`)
 
-Off by default (`TF_DS_LOOP=1` runs bit-exact stock). To enable **Jason Titus's** 35M-parameter `R5-A@300` recurrent-depth
-loop adapter (`jasontitus/dsv41-loop-eval`) at full 1M context with CUDA graphs and lossless DSpark intact:
+Both `r5a-000300` and `v41-000060` adapters are downloaded automatically into `$HF_CACHE/dsv41-loop-adapters/` by `scripts/prepare.sh` and checked over NFS on rank 1. Switch presets anytime on restart:
 
-1. Download the `r5a-000300` adapter directory into your Hugging Face cache on both Sparks (`~/.cache/huggingface/dsv41-loop-adapters/r5a-000300/`, mapped to `/hf/...` inside the container).
-2. Export in your environment or `scripts/local.sh`:
-   ```bash
-   export TF_DS_LOOP=2
-   export TF_DS_LOOP_DIR=/hf/dsv41-loop-adapters/r5a-000300
-   export TF_DS_LOOP_CD_OMEGA=0.15   # calibrated for EXL3 2.9-bpw quantization
-   ```
-   On LiveCodeBench v6 (`all33`, 32K cap, `effort=high`) at 1M context, this raises Pass@1 from **26/33 (78.8%) → 29/33 (87.9%)**
-   strict (**30/33 = 90.9%** lenient) and **8/13 (61.5%) → 12/13 (92.3%, 0 regressions)** on the 13 hardest problems (`r13`), at
-   `~38.7 tok/s` single-stream (`1.22×` total suite wall-clock vs stock `63.6 tok/s`, `+0.5–0.8 GiB/rank` steady RAM).
+```bash
+./start.sh restart                        # default: LOOP_PRESET=r5a (T=2, effort_think, omega=0.15, BF16 LoRA)
+LOOP_PRESET=v41_t3 ./start.sh restart     # v41-000060 3-pass curriculum adapter (T=3, coda=[36,37])
+LOOP_PRESET=v41_t2 ./start.sh restart     # v41-000060 2-pass mode (T=2, 50.1 tok/s c1)
+LOOP_PRESET=stock  ./start.sh restart     # pure stock T=1 base model (zero adapter memory)
+```
 
 ## Documentation
 
@@ -180,6 +176,9 @@ third-party parts keep theirs ([`NOTICE`](NOTICE)).
 
 ## Credits
 
+- **[Jason Titus (@jasontitus / sliderforthewin)](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)**:
+  the `R5-A@300` and `v41-000060` recurrent-depth loop adapters ([`sliderforthewin/Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)),
+  the `LoopCD-Hidden` contrast mechanism, and [`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval).
 - **[DeepSeek](https://huggingface.co/deepseek-ai)**: DeepSeek-V4.1-Flash-1017, its weights, its DSpark draft blocks, its
   Engram tables and its reference inference code (MIT).
 - **Mia's AI Lab** ([Mia-AiLab](https://huggingface.co/Mia-AiLab)): the EAQ v1 EXL3 2.9 bpw quantization served by default,

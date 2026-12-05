@@ -5,6 +5,12 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # HF_CACHE=/models/hf          # this Spark's Hugging Face cache, if it is not ~/.cache/huggingface (it needs ~505 GB free)
 # WORKER_ENGRAM_DIR='$HOME/.cache/dsv41-tensorfold/engram-1bae0e10'     # on the worker: Engram's tables (~203 GB)
 # WORKER_CACHE_DIR='$HOME/.cache/dsv41-tensorfold/rank-cache-c178a012'  # on the worker: rank 1's weight file (~106 GB)
+# LOOP_PRESET=r5a             # recurrent-depth preset: r5a (default: T=2, effort_think, omega=0.15, BF16 LoRA; 90.6% LCB@64K),
+#                             # v41_t3 (v41-000060 T=3), v41_t2 (v41-000060 T=2), or stock (pure stock T=1)
+# MAX_TOKENS=65536            # default reply budget when a request sets none (64K uncapped reasoning)
+# TF_DS_LOOP_MODE=effort_think # per-request loop policy: effort_think (default), always, auto, effort, think, margin, effort_margin
+# TF_DS_LOOP_CD_OMEGA=0.15    # LoopCD-Hidden nudge weight (0.15 calibrated for EXL3 2.9-bpw)
+# TF_DS_LORA_FP32=0           # 0 (default): cuBLAS BF16 Tensor-Core LoRA (+27% c1 / +18% c4); 1: legacy FP32 fallback
 # MEMGUARD_GIB=2.5            # memguard's floor (GiB of MemAvailable), held MEMGUARD_HOLD_S=4 s before a kill; MEMGUARD_HARD_GIB=1 kills at once. docs/memory-and-safety.md
 # EAQ_V1_1=1                   # 1: the experimental EAQ v1.1 mixed pack (BF16 indexer/compressor linears); 0 (default): EAQ v1
 # MODEL_ID=Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw   # the default checkpoint (EAQ v1; this repo's name and revision)

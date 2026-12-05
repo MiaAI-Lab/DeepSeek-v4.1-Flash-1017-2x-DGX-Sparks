@@ -1,6 +1,6 @@
 # Optional user service. Copy and configure manually; see docs/systemd.md.
 [Unit]
-Description=DeepSeek V4.1 Flash TensorFold on two Sparks
+Description=Looped DeepSeek V4.1 Flash TensorFold on two DGX Sparks
 StartLimitIntervalSec=30min
 StartLimitBurst=3
 

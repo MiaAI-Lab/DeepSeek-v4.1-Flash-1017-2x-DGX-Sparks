@@ -1,0 +1,805 @@
+diff --git a/zig/src/families/dsv41/cublas.zig b/zig/src/families/dsv41/cublas.zig
+index 3ee99aa..6f44401 100644
+--- a/zig/src/families/dsv41/cublas.zig
++++ b/zig/src/families/dsv41/cublas.zig
+@@ -23,6 +23,7 @@ pub const Api = struct {
+     cublasSetMathMode: *const fn (Handle, c_int) callconv(.c) S,
+     cublasSgemm_v2: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const f32, D, c_int, D, c_int, *const f32, D, c_int) callconv(.c) S,
+     cublasGemmEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, D, c_int, c_int, *const anyopaque, D, c_int, c_int, c_int, c_int) callconv(.c) S,
++    cublasGemmStridedBatchedEx: *const fn (Handle, Op, Op, c_int, c_int, c_int, *const anyopaque, D, c_int, c_int, c_longlong, D, c_int, c_int, c_longlong, *const anyopaque, D, c_int, c_int, c_longlong, c_int, c_int, c_int) callconv(.c) S,
+ };
+ 
+ /// One handle bound to a stream, with torch's workspace size and math mode.
+@@ -99,4 +100,33 @@ pub const Blas = struct {
+         const be = beta;
+         try b.check(b.api.cublasSgemm_v2(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, @intCast(ldb), a, @intCast(lda), &be, c, @intCast(ldc)));
+     }
++
++    /// Row-major BF16 Tensor-Core GEMM: C[m, n] = alpha * A[m, k] @ B[k, n] + beta * C[m, n] with FP32 accumulation.
++    pub fn gemmBf16(b: *const Blas, a: u64, lda: usize, mat_b: u64, ldb: usize, c: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) Error!void {
++        if (m == 0 or n == 0 or k == 0) return;
++        const al = alpha;
++        const be = beta;
++        const bf16_type: c_int = 14; // CUDA_R_16BF
++        try b.check(b.api.cublasGemmEx(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, bf16_type, @intCast(ldb), a, bf16_type, @intCast(lda), &be, c, bf16_type, @intCast(ldc), 68, 99));
++    }
++
++    /// Row-major BF16-in / FP32-out Tensor-Core GEMM: C_f32[m, n] = alpha * A_bf16[m, k] @ B_bf16[k, n] + beta * C_f32[m, n].
++    pub fn gemmBf16OutF32(b: *const Blas, a: u64, lda: usize, mat_b: u64, ldb: usize, c_f32: u64, ldc: usize, m: usize, n: usize, k: usize, alpha: f32, beta: f32) Error!void {
++        if (m == 0 or n == 0 or k == 0) return;
++        const al = alpha;
++        const be = beta;
++        const bf16_type: c_int = 14; // CUDA_R_16BF
++        const f32_type: c_int = 0; // CUDA_R_32F
++        try b.check(b.api.cublasGemmEx(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, bf16_type, @intCast(ldb), a, bf16_type, @intCast(lda), &be, c_f32, f32_type, @intCast(ldc), 68, 99));
++    }
++
++    /// Row-major strided-batched BF16 Tensor-Core GEMM across `batch` groups:
++    /// C[g][m, n] = alpha * A[g][m, k] @ B[g][k, n] + beta * C[g][m, n].
++    pub fn gemmBf16StridedBatched(b: *const Blas, a: u64, lda: usize, stride_a: usize, mat_b: u64, ldb: usize, stride_b: usize, c: u64, ldc: usize, stride_c: usize, m: usize, n: usize, k: usize, batch: usize, alpha: f32, beta: f32) Error!void {
++        if (m == 0 or n == 0 or k == 0 or batch == 0) return;
++        const al = alpha;
++        const be = beta;
++        const bf16_type: c_int = 14; // CUDA_R_16BF
++        try b.check(b.api.cublasGemmStridedBatchedEx(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, bf16_type, @intCast(ldb), @intCast(stride_b), a, bf16_type, @intCast(lda), @intCast(stride_a), &be, c, bf16_type, @intCast(ldc), @intCast(stride_c), @intCast(batch), 68, 99));
++    }
+ };
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 3cbaa98..bda7056 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -10,6 +10,7 @@
+ //!   TF_DS_LOOP_ZERO       "1" zeroes entry gates (gs, gm) and all LoRA-B weights for Gate 0B identity check.
+ //!   TF_DS_LOOP_REPLAY     "0" disables CED bounded replay & prompt caching on looped turns (default 1 = enabled).
+ //!   TF_DS_LOOP_MARGIN_TAU Pass-1 top1-top2 logit margin threshold for Track 2A margin-gated looping (f32, default 0.0 = off).
++//!   TF_DS_LORA_FP32       "1" forces legacy FP32 sgemm LoRA instead of fused BF16 Tensor-Core addmm LoRA (default 0 = BF16 fast path).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -34,6 +35,7 @@ pub const EnvConfig = struct {
+     zero: bool = false,
+     replay: bool = true,
+     margin_tau: f32 = 0.0,
++    fp32_lora: bool = false,
+     probe_path: ?[:0]const u8 = null,
+ 
+     pub fn enabled(self: EnvConfig) bool {
+@@ -70,6 +72,10 @@ pub const EnvConfig = struct {
+             const s = std.mem.span(v);
+             cfg.margin_tau = std.fmt.parseFloat(f32, s) catch 0.0;
+         }
++        if (std.c.getenv("TF_DS_LORA_FP32")) |v| {
++            const s = std.mem.span(v);
++            cfg.fp32_lora = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
++        }
+         if (std.c.getenv("TF_DS_LOOP_PROBE")) |v| {
+             const s = std.mem.span(v);
+             if (s.len > 0) cfg.probe_path = s;
+@@ -105,6 +111,11 @@ pub const LayerLora = struct {
+     w1: ?Pair = null,
+     w3: ?Pair = null,
+     w2: ?Pair = null,
++    // Pre-scaled BF16 Tensor-Core fused projections (populated when !cfg.fp32_lora):
++    wqa_wkv_a: u64 = 0, // bf16 [hidden, 2 * r]
++    w1_w3_a: u64 = 0, // bf16 [hidden, 2 * r]
++    wo_a_batched_a: u64 = 0, // bf16 [wo_a_groups, wo_a_in, r]
++    wo_a_batched_b: u64 = 0, // bf16 [wo_a_groups, r, o_lora] (pre-scaled)
+ };
+ 
+ pub const State = struct {
+@@ -144,8 +155,9 @@ pub const State = struct {
+     ws_pair: u64 = 0, // fp32 [tile_rows * hc, 2 * D]
+     ws_shat: u64 = 0, // fp32 [tile_rows * hc, D]
+     ws_mid: u64 = 0, // fp32 [tile_rows * hc, max(entry_rank, lora_rank)]
+-    ws_delta: u64 = 0, // fp32 [tile_rows, max(hc * D, wq_b_local_out)]
+-    lora_xf: u64 = 0, // fp32 [tile_rows, D]
++    ws_delta: u64 = 0, // fp32 [tile_rows, hc * D] (or max(hc * D, wq_b_local_out) when fp32_lora)
++    lora_xf: u64 = 0, // fp32 [tile_rows, D] (only allocated when fp32_lora)
++    ws_mid_bf16: u64 = 0, // bf16 [tile_rows * max(2, wo_a_groups) * lora_rank] (allocated when !fp32_lora)
+ 
+     // Unfused shared-expert scratch (L24..39 when LoRA is active)
+     sh_g: u64 = 0, // bf16 [cap, inter_local]
+@@ -218,6 +230,9 @@ pub const State = struct {
+         if (obj.get("control")) |cv| {
+             if (cv == .bool) st.control = cv.bool;
+         }
++        if (obj.get("delta_rms_match")) |dv| {
++            if (dv == .bool and dv.bool) return error.UnsupportedLoopConfig;
++        }
+         const c = e.c;
+         if (hidden != c.hidden or hc_mult != c.hc or st.core_end > c.layers or st.core_start >= st.core_end) {
+             return error.LoopShapeMismatch;
+@@ -251,9 +266,9 @@ pub const State = struct {
+             };
+         }
+ 
+-        // 3. Load core & coda LoRA safetensors with TP2 sharding
+-        try st.loadAdapterPart(io, d, ha, dir, "core", st.core_start, st.core_end, c, sp);
+-        try st.loadAdapterPart(io, d, ha, dir, "coda", st.core_end, c.layers, c, sp);
++        // 3. Load core & coda LoRA safetensors with TP2 sharding (respecting subset coda layers e.g. v41-000060 L36..37)
++        const core_cnt = try st.loadAdapterPart(io, d, ha, dir, obj, "core", st.core_start, st.core_end, c, sp);
++        const coda_cnt = try st.loadAdapterPart(io, d, ha, dir, obj, "coda", st.core_end, c.layers, c, sp);
+ 
+         // 4. Allocate per-pass SWA window rings for passes 1 .. depth-1
+         const rb = e.ringBytes();
+@@ -288,12 +303,18 @@ pub const State = struct {
+         }
+ 
+         const wq_b_local_out = e.heads() * c.head_dim;
+-        const max_delta_cols = @max(hc_d, wq_b_local_out);
+         st.ws_pair = try arena.take(tile_rows * c.hc * 2 * c.hidden * 4);
+         st.ws_shat = try arena.take(tile_rows * hc_d * 4);
+         st.ws_mid = try arena.take(tile_rows * c.hc * @max(st.entry_rank, st.lora_rank) * 4);
+-        st.ws_delta = try arena.take(tile_rows * max_delta_cols * 4);
+-        st.lora_xf = try arena.take(tile_rows * c.hidden * 4);
++        if (cfg.fp32_lora) {
++            const max_delta_cols = @max(hc_d, wq_b_local_out);
++            st.ws_delta = try arena.take(tile_rows * max_delta_cols * 4);
++            st.lora_xf = try arena.take(tile_rows * c.hidden * 4);
++        } else {
++            st.ws_delta = try arena.take(tile_rows * hc_d * 4);
++            const max_bf16_batches = @max(@as(usize, 2), c.o_groups / sp.world);
++            st.ws_mid_bf16 = try arena.take(tile_rows * max_bf16_batches * st.lora_rank * 2);
++        }
+ 
+         const inter_local = c.expert_width / sp.world;
+         st.sh_g = try arena.take(chunk_cap * inter_local * 2);
+@@ -302,8 +323,8 @@ pub const State = struct {
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} replay={} margin_tau={d:.3} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.margin_tau, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) core_lora={d} coda_lora={d} lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} margin_tau={d:.3} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, core_cnt, coda_cnt, if (cfg.fp32_lora) "fp32" else "bf16", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.margin_tau, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -357,18 +378,91 @@ pub const State = struct {
+         return st.uploadBytes(d, raw[start..][0..len], zero_out);
+     }
+ 
++    fn uploadRawDevice(st: *State, d: *const cuda.Driver, tmp: []const u8) !u64 {
++        var buf = try cuda.DeviceBuffer.alloc(d, tmp.len);
++        errdefer buf.free();
++        try buf.upload(0, tmp);
++        try st.buffers.append(st.gpa, buf);
++        st.weight_bytes += tmp.len;
++        return buf.ptr;
++    }
++
++    /// Converts FP32 `raw` to BF16 (with optional `scale` pre-folded in FP32 before RNE rounding) and uploads it.
++    fn uploadBf16Scaled(st: *State, d: *const cuda.Driver, raw: []const u8, scale: f32, zero_out: bool) !u64 {
++        const n = raw.len / 4;
++        const tmp = try st.gpa.alloc(u8, n * 2);
++        defer st.gpa.free(tmp);
++        if (zero_out) {
++            @memset(tmp, 0);
++        } else {
++            for (0..n) |i| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
++                std.mem.writeInt(u16, tmp[i * 2 ..][0..2], f32ToBf16Bits(v * scale), .little);
++            }
++        }
++        return st.uploadRawDevice(d, tmp);
++    }
++
++    /// Concatenates two FP32 `[rows, cols0]` and `[rows, cols1]` matrices horizontally into BF16 `[rows, cols0 + cols1]`.
++    fn uploadCatColsBf16(st: *State, d: *const cuda.Driver, raw0: []const u8, cols0: usize, raw1: []const u8, cols1: usize, rows: usize) !u64 {
++        const total_cols = cols0 + cols1;
++        const tmp = try st.gpa.alloc(u8, rows * total_cols * 2);
++        defer st.gpa.free(tmp);
++        for (0..rows) |r| {
++            const dst_row = r * total_cols;
++            for (0..cols0) |c| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, raw0[(r * cols0 + c) * 4 ..][0..4], .little));
++                std.mem.writeInt(u16, tmp[(dst_row + c) * 2 ..][0..2], f32ToBf16Bits(v), .little);
++            }
++            for (0..cols1) |c| {
++                const v: f32 = @bitCast(std.mem.readInt(u32, raw1[(r * cols1 + c) * 4 ..][0..4], .little));
++                std.mem.writeInt(u16, tmp[(dst_row + cols0 + c) * 2 ..][0..2], f32ToBf16Bits(v), .little);
++            }
++        }
++        return st.uploadRawDevice(d, tmp);
++    }
++
++    /// Slices columns `[col0, col0 + col_n)` of FP32 `[rows, total_cols]`, scales in FP32, rounds to BF16, and uploads.
++    fn uploadColShardBf16Scaled(st: *State, d: *const cuda.Driver, raw: []const u8, rows: usize, total_cols: usize, col0: usize, col_n: usize, scale: f32, zero_out: bool) !u64 {
++        const tmp = try st.gpa.alloc(u8, rows * col_n * 2);
++        defer st.gpa.free(tmp);
++        if (zero_out) {
++            @memset(tmp, 0);
++        } else {
++            for (0..rows) |r| {
++                for (0..col_n) |c| {
++                    const v: f32 = @bitCast(std.mem.readInt(u32, raw[(r * total_cols + col0 + c) * 4 ..][0..4], .little));
++                    std.mem.writeInt(u16, tmp[(r * col_n + c) * 2 ..][0..2], f32ToBf16Bits(v * scale), .little);
++                }
++            }
++        }
++        return st.uploadRawDevice(d, tmp);
++    }
++
++    fn uploadRowShardBf16(st: *State, d: *const cuda.Driver, raw: []const u8, row0: usize, row_n: usize, cols: usize) !u64 {
++        const start = row0 * cols * 4;
++        const len = row_n * cols * 4;
++        return st.uploadBf16Scaled(d, raw[start..][0..len], 1.0, false);
++    }
++
+     fn loadAdapterPart(
+         st: *State,
+         io: std.Io,
+         d: *const cuda.Driver,
+         ha: std.mem.Allocator,
+         dir: []const u8,
++        meta_obj: std.json.ObjectMap,
+         part: []const u8,
+         l_start: usize,
+         l_end: usize,
+         c: *const Config,
+         sp: plan.Split,
+-    ) !void {
++    ) !usize {
++        const cfg_path = try std.fs.path.join(ha, &.{ dir, part, "adapter_config.json" });
++        const cfg_text: ?[]const u8 = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, ha, .limited(1 << 20)) catch null;
++        const layer_ids = try parseAdapterLayers(ha, meta_obj, cfg_text, part, l_start, l_end);
++        if (layer_ids.len == 0) return 0;
++
+         const path = try std.fs.path.join(ha, &.{ dir, part, "adapter.safetensors" });
+         var f = try core.safetensors.File.open(st.gpa, io, path);
+         defer f.close(io);
+@@ -385,24 +479,32 @@ pub const State = struct {
+         const inter_total = c.expert_width;
+         const inter_local = inter_total / tp_world;
+         const zero_b = st.cfg.zero;
++        const scale = st.lora_scale;
++        const bf16_fast = !st.cfg.fp32_lora;
+ 
+         var ka: [160]u8 = undefined;
+         var kb: [160]u8 = undefined;
+-        for (l_start..l_end) |li| {
++        var ka2: [160]u8 = undefined;
++        var kb2: [160]u8 = undefined;
++        for (layer_ids) |li| {
+             var ll: LayerLora = .{ .wo_a_groups = @intCast(wo_a_g_local) };
+ 
+-            // Replicated: wq_a, wkv
+-            {
+-                const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wq_a.lora_a", .{li})) orelse return error.MissingLoopTensor;
+-                const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wq_a.lora_b", .{li})) orelse return error.MissingLoopTensor;
+-                if (!ta.is(.f32, &.{ c.hidden, r }) or !tb.is(.f32, &.{ r, c.q_lora })) return error.LoopShapeMismatch;
+-                ll.wq_a = .{ .a = try st.uploadBytes(d, ta.bytes, false), .b = try st.uploadBytes(d, tb.bytes, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.q_lora), .rank = @intCast(r) };
+-            }
++            // Replicated: wq_a, wkv (fused A=[wq_a.a | wkv.a] in BF16 mode)
+             {
+-                const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wkv.lora_a", .{li})) orelse return error.MissingLoopTensor;
+-                const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wkv.lora_b", .{li})) orelse return error.MissingLoopTensor;
+-                if (!ta.is(.f32, &.{ c.hidden, r }) or !tb.is(.f32, &.{ r, c.head_dim })) return error.LoopShapeMismatch;
+-                ll.wkv = .{ .a = try st.uploadBytes(d, ta.bytes, false), .b = try st.uploadBytes(d, tb.bytes, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.head_dim), .rank = @intCast(r) };
++                const ta_qa = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wq_a.lora_a", .{li})) orelse return error.MissingLoopTensor;
++                const tb_qa = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wq_a.lora_b", .{li})) orelse return error.MissingLoopTensor;
++                const ta_kv = f.get(try std.fmt.bufPrint(&ka2, "blocks.{d}.attn.linears.wkv.lora_a", .{li})) orelse return error.MissingLoopTensor;
++                const tb_kv = f.get(try std.fmt.bufPrint(&kb2, "blocks.{d}.attn.linears.wkv.lora_b", .{li})) orelse return error.MissingLoopTensor;
++                if (!ta_qa.is(.f32, &.{ c.hidden, r }) or !tb_qa.is(.f32, &.{ r, c.q_lora })) return error.LoopShapeMismatch;
++                if (!ta_kv.is(.f32, &.{ c.hidden, r }) or !tb_kv.is(.f32, &.{ r, c.head_dim })) return error.LoopShapeMismatch;
++                if (bf16_fast) {
++                    ll.wqa_wkv_a = try st.uploadCatColsBf16(d, ta_qa.bytes, r, ta_kv.bytes, r, c.hidden);
++                    ll.wq_a = .{ .a = 0, .b = try st.uploadBf16Scaled(d, tb_qa.bytes, scale, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.q_lora), .rank = @intCast(r) };
++                    ll.wkv = .{ .a = 0, .b = try st.uploadBf16Scaled(d, tb_kv.bytes, scale, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.head_dim), .rank = @intCast(r) };
++                } else {
++                    ll.wq_a = .{ .a = try st.uploadBytes(d, ta_qa.bytes, false), .b = try st.uploadBytes(d, tb_qa.bytes, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.q_lora), .rank = @intCast(r) };
++                    ll.wkv = .{ .a = try st.uploadBytes(d, ta_kv.bytes, false), .b = try st.uploadBytes(d, tb_kv.bytes, zero_b), .in_dim = @intCast(c.hidden), .out_dim = @intCast(c.head_dim), .rank = @intCast(r) };
++                }
+             }
+ 
+             // Column-sharded: wq_b
+@@ -410,28 +512,66 @@ pub const State = struct {
+                 const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wq_b.lora_a", .{li})) orelse return error.MissingLoopTensor;
+                 const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wq_b.lora_b", .{li})) orelse return error.MissingLoopTensor;
+                 if (!ta.is(.f32, &.{ c.q_lora, r }) or !tb.is(.f32, &.{ r, wq_b_out_total })) return error.LoopShapeMismatch;
+-                ll.wq_b = .{
+-                    .a = try st.uploadBytes(d, ta.bytes, false),
+-                    .b = try st.uploadColShardF32(d, tb.bytes, r, wq_b_out_total, tp_rank * wq_b_out_local, wq_b_out_local, zero_b),
+-                    .in_dim = @intCast(c.q_lora),
+-                    .out_dim = @intCast(wq_b_out_local),
+-                    .rank = @intCast(r),
+-                };
++                if (bf16_fast) {
++                    ll.wq_b = .{
++                        .a = try st.uploadBf16Scaled(d, ta.bytes, 1.0, false),
++                        .b = try st.uploadColShardBf16Scaled(d, tb.bytes, r, wq_b_out_total, tp_rank * wq_b_out_local, wq_b_out_local, scale, zero_b),
++                        .in_dim = @intCast(c.q_lora),
++                        .out_dim = @intCast(wq_b_out_local),
++                        .rank = @intCast(r),
++                    };
++                } else {
++                    ll.wq_b = .{
++                        .a = try st.uploadBytes(d, ta.bytes, false),
++                        .b = try st.uploadColShardF32(d, tb.bytes, r, wq_b_out_total, tp_rank * wq_b_out_local, wq_b_out_local, zero_b),
++                        .in_dim = @intCast(c.q_lora),
++                        .out_dim = @intCast(wq_b_out_local),
++                        .rank = @intCast(r),
++                    };
++                }
+             }
+ 
+-            // Group-sharded: wo_a.g{0..7}
+-            for (0..wo_a_g_local) |lg| {
+-                const gg = tp_rank * wo_a_g_local + lg;
+-                const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wo_a.g{d}.lora_a", .{ li, gg })) orelse return error.MissingLoopTensor;
+-                const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wo_a.g{d}.lora_b", .{ li, gg })) orelse return error.MissingLoopTensor;
+-                if (!ta.is(.f32, &.{ wo_a_in, r }) or !tb.is(.f32, &.{ r, c.o_lora })) return error.LoopShapeMismatch;
+-                ll.wo_a[lg] = .{
+-                    .a = try st.uploadBytes(d, ta.bytes, false),
+-                    .b = try st.uploadBytes(d, tb.bytes, zero_b),
+-                    .in_dim = @intCast(wo_a_in),
+-                    .out_dim = @intCast(c.o_lora),
+-                    .rank = @intCast(r),
+-                };
++            // Group-sharded: wo_a.g{0..7} (stacked [groups, wo_a_in, r] & [groups, r, o_lora] in BF16 mode)
++            if (bf16_fast) {
++                const a_elems_g = wo_a_in * r;
++                const b_elems_g = r * c.o_lora;
++                const a_cat = try st.gpa.alloc(u8, wo_a_g_local * a_elems_g * 2);
++                defer st.gpa.free(a_cat);
++                const b_cat = try st.gpa.alloc(u8, wo_a_g_local * b_elems_g * 2);
++                defer st.gpa.free(b_cat);
++                if (zero_b) @memset(b_cat, 0);
++                for (0..wo_a_g_local) |lg| {
++                    const gg = tp_rank * wo_a_g_local + lg;
++                    const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wo_a.g{d}.lora_a", .{ li, gg })) orelse return error.MissingLoopTensor;
++                    const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wo_a.g{d}.lora_b", .{ li, gg })) orelse return error.MissingLoopTensor;
++                    if (!ta.is(.f32, &.{ wo_a_in, r }) or !tb.is(.f32, &.{ r, c.o_lora })) return error.LoopShapeMismatch;
++                    for (0..a_elems_g) |idx| {
++                        const v: f32 = @bitCast(std.mem.readInt(u32, ta.bytes[idx * 4 ..][0..4], .little));
++                        std.mem.writeInt(u16, a_cat[(lg * a_elems_g + idx) * 2 ..][0..2], f32ToBf16Bits(v), .little);
++                    }
++                    if (!zero_b) {
++                        for (0..b_elems_g) |idx| {
++                            const v: f32 = @bitCast(std.mem.readInt(u32, tb.bytes[idx * 4 ..][0..4], .little));
++                            std.mem.writeInt(u16, b_cat[(lg * b_elems_g + idx) * 2 ..][0..2], f32ToBf16Bits(v * scale), .little);
++                        }
++                    }
++                }
++                ll.wo_a_batched_a = try st.uploadRawDevice(d, a_cat);
++                ll.wo_a_batched_b = try st.uploadRawDevice(d, b_cat);
++            } else {
++                for (0..wo_a_g_local) |lg| {
++                    const gg = tp_rank * wo_a_g_local + lg;
++                    const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wo_a.g{d}.lora_a", .{ li, gg })) orelse return error.MissingLoopTensor;
++                    const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wo_a.g{d}.lora_b", .{ li, gg })) orelse return error.MissingLoopTensor;
++                    if (!ta.is(.f32, &.{ wo_a_in, r }) or !tb.is(.f32, &.{ r, c.o_lora })) return error.LoopShapeMismatch;
++                    ll.wo_a[lg] = .{
++                        .a = try st.uploadBytes(d, ta.bytes, false),
++                        .b = try st.uploadBytes(d, tb.bytes, zero_b),
++                        .in_dim = @intCast(wo_a_in),
++                        .out_dim = @intCast(c.o_lora),
++                        .rank = @intCast(r),
++                    };
++                }
+             }
+ 
+             // Row-sharded: wo_b
+@@ -439,54 +579,91 @@ pub const State = struct {
+                 const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.attn.linears.wo_b.lora_a", .{li})) orelse return error.MissingLoopTensor;
+                 const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.attn.linears.wo_b.lora_b", .{li})) orelse return error.MissingLoopTensor;
+                 if (!ta.is(.f32, &.{ wo_b_in_total, r }) or !tb.is(.f32, &.{ r, c.hidden })) return error.LoopShapeMismatch;
+-                ll.wo_b = .{
+-                    .a = try st.uploadRowShardF32(d, ta.bytes, tp_rank * wo_b_in_local, wo_b_in_local, r, false),
+-                    .b = try st.uploadBytes(d, tb.bytes, zero_b),
+-                    .in_dim = @intCast(wo_b_in_local),
+-                    .out_dim = @intCast(c.hidden),
+-                    .rank = @intCast(r),
+-                };
++                if (bf16_fast) {
++                    ll.wo_b = .{
++                        .a = try st.uploadRowShardBf16(d, ta.bytes, tp_rank * wo_b_in_local, wo_b_in_local, r),
++                        .b = try st.uploadBf16Scaled(d, tb.bytes, scale, zero_b),
++                        .in_dim = @intCast(wo_b_in_local),
++                        .out_dim = @intCast(c.hidden),
++                        .rank = @intCast(r),
++                    };
++                } else {
++                    ll.wo_b = .{
++                        .a = try st.uploadRowShardF32(d, ta.bytes, tp_rank * wo_b_in_local, wo_b_in_local, r, false),
++                        .b = try st.uploadBytes(d, tb.bytes, zero_b),
++                        .in_dim = @intCast(wo_b_in_local),
++                        .out_dim = @intCast(c.hidden),
++                        .rank = @intCast(r),
++                    };
++                }
+             }
+ 
+-            // Shared experts: w1/w3 col-sharded, w2 row-sharded
++            // Shared experts: w1/w3 col-sharded (fused A=[w1.a | w3.a] in BF16 mode), w2 row-sharded
+             {
+-                const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.ffn.shared_experts.w1.lora_a", .{li})) orelse return error.MissingLoopTensor;
+-                const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.ffn.shared_experts.w1.lora_b", .{li})) orelse return error.MissingLoopTensor;
+-                if (!ta.is(.f32, &.{ c.hidden, r }) or !tb.is(.f32, &.{ r, inter_total })) return error.LoopShapeMismatch;
+-                ll.w1 = .{
+-                    .a = try st.uploadBytes(d, ta.bytes, false),
+-                    .b = try st.uploadColShardF32(d, tb.bytes, r, inter_total, tp_rank * inter_local, inter_local, zero_b),
+-                    .in_dim = @intCast(c.hidden),
+-                    .out_dim = @intCast(inter_local),
+-                    .rank = @intCast(r),
+-                };
+-            }
+-            {
+-                const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.ffn.shared_experts.w3.lora_a", .{li})) orelse return error.MissingLoopTensor;
+-                const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.ffn.shared_experts.w3.lora_b", .{li})) orelse return error.MissingLoopTensor;
+-                if (!ta.is(.f32, &.{ c.hidden, r }) or !tb.is(.f32, &.{ r, inter_total })) return error.LoopShapeMismatch;
+-                ll.w3 = .{
+-                    .a = try st.uploadBytes(d, ta.bytes, false),
+-                    .b = try st.uploadColShardF32(d, tb.bytes, r, inter_total, tp_rank * inter_local, inter_local, zero_b),
+-                    .in_dim = @intCast(c.hidden),
+-                    .out_dim = @intCast(inter_local),
+-                    .rank = @intCast(r),
+-                };
++                const ta1 = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.ffn.shared_experts.w1.lora_a", .{li})) orelse return error.MissingLoopTensor;
++                const tb1 = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.ffn.shared_experts.w1.lora_b", .{li})) orelse return error.MissingLoopTensor;
++                const ta3 = f.get(try std.fmt.bufPrint(&ka2, "blocks.{d}.ffn.shared_experts.w3.lora_a", .{li})) orelse return error.MissingLoopTensor;
++                const tb3 = f.get(try std.fmt.bufPrint(&kb2, "blocks.{d}.ffn.shared_experts.w3.lora_b", .{li})) orelse return error.MissingLoopTensor;
++                if (!ta1.is(.f32, &.{ c.hidden, r }) or !tb1.is(.f32, &.{ r, inter_total })) return error.LoopShapeMismatch;
++                if (!ta3.is(.f32, &.{ c.hidden, r }) or !tb3.is(.f32, &.{ r, inter_total })) return error.LoopShapeMismatch;
++                if (bf16_fast) {
++                    ll.w1_w3_a = try st.uploadCatColsBf16(d, ta1.bytes, r, ta3.bytes, r, c.hidden);
++                    ll.w1 = .{
++                        .a = 0,
++                        .b = try st.uploadColShardBf16Scaled(d, tb1.bytes, r, inter_total, tp_rank * inter_local, inter_local, scale, zero_b),
++                        .in_dim = @intCast(c.hidden),
++                        .out_dim = @intCast(inter_local),
++                        .rank = @intCast(r),
++                    };
++                    ll.w3 = .{
++                        .a = 0,
++                        .b = try st.uploadColShardBf16Scaled(d, tb3.bytes, r, inter_total, tp_rank * inter_local, inter_local, scale, zero_b),
++                        .in_dim = @intCast(c.hidden),
++                        .out_dim = @intCast(inter_local),
++                        .rank = @intCast(r),
++                    };
++                } else {
++                    ll.w1 = .{
++                        .a = try st.uploadBytes(d, ta1.bytes, false),
++                        .b = try st.uploadColShardF32(d, tb1.bytes, r, inter_total, tp_rank * inter_local, inter_local, zero_b),
++                        .in_dim = @intCast(c.hidden),
++                        .out_dim = @intCast(inter_local),
++                        .rank = @intCast(r),
++                    };
++                    ll.w3 = .{
++                        .a = try st.uploadBytes(d, ta3.bytes, false),
++                        .b = try st.uploadColShardF32(d, tb3.bytes, r, inter_total, tp_rank * inter_local, inter_local, zero_b),
++                        .in_dim = @intCast(c.hidden),
++                        .out_dim = @intCast(inter_local),
++                        .rank = @intCast(r),
++                    };
++                }
+             }
+             {
+                 const ta = f.get(try std.fmt.bufPrint(&ka, "blocks.{d}.ffn.shared_experts.w2.lora_a", .{li})) orelse return error.MissingLoopTensor;
+                 const tb = f.get(try std.fmt.bufPrint(&kb, "blocks.{d}.ffn.shared_experts.w2.lora_b", .{li})) orelse return error.MissingLoopTensor;
+                 if (!ta.is(.f32, &.{ inter_total, r }) or !tb.is(.f32, &.{ r, c.hidden })) return error.LoopShapeMismatch;
+-                ll.w2 = .{
+-                    .a = try st.uploadRowShardF32(d, ta.bytes, tp_rank * inter_local, inter_local, r, false),
+-                    .b = try st.uploadBytes(d, tb.bytes, zero_b),
+-                    .in_dim = @intCast(inter_local),
+-                    .out_dim = @intCast(c.hidden),
+-                    .rank = @intCast(r),
+-                };
++                if (bf16_fast) {
++                    ll.w2 = .{
++                        .a = try st.uploadRowShardBf16(d, ta.bytes, tp_rank * inter_local, inter_local, r),
++                        .b = try st.uploadBf16Scaled(d, tb.bytes, scale, zero_b),
++                        .in_dim = @intCast(inter_local),
++                        .out_dim = @intCast(c.hidden),
++                        .rank = @intCast(r),
++                    };
++                } else {
++                    ll.w2 = .{
++                        .a = try st.uploadRowShardF32(d, ta.bytes, tp_rank * inter_local, inter_local, r, false),
++                        .b = try st.uploadBytes(d, tb.bytes, zero_b),
++                        .in_dim = @intCast(inter_local),
++                        .out_dim = @intCast(c.hidden),
++                        .rank = @intCast(r),
++                    };
++                }
+             }
+             st.layers[li] = ll;
+         }
++        return layer_ids.len;
+     }
+ 
+     pub fn setFillSlot(st: *State, slot: usize, base_rings: []const u64, ring_bytes: usize) void {
+@@ -520,6 +697,14 @@ pub const State = struct {
+         return st.cfg.depth > 1 or st.control;
+     }
+ 
++    pub fn hasLayerLora(st: *const State, li: usize) bool {
++        return li < max_layers and st.layers[li] != null;
++    }
++
++    pub fn codaLoraActiveForLayer(st: *const State, li: usize) bool {
++        return st.codaLoraActive() and st.hasLayerLora(li);
++    }
++
+     /// WorkspaceEntry: `out_h = entry_apply(anchor_h, s_curr, entry[min(pass, trained-1)])` over `rows` tokens.
+     /// Short-circuits to copy(anchor_h -> out_h) when `ew.is_zero` (zero host syncs, CUDA-graph safe).
+     pub fn applyWorkspaceEntry(st: *const State, e: *const prompt.Engine, pass: usize, anchor_h: u64, s_curr: u64, out_h: u64, rows: usize) !void {
+@@ -552,12 +737,22 @@ pub const State = struct {
+         try e.ops.loopCd(e.s, final_h, ref_h, out_h, rows * c.hc, c.hidden, st.cfg.omega, entry_eps);
+     }
+ 
+-    /// Computes `dst_bf16 += bf16(scale * ((x_bf16_f32 @ A) @ B))` tiled by `tile_rows`.
++    /// Computes `dst_bf16 += (x_bf16 @ A_bf16) @ B_scaled_bf16` via 2 Tensor-Core GEMMs (or legacy FP32 sgemm).
+     pub fn applyLoraBf16(st: *const State, e: *const prompt.Engine, x_bf16: u64, x_ld: usize, dst_bf16: u64, dst_ld: usize, pair: Pair, rows: usize) !void {
+         const in_d: usize = pair.in_dim;
+         const out_d: usize = pair.out_dim;
+         const r: usize = pair.rank;
+         var r0: usize = 0;
++        if (!st.cfg.fp32_lora) {
++            while (r0 < rows) : (r0 += tile_rows) {
++                const m = @min(tile_rows, rows - r0);
++                const xp = x_bf16 + r0 * x_ld * 2;
++                const dp = dst_bf16 + r0 * dst_ld * 2;
++                try e.blas.gemmBf16(xp, x_ld, pair.a, r, st.ws_mid_bf16, r, m, r, in_d, 1.0, 0.0);
++                try e.blas.gemmBf16(st.ws_mid_bf16, r, pair.b, out_d, dp, dst_ld, m, out_d, r, 1.0, 1.0);
++            }
++            return;
++        }
+         while (r0 < rows) : (r0 += tile_rows) {
+             const m = @min(tile_rows, rows - r0);
+             const xp = x_bf16 + r0 * x_ld * 2;
+@@ -573,12 +768,22 @@ pub const State = struct {
+         }
+     }
+ 
+-    /// Computes `dst_f32 += scale * ((x_bf16_f32 @ A) @ B)` directly into contiguous fp32 `dst_f32` via cuBLAS beta=1.
++    /// Computes `dst_f32 += (x_bf16 @ A_bf16) @ B_scaled_bf16` via Tensor-Core BF16->FP32 beta=1 GEMM (or legacy FP32 sgemm).
+     pub fn applyLoraF32Accum(st: *const State, e: *const prompt.Engine, x_bf16: u64, x_ld: usize, dst_f32: u64, pair: Pair, rows: usize) !void {
+         const in_d: usize = pair.in_dim;
+         const out_d: usize = pair.out_dim;
+         const r: usize = pair.rank;
+         var r0: usize = 0;
++        if (!st.cfg.fp32_lora) {
++            while (r0 < rows) : (r0 += tile_rows) {
++                const m = @min(tile_rows, rows - r0);
++                const xp = x_bf16 + r0 * x_ld * 2;
++                const dp = dst_f32 + r0 * out_d * 4;
++                try e.blas.gemmBf16(xp, x_ld, pair.a, r, st.ws_mid_bf16, r, m, r, in_d, 1.0, 0.0);
++                try e.blas.gemmBf16OutF32(st.ws_mid_bf16, r, pair.b, out_d, dp, out_d, m, out_d, r, 1.0, 1.0);
++            }
++            return;
++        }
+         while (r0 < rows) : (r0 += tile_rows) {
+             const m = @min(tile_rows, rows - r0);
+             const xp = x_bf16 + r0 * x_ld * 2;
+@@ -596,6 +801,23 @@ pub const State = struct {
+     pub fn applyWqAWkvLora(st: *const State, e: *const prompt.Engine, li: usize, x: u64, qa: u64, ykv: u64, rows: usize) !void {
+         const ll = st.layers[li] orelse return;
+         const c = e.c;
++        if (!st.cfg.fp32_lora and ll.wqa_wkv_a != 0) {
++            const p_qa = ll.wq_a.?;
++            const p_kv = ll.wkv.?;
++            const r: usize = p_qa.rank;
++            const d = c.hidden;
++            var r0: usize = 0;
++            while (r0 < rows) : (r0 += tile_rows) {
++                const m = @min(tile_rows, rows - r0);
++                const xp = x + r0 * d * 2;
++                const qap = qa + r0 * c.q_lora * 2;
++                const kvp = ykv + r0 * c.head_dim * 2;
++                try e.blas.gemmBf16(xp, d, ll.wqa_wkv_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
++                try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p_qa.b, c.q_lora, qap, c.q_lora, m, c.q_lora, r, 1.0, 1.0);
++                try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p_kv.b, c.head_dim, kvp, c.head_dim, m, c.head_dim, r, 1.0, 1.0);
++            }
++            return;
++        }
+         if (ll.wq_a) |p| try st.applyLoraBf16(e, x, c.hidden, qa, c.q_lora, p, rows);
+         if (ll.wkv) |p| try st.applyLoraBf16(e, x, c.hidden, ykv, c.head_dim, p, rows);
+     }
+@@ -608,10 +830,23 @@ pub const State = struct {
+ 
+     pub fn applyWoALora(st: *const State, e: *const prompt.Engine, li: usize, o: u64, u: u64, rows: usize) !void {
+         const ll = st.layers[li] orelse return;
+-        const groups = ll.wo_a_groups;
++        const groups: usize = ll.wo_a_groups;
+         const gk = e.heads() * e.c.head_dim / groups;
+         const o_ld = e.heads() * e.c.head_dim;
+         const u_ld = groups * e.c.o_lora;
++        if (!st.cfg.fp32_lora and ll.wo_a_batched_a != 0) {
++            const r = st.lora_rank;
++            const o_lora = e.c.o_lora;
++            var r0: usize = 0;
++            while (r0 < rows) : (r0 += tile_rows) {
++                const m = @min(tile_rows, rows - r0);
++                const op = o + r0 * o_ld * 2;
++                const up = u + r0 * u_ld * 2;
++                try e.blas.gemmBf16StridedBatched(op, o_ld, gk, ll.wo_a_batched_a, r, gk * r, st.ws_mid_bf16, r, m * r, m, r, gk, groups, 1.0, 0.0);
++                try e.blas.gemmBf16StridedBatched(st.ws_mid_bf16, r, m * r, ll.wo_a_batched_b, o_lora, r * o_lora, up, u_ld, o_lora, m, o_lora, r, groups, 1.0, 1.0);
++            }
++            return;
++        }
+         for (0..groups) |g| {
+             const p = ll.wo_a[g] orelse continue;
+             try st.applyLoraBf16(e, o + g * gk * 2, o_ld, u + g * e.c.o_lora * 2, u_ld, p, rows);
+@@ -657,8 +892,24 @@ pub const State = struct {
+             try prompt.grouped(e, ch, m, &.{ w1, w3 }, &.{ xp, xp }, &.{ d, d }, &.{ gp, up }, &.{ inter, inter }, &.{ .bf16, .bf16 });
+         }
+         if (ll) |l| {
+-            if (l.w1) |p| try st.applyLoraBf16(e, x, d, st.sh_g, inter, p, rows);
+-            if (l.w3) |p| try st.applyLoraBf16(e, x, d, st.sh_u, inter, p, rows);
++            if (!st.cfg.fp32_lora and l.w1_w3_a != 0) {
++                const p1 = l.w1.?;
++                const p3 = l.w3.?;
++                const r: usize = p1.rank;
++                var lr0: usize = 0;
++                while (lr0 < rows) : (lr0 += tile_rows) {
++                    const m = @min(tile_rows, rows - lr0);
++                    const xp = x + lr0 * d * 2;
++                    const gp = st.sh_g + lr0 * inter * 2;
++                    const up = st.sh_u + lr0 * inter * 2;
++                    try e.blas.gemmBf16(xp, d, l.w1_w3_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
++                    try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p1.b, inter, gp, inter, m, inter, r, 1.0, 1.0);
++                    try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p3.b, inter, up, inter, m, inter, r, 1.0, 1.0);
++                }
++            } else {
++                if (l.w1) |p| try st.applyLoraBf16(e, x, d, st.sh_g, inter, p, rows);
++                if (l.w3) |p| try st.applyLoraBf16(e, x, d, st.sh_u, inter, p, rows);
++            }
+         }
+         try e.ops.swigluLimit(e.s, st.sh_g, st.sh_u, st.sh_act, rows * inter, c.swiglu_limit);
+         r0 = 0;
+@@ -680,6 +931,64 @@ fn isAllZeroF32(bytes: []const u8) bool {
+     return true;
+ }
+ 
++/// IEEE-754 round-to-nearest-even (RNE) FP32 -> BF16 conversion, matching PyTorch `.to(torch.bfloat16)` and `__float2bfloat16_rn`.
++pub fn f32ToBf16Bits(x: f32) u16 {
++    const bits: u32 = @bitCast(x);
++    if ((bits & 0x7f80_0000) == 0x7f80_0000 and (bits & 0x007f_ffff) != 0) {
++        return @truncate((bits >> 16) | 0x0040);
++    }
++    const lsb: u32 = (bits >> 16) & 1;
++    const rounding_bias: u32 = 0x7fff + lsb;
++    return @truncate((bits + rounding_bias) >> 16);
++}
++
++/// Resolves the adapted layer IDs for `part` ("core" or "coda") from `<part>/adapter_config.json` (`adapter_layers`),
++/// falling back to `loop.json` `adapters.<part>.layers`, or `[l_start, l_end)` when neither is present.
++pub fn parseAdapterLayers(
++    ha: std.mem.Allocator,
++    meta_obj: std.json.ObjectMap,
++    cfg_text: ?[]const u8,
++    part: []const u8,
++    l_start: usize,
++    l_end: usize,
++) ![]const usize {
++    if (cfg_text) |txt| {
++        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, ha, txt, .{});
++        if (parsed != .object) return error.BadLoopConfig;
++        if (parsed.object.get("adapter_layers")) |arr_v| {
++            if (arr_v != .array) return error.BadLoopConfig;
++            return validateLayerList(ha, arr_v.array.items, l_start, l_end);
++        }
++    }
++    if (meta_obj.get("adapters")) |ad_v| {
++        if (ad_v == .object) {
++            if (ad_v.object.get(part)) |part_v| {
++                if (part_v == .object) {
++                    if (part_v.object.get("layers")) |arr_v| {
++                        if (arr_v != .array) return error.BadLoopConfig;
++                        return validateLayerList(ha, arr_v.array.items, l_start, l_end);
++                    }
++                }
++            }
++        }
++    }
++    const out = try ha.alloc(usize, l_end - l_start);
++    for (0..out.len) |i| out[i] = l_start + i;
++    return out;
++}
++
++fn validateLayerList(ha: std.mem.Allocator, items: []const std.json.Value, l_start: usize, l_end: usize) ![]const usize {
++    const out = try ha.alloc(usize, items.len);
++    for (items, 0..) |it, idx| {
++        if (it != .integer or it.integer < 0) return error.BadLoopConfig;
++        const li: usize = @intCast(it.integer);
++        if (li < l_start or li >= l_end) return error.LoopShapeMismatch;
++        if (idx > 0 and li <= out[idx - 1]) return error.BadLoopConfig;
++        out[idx] = li;
++    }
++    return out;
++}
++
+ test "loop EnvConfig defaults are disabled (stock)" {
+     const cfg: EnvConfig = .{};
+     try std.testing.expect(!cfg.enabled());
+@@ -689,6 +998,7 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expect(!cfg.zero);
+     try std.testing.expect(cfg.replay);
+     try std.testing.expectEqual(@as(f32, 0.0), cfg.margin_tau);
++    try std.testing.expect(!cfg.fp32_lora);
+     try std.testing.expect(cfg.probe_path == null);
+ }
+ 
+@@ -698,3 +1008,37 @@ test "isAllZeroF32 detects zeroed gate tensors" {
+     try std.testing.expect(isAllZeroF32(&z));
+     try std.testing.expect(!isAllZeroF32(&nz));
+ }
++
++test "f32ToBf16Bits matches IEEE-754 RNE rounding" {
++    try std.testing.expectEqual(@as(u16, 0x0000), f32ToBf16Bits(0.0));
++    try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16Bits(1.0));
++    try std.testing.expectEqual(@as(u16, 0xc000), f32ToBf16Bits(-2.0));
++    // Tie to even: 0x3f80_8000 -> 0x3f80; 0x3f81_8000 -> 0x3f82
++    try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16Bits(@bitCast(@as(u32, 0x3f80_8000))));
++    try std.testing.expectEqual(@as(u16, 0x3f82), f32ToBf16Bits(@bitCast(@as(u32, 0x3f81_8000))));
++    // NaN stays NaN
++    const nan_bf16 = f32ToBf16Bits(std.math.nan(f32));
++    try std.testing.expect((nan_bf16 & 0x7f80) == 0x7f80 and (nan_bf16 & 0x007f) != 0);
++}
++
++test "parseAdapterLayers handles v41-000060 subset coda [36, 37] and R5-A full coda [36..39]" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const ha = arena.allocator();
++
++    const meta_v41 = try std.json.parseFromSliceLeaky(std.json.Value, ha,
++        \\{"core":[24,36],"coda":[36,37],"adapters":{"coda":{"layers":[36,37]}}}
++    , .{});
++    const coda_cfg_v41 =
++        \\{"rank":16,"adapter_layers":[36,37]}
++    ;
++    const layers_v41 = try parseAdapterLayers(ha, meta_v41.object, coda_cfg_v41, "coda", 36, 40);
++    try std.testing.expectEqualSlices(usize, &.{ 36, 37 }, layers_v41);
++
++    const layers_v41_fallback = try parseAdapterLayers(ha, meta_v41.object, null, "coda", 36, 40);
++    try std.testing.expectEqualSlices(usize, &.{ 36, 37 }, layers_v41_fallback);
++
++    const empty_meta = try std.json.parseFromSliceLeaky(std.json.Value, ha, "{}", .{});
++    const layers_r5a = try parseAdapterLayers(ha, empty_meta.object, null, "coda", 36, 40);
++    try std.testing.expectEqualSlices(usize, &.{ 36, 37, 38, 39 }, layers_r5a);
++}
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 5ceba29..ff43ab9 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1344,19 +1344,19 @@ pub const Model = struct {
+                 std.mem.swap(u64, &ch.h, &ch.h_alt);
+             }
+ 
+-            // Coda [core_end, layers) with Coda LoRA and DSpark taps
+-            const coda_lora = lp.codaLoraActive();
++            // Coda [core_end, layers) with per-layer Coda LoRA (e.g. L36..37 in v41-000060, L36..39 in R5-A) and DSpark taps
+             for (lp.core_end..c.layers) |li| {
++                const li_lora = lp.codaLoraActiveForLayer(li);
+                 if (taps) if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(li))) |j| try prompt.tap(e, ch, j);
+                 try prompt.attnMixes(e, ch, li);
+                 if (pt) |t| try t.mark(m.stream, .mix_attn);
+-                try prompt.attentionLoop(e, ch, &m.view, &shared, li, m.ring_view[li], floor, false, coda_lora);
++                try prompt.attentionLoop(e, ch, &m.view, &shared, li, m.ring_view[li], floor, false, li_lora);
+                 if (pt) |t| try t.mark(m.stream, .attn);
+                 try prompt.gather(e, ch, ch.pa, ch.ga);
+                 if (pt) |t| try t.mark(m.stream, .gather_a);
+                 try prompt.ffnMixes(e, ch, li);
+                 if (pt) |t| try t.mark(m.stream, .mix_ffn);
+-                try prompt.moeLoop(e, ch, li, coda_lora);
++                try prompt.moeLoop(e, ch, li, li_lora);
+                 if (pt) |t| try t.mark(m.stream, .moe);
+                 try prompt.gather(e, ch, ch.pm, ch.gm);
+                 if (pt) |t| try t.mark(m.stream, .gather_m);
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index d122777..4e5a7fe 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1705,9 +1705,8 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+                 std.mem.swap(u64, &h, &spare);
+             }
+ 
+-            // 4. Coda [core_end, end) with Coda LoRA and DSpark taps
+-            const coda_lora = lp.codaLoraActive();
+-            for (lp.core_end..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, coda_lora, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++            // 4. Coda [core_end, end) with per-layer Coda LoRA (e.g. L36..37 in v41-000060, L36..39 in R5-A) and DSpark taps
++            for (lp.core_end..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, lp.codaLoraActiveForLayer(l), &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+         } else {
+             for (li..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+         }

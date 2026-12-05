@@ -9,8 +9,9 @@
 # DeepSeek-V4.1 recipe's (MiaAI-Lab); the engine's flags are BertholomusAI's two-node launch.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                  # scripts/config.sh's defaults (4 requests at once, a 1,048,576-token window, drafts,
-#                               # images); if the server already runs, says so and leaves it alone
+#   ./start.sh                  # scripts/config.sh's defaults (LOOP_PRESET=r5a, 4 requests at once, 1M window, 64K max_tokens,
+#                               # drafts, images, BF16 Tensor-Core LoRA); if the server already runs, says so and leaves it alone
+#   LOOP_PRESET=v41_t3 ./start.sh restart   # switch to v4.1@60 T=3 recurrent-depth preset (or v41_t2 / stock)
 #   SPILL_GIB=64 KV_SHARD=1 ./start.sh restart   # the ported spill v2 and KV sharding on, as the pair was validated
 #   ./start.sh restart          # stop both ranks (./stop.sh), then start again (e.g. after changing settings)
 #   CONTEXT=262144 ./start.sh restart
@@ -81,6 +82,7 @@ nccl_extra_collect
 check_workers
 need_workers
 port_validate
+loop_validate
 # the spill tier's directory on each Spark (scripts/port.sh): local disk, yours, outside the export and the model folders,
 # above SPILL_FLOOR_GIB; created when missing (DRY_RUN: not). Checked here, before the flags, the variables and the
 # tf.recipe.port label are made and before a running pair is compared with them: a spill tier that is on by default
@@ -90,6 +92,7 @@ port_spill_check
 # 0's HF snapshot is all symlinks, which the listing skips) — refused here, before anything is stopped (issue #61)
 port_engram_check
 port_map
+loop_map
 port_check_extra "$@"
 
 # rank 0's command (its serve flags need no link): built first, so the flags can be checked before anything is stopped
@@ -110,8 +113,8 @@ B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 source ./scripts/banner.sh
 echo
 banner
-printf '\n%s  Mia'"'"'s TensorFold Start Script%s\n' "$M" "$R"
-printf '%s  %s · 2 x DGX Spark · %s at once · %s-token window%s · EXL3 2.9 bpw · port %s%s\n\n' "$D" "$MODEL_ID" "$PARALLEL" "$CONTEXT" "$(port_summary)" "$PORT" "$R"
+printf '\n%s  Looped DeepSeek-V4.1-Flash TensorFold Start Script%s\n' "$M" "$R"
+printf '%s  %s · 2 x DGX Spark · %s at once · %s-token window%s%s · EXL3 2.9 bpw · port %s%s\n\n' "$D" "$MODEL_ID" "$PARALLEL" "$CONTEXT" "$(loop_summary)" "$(port_summary)" "$PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -145,6 +148,13 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   [[ "$live_head" == "$live_worker" ]] || die "the two running ranks disagree on the ported features ($live_head here, $live_worker on $(worker_host 1)): run ./start.sh restart"
   [[ "$live_head" == "$(port_identity)" ]] || \
     die "the running ranks use other spill / KV-shard / pool settings ($live_head, asked: $(port_identity)); run ./start.sh restart"
+  live_head=$(docker inspect -f '{{index .Config.Labels "tf.recipe.loop"}}' "$CONTAINER_NAME")
+  live_worker=$(worker 1 "docker inspect -f '{{index .Config.Labels \"tf.recipe.loop\"}}' '$CONTAINER_NAME'")
+  [[ -n "$live_head" && "$live_head" != '<no value>' ]] || live_head=off
+  [[ -n "$live_worker" && "$live_worker" != '<no value>' ]] || live_worker=off
+  [[ "$live_head" == "$live_worker" ]] || die "the two running ranks disagree on recurrent-depth loop settings ($live_head here, $live_worker on $(worker_host 1)): run ./start.sh restart"
+  [[ "$live_head" == "$(loop_identity)" ]] || \
+    die "the running ranks use other loop settings ($live_head, asked: $(loop_identity)); run ./start.sh restart"
   state=$(prepared_state) || die "cannot tell whether the setup is ready: see the error above"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "the requested configuration differs from the prepared server; run ./start.sh restart with the same settings (including ABLIT)"
@@ -208,6 +218,7 @@ fi
 # each rank's weight-file digest (cached beside the file). Nothing with SPILL_GIB=0.
 port_ident_map "$IMAGE"
 port_weights_check
+loop_files_check
 if (( ! DRY )); then
   # Preparation's marker cannot detect an export/root change since the last run.
   worker_files_check 1
@@ -271,9 +282,10 @@ ENGINE_ENV=("TF_DS_REPLAY_FLOOR=$REPLAY_FLOOR" "TF_DS_STREAMS=$PARALLEL" "TF_RDM
 (( PREFILL_INTERLEAVE_MS == 0 )) || ENGINE_ENV+=("TF_DS_PREFILL_INTERLEAVE_MS=$PREFILL_INTERLEAVE_MS")
 ENGINE_ENV+=(${PORT_ENV[@]+"${PORT_ENV[@]}"})   # the ported features' variables, the same on both ranks (scripts/port.sh)
 ENGINE_ENV+=(${PORT_IDENT_ENV[@]+"${PORT_IDENT_ENV[@]}"})   # the spill tier's identity, the same on both ranks
-while IFS='=' read -r name _; do ENGINE_ENV+=("$name=${!name}"); done < <(env | grep -E '^(TENSORFOLD|TF_DS|TF_SPILL|TF_FILL)_[A-Z0-9_]+=' | grep -vE '^TF_DS_(REPLAY_FLOOR|STREAMS|POOL|WINDOW|ROUND_ROWS|GRAPHS|GRAPH_CAP|HC_SIDE|L2_PREFETCH|ENGRAM_AIO|RANK_CACHE|KIT|ENGRAM|TOKEN_MAP)=' | grep -vE "^(${PORT_MAPPED_RE:-^$})=" || true)
+ENGINE_ENV+=(${LOOP_ENV[@]+"${LOOP_ENV[@]}"})   # recurrent-depth loop preset & LoRA settings, the same on both ranks (scripts/loop.sh)
+while IFS='=' read -r name _; do ENGINE_ENV+=("$name=${!name}"); done < <(env | grep -E '^(TENSORFOLD|TF_DS|TF_SPILL|TF_FILL)_[A-Z0-9_]+=' | grep -vE '^TF_DS_(REPLAY_FLOOR|STREAMS|POOL|WINDOW|ROUND_ROWS|GRAPHS|GRAPH_CAP|HC_SIDE|L2_PREFETCH|ENGRAM_AIO|RANK_CACHE|KIT|ENGRAM|TOKEN_MAP)=' | grep -vE "^(${PORT_MAPPED_RE:-^$})=" | grep -vE "^(${LOOP_MAPPED_RE:-^$})=" || true)
 envs() { local x; for x in "$@"; do printf -- '-e %q ' "$x"; done; }
-RUN_ARGS="--label tf.recipe.ablit=$(ablit_identity) --label tf.recipe.port=$(port_identity) --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
+RUN_ARGS="--label tf.recipe.ablit=$(ablit_identity) --label tf.recipe.port=$(port_identity) --label tf.recipe.loop=$(loop_identity) --gpus all --ipc=host --network host --ulimit memlock=-1 --ulimit stack=67108864 --cap-add IPC_LOCK --device /dev/infiniband"
 # each rank's container log rotates (LOG_MAX_SIZE, LOG_MAX_FILE; issue #49): the engine logs every response
 [[ -z "$LOG_MAX_SIZE" ]] || RUN_ARGS+=" --log-driver json-file --log-opt max-size=$LOG_MAX_SIZE --log-opt max-file=$LOG_MAX_FILE"
 DATA=/hf/$DATA_SUB
@@ -385,7 +397,7 @@ printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED_NAME" "$PORT" 
 cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED_NAME)
     Access   $( [[ "$API_KEY" == 1 ]] && echo "API key required: Authorization: Bearer \$(cat $API_KEY_FILE)" || echo "open: no key, anyone who reaches port $PORT can use it (API_KEY=1 requires one)")
-    Window   $CONTEXT tokens · $PARALLEL at once · EXL3 2.9 bpw · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off) · images on$(port_summary)
+    Window   $CONTEXT tokens · max_tokens $MAX_TOKENS · $PARALLEL at once · EXL3 2.9 bpw · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off) · images on$(loop_summary)$(port_summary)
     Logs     docker logs -f $CONTAINER_NAME   (rank 1: ssh $(worker_host 1) docker logs -f $CONTAINER_NAME)
     Restart  ./start.sh restart
     Stop     ./stop.sh

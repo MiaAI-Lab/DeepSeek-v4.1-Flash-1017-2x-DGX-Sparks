@@ -1,0 +1,359 @@
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 37f40bd..310f211 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -11,6 +11,7 @@
+ //! RDMA gathers are NCCL all-gathers (the same bytes).
+ const std = @import("std");
+ const cuda = @import("cuda");
++const core = @import("core");
+ const prompt = @import("prompt.zig");
+ const weights = @import("weights.zig");
+ const plan = @import("plan.zig");
+@@ -228,12 +229,21 @@ pub const Drafter = struct {
+     arows: u64,
+     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
+     graphs: ?*PassGraphs = null,
++    // optional distilled BF16 absorb-side bridge (TF_DS_DRAFT_BRIDGE_DIR), active only when loop_on == true
++    loop_bridge: ?Bridge = null,
+     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
+     streams: usize = 0,
+     steps: usize = 0,
+     drafts: [max_streams][max_block]i64 = undefined,
+     confs: [max_streams][max_block]f32 = undefined,
+ 
++    pub const Bridge = struct {
++        main_proj: u64 = 0, // bf16 [D, taps_w]
++        main_norm: u64 = 0, // bf16 [D]
++        wkv: [max_stages]u64 = @splat(0), // bf16 [hd, D]
++        kv_norm: [max_stages]u64 = @splat(0), // bf16 [hd]
++    };
++
+     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
+     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
+     pub fn init(e: *const Engine, a: *prompt.Arena, sp: plan.Split) !Drafter {
+@@ -256,6 +266,7 @@ pub const Drafter = struct {
+         dr.streams = 0;
+         dr.steps = 0;
+         dr.graphs = null;
++        dr.loop_bridge = null;
+         dr.rows = try a.take(6 * R * 8);
+         dr.bidx = try a.take(R * pick_pad * 8);
+         dr.wlo = try a.take(8);
+@@ -358,6 +369,62 @@ pub const Drafter = struct {
+         return dr;
+     }
+ 
++    /// Load optional distilled BF16 absorb-side bridge (`<TF_DS_DRAFT_BRIDGE_DIR>/bridge.safetensors`) for `loop_on == true`
++    /// (`T>=2` recurrent passes), leaving `loop_on == false` (`T=1`) on the untouched stock EXL3 bridge.
++    pub fn loadLoopBridge(dr: *Drafter, gpa: std.mem.Allocator, io: std.Io, e: *const Engine, a: *prompt.Arena) !void {
++        const raw_dir = std.c.getenv("TF_DS_DRAFT_BRIDGE_DIR") orelse std.c.getenv("DSGB10_DRAFT_BRIDGE_DIR") orelse return;
++        const dir = std.mem.span(raw_dir);
++        if (dir.len == 0) return;
++
++        var host_arena = std.heap.ArenaAllocator.init(gpa);
++        defer host_arena.deinit();
++        const ha = host_arena.allocator();
++
++        const st_path = try std.fs.path.join(ha, &.{ dir, "bridge.safetensors" });
++        var sf = try core.safetensors.File.open(gpa, io, st_path);
++        defer sf.close(io);
++
++        const c = e.c;
++        const d = c.hidden;
++        const hd = c.head_dim;
++        const S = dr.ds.blocks.len;
++        var br: Bridge = .{};
++        var total_bytes: usize = 0;
++
++        const mp = sf.get("mtp.0.main_proj.weight") orelse return error.MissingBridgeTensor;
++        if (!mp.is(.bf16, &.{ d, dr.taps_w })) return error.BridgeShapeMismatch;
++        br.main_proj = try a.take(mp.bytes.len);
++        try prompt.upload(e, br.main_proj, mp.bytes.ptr, mp.bytes.len);
++        total_bytes += mp.bytes.len;
++
++        const mn = sf.get("mtp.0.main_norm.weight") orelse return error.MissingBridgeTensor;
++        if (!mn.is(.bf16, &.{d})) return error.BridgeShapeMismatch;
++        br.main_norm = try a.take(mn.bytes.len);
++        try prompt.upload(e, br.main_norm, mn.bytes.ptr, mn.bytes.len);
++        total_bytes += mn.bytes.len;
++
++        var kb: [96]u8 = undefined;
++        for (0..S) |j| {
++            const wk = sf.get(try std.fmt.bufPrint(&kb, "mtp.{d}.attn.wkv.weight", .{j})) orelse return error.MissingBridgeTensor;
++            if (!wk.is(.bf16, &.{ hd, d })) return error.BridgeShapeMismatch;
++            br.wkv[j] = try a.take(wk.bytes.len);
++            try prompt.upload(e, br.wkv[j], wk.bytes.ptr, wk.bytes.len);
++            total_bytes += wk.bytes.len;
++
++            const kn = sf.get(try std.fmt.bufPrint(&kb, "mtp.{d}.attn.kv_norm.weight", .{j})) orelse return error.MissingBridgeTensor;
++            if (!kn.is(.bf16, &.{hd})) return error.BridgeShapeMismatch;
++            br.kv_norm[j] = try a.take(kn.bytes.len);
++            try prompt.upload(e, br.kv_norm[j], kn.bytes.ptr, kn.bytes.len);
++            total_bytes += kn.bytes.len;
++        }
++        try e.s.synchronize(); // ensure all async HtoD uploads complete before sf.close() unmaps the file
++        dr.loop_bridge = br;
++        std.log.info("dsv41-draft-bridge: loaded {s} ({d:.1} MiB BF16 absorb bridge for loop_on=true)", .{
++            dir,
++            @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0),
++        });
++    }
++
+     fn row(dr: *const Drafter, i: usize) u64 {
+         return dr.rows + i * max_rows * 8;
+     }
+@@ -366,6 +433,10 @@ pub const Drafter = struct {
+     /// [n, taps * D], contiguous) into every stage's ring, the last ring rows of them: main_x = RMSNorm(main_proj @
+     /// taps), each stage's wkv of it normed and roped into its ring row (position % ring).
+     pub fn absorb(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize) !void {
++        return dr.absorbMode(e, ch, pool, slot, taps, n, start, false);
++    }
++
++    pub fn absorbMode(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *Pool, slot: usize, taps: u64, n: usize, start: usize, loop_on: bool) !void {
+         if (n == 0 or slot >= pool.slots) return error.BadAbsorb;
+         const keep = @min(n, pool.ring);
+         const first = start + n - keep;
+@@ -378,12 +449,14 @@ pub const Drafter = struct {
+         }
+         try prompt.upload(e, dr.apos, &pos, keep * 8);
+         try prompt.upload(e, dr.arows, &rows, keep * 8);
++        const use_bridge = loop_on and dr.loop_bridge != null;
+         var off: usize = 0;
+         while (off < keep) : (off += 128) {
+             const m = @min(128, keep - off);
+-            try dr.mainKeys(e, ch, taps + (n - keep + off) * dr.taps_w * 2, m);
++            try dr.mainKeysMode(e, ch, taps + (n - keep + off) * dr.taps_w * 2, m, use_bridge);
+             for (dr.ds.blocks, 0..) |lay, j| {
+-                try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos + off * 8, pool.view(j, slot), pool.ring, dr.arows + off * 8, e.c.eps, true, e.c.rope_dim, dr.ao, m, e.c.head_dim);
++                const kvn = if (use_bridge) dr.loop_bridge.?.kv_norm[j] else lay.kv_norm;
++                try tri_norm.kvNormRope(e.t, dr.ak[j], kvn, e.plain.cos, e.plain.sin, dr.apos + off * 8, pool.view(j, slot), pool.ring, dr.arows + off * 8, e.c.eps, true, e.c.rope_dim, dr.ao, m, e.c.head_dim);
+             }
+         }
+         pool.absorbed[slot] = start + n;
+@@ -392,6 +465,10 @@ pub const Drafter = struct {
+     /// Drafter.absorb_many: every item's rows in one pass over the pool's planes (ring row slot * ring + position %
+     /// ring); the caller sets each slot's `absorbed` (eager: the kept length, known after sampling).
+     pub fn absorbMany(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, items: []const Item) !void {
++        return dr.absorbManyMode(e, ch, pool, items, false);
++    }
++
++    pub fn absorbManyMode(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, items: []const Item, loop_on: bool) !void {
+         var n: usize = 0;
+         var pos: [max_absorb]i64 = undefined;
+         var rows: [max_absorb]i64 = undefined;
+@@ -408,17 +485,28 @@ pub const Drafter = struct {
+         if (n == 0) return;
+         try prompt.upload(e, dr.apos, &pos, n * 8);
+         try prompt.upload(e, dr.arows, &rows, n * 8);
+-        try dr.mainKeys(e, ch, dr.at, n);
++        const use_bridge = loop_on and dr.loop_bridge != null;
++        try dr.mainKeysMode(e, ch, dr.at, n, use_bridge);
+         for (dr.ds.blocks, 0..) |lay, j| {
+-            try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
++            const kvn = if (use_bridge) dr.loop_bridge.?.kv_norm[j] else lay.kv_norm;
++            try tri_norm.kvNormRope(e.t, dr.ak[j], kvn, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
+         }
+     }
+ 
+-    /// main_x = RMSNorm(main_proj @ taps) of n rows, then every stage's wkv of it (stage_kv: one group).
+-    fn mainKeys(dr: *Drafter, e: *const Engine, ch: *const Chunk, taps: u64, n: usize) !void {
++    /// main_x = RMSNorm(main_proj @ taps) of n rows, then every stage's wkv of it (stage_kv: one group, or cuBLAS BF16 when loop_bridge active).
++    fn mainKeysMode(dr: *Drafter, e: *const Engine, ch: *const Chunk, taps: u64, n: usize, use_bridge: bool) !void {
+         const c = e.c;
+         const d = c.hidden;
+         const hd = c.head_dim;
++        if (use_bridge) {
++            const br = dr.loop_bridge.?;
++            try e.blas.linearBf16(taps, br.main_proj, dr.ay, n, dr.taps_w, d);
++            try tri_basic.rmsnorm(e.t, dr.ay, d, br.main_norm, dr.ax, d, c.eps, n, d);
++            for (0..dr.ds.blocks.len) |j| {
++                try e.blas.linearBf16(dr.ax, br.wkv[j], dr.ak[j], n, d, hd);
++            }
++            return;
++        }
+         try prompt.grouped(e, ch, n, &.{dr.ds.main_proj}, &.{taps}, &.{dr.taps_w}, &.{dr.ay}, &.{d}, &.{.bf16});
+         try tri_basic.rmsnorm(e.t, dr.ay, d, dr.ds.main_norm, dr.ax, d, c.eps, n, d);
+         const S = dr.ds.blocks.len;
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index c9093c2..06b184c 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -784,7 +784,8 @@ pub const Lanes = struct {
+     fn placeParts(self: *Lanes, k: *kv_lanes.Kv, s: *lanes.Stream, size: usize, slot: usize, len: usize) !PlacedParts {
+         var src: ?*Snap = null;
+         const want_loop = self.m.loop != null and s.wantsLoop();
+-        if (!(want_loop and !self.m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
++        const no_replay = self.m.dump_feats_dir != null or (want_loop and !self.m.loop.?.cfg.replay);
++        if (!no_replay) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             if (self.usable(sn, len) and sn.loop_on == want_loop) src = sn else s.reuse_failed = true;
+         };
+@@ -997,7 +998,8 @@ pub const Lanes = struct {
+         const want_loop = m.loop != null and s.wantsLoop();
+         var kept: ?*Snap = if (parted) |pp| pp.kept else null;
+         var moved = if (parted) |pp| pp.moved else false;
+-        if (parted == null and !(want_loop and !m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
++        const no_replay = m.dump_feats_dir != null or (want_loop and !m.loop.?.cfg.replay);
++        if (parted == null and !no_replay) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
+             if (self.usable(sn, len) and sn.loop_on == want_loop) {
+@@ -1105,7 +1107,7 @@ pub const Lanes = struct {
+             }
+             try m.setImages(spans.items, rows.items);
+         }
+-        const replay = if (want_loop and !m.loop.?.cfg.replay) 0 else (len -| m.cfg.window);
++        const replay = if (no_replay) 0 else (len -| m.cfg.window);
+         var start: usize = 0;
+         if (kept) |sn| {
+             if (try self.begin(.snap_restore)) {
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 954e507..5ceba29 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -168,6 +168,9 @@ pub const Model = struct {
+     request_cap: usize = 0,
+     window_cap: usize = 0,
+     kvs: ?shard_ops.KvShard = null,
++    dump_feats_dir: ?[]const u8 = null,
++    dump_seq_id: u32 = 0,
++    dump_chunk_id: u32 = 0,
+ 
+     /// Loads rank o.rank's weights from the lane's rank cache, links the ranks (rank 0 listens on o.port), opens NCCL
+     /// and sets up every buffer. Needs `ctx` current on this thread.
+@@ -203,6 +206,12 @@ pub const Model = struct {
+         m.prof = false;
+         m.timer = null;
+         m.ptimer = null;
++        m.dump_feats_dir = if (std.c.getenv("TF_DS_DUMP_FEATS_DIR")) |v| blk: {
++            const s = std.mem.span(v);
++            break :blk if (s.len > 0) s else null;
++        } else null;
++        m.dump_seq_id = 0;
++        m.dump_chunk_id = 0;
+         m.t_enqueue = 0;
+         m.t_forward = 0;
+         m.t_absorb = 0;
+@@ -381,6 +390,7 @@ pub const Model = struct {
+         if (o.drafts) {
+             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
+             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
++            try m.dr.?.loadLoopBridge(gpa, io, &m.eng, &m.arena);
+             if (o.graphs) {
+                 m.pgraphs = draft.PassGraphs.init(gpa);
+                 m.dr.?.graphs = &m.pgraphs.?;
+@@ -1144,6 +1154,10 @@ pub const Model = struct {
+         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+         if (m.loop) |lp| lp.setFillSlot(slot, m.rings, m.eng.ringBytes());
+         m.fill_slot = slot;
++        if (m.dump_feats_dir != null) {
++            m.dump_seq_id += 1;
++            m.dump_chunk_id = 0;
++        }
+     }
+ 
+     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
+@@ -1351,11 +1365,14 @@ pub const Model = struct {
+         }
+         try prompt.head(e, ch);
+         if (pt) |t| try t.mark(m.stream, .head);
++        if (m.dump_feats_dir != null) try m.dumpChunkFeats(seq, start, active_lp != null);
+         if (m.dr) |*dr| {
+-            // its taps (the tap layers side by side) into the slot's drafter rings
++            // its taps (the tap layers side by side) into the slot's drafter rings (only the last ring rows are read)
+             const dw = c.hidden;
+-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
++            const keep = @min(ch.n, m.dpool.?.ring);
++            const skip = ch.n - keep;
++            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j) + skip * dw * 2, dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, keep);
++            try dr.absorbMode(e, ch, &m.dpool.?, m.fill_slot, dr.at, keep, ch.start + skip, active_lp != null);
+         }
+         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
+         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
+@@ -1367,6 +1384,61 @@ pub const Model = struct {
+         return true;
+     }
+ 
++    fn dumpChunkFeats(m: *Model, seq: []const i32, start: usize, loop_on: bool) !void {
++        const dir = m.dump_feats_dir orelse return;
++        const e = &m.eng;
++        const c = e.c;
++        const ch = &m.ch;
++        const n = ch.n;
++        const d = c.hidden;
++        if (c.dspark_taps.slice().len != 3) return error.UnexpectedTapCount;
++
++        // Compute yraw = collapse(ch.h, ch.pre) into ch.x (bf16 [n, D]; ch.pending was flushed by prompt.head)
++        try tri_basic.collapse(e.t, ch.h, ch.pre, ch.x, n, d);
++        try m.stream.synchronize();
++        if (m.rank != 0) return;
++
++        try std.Io.Dir.cwd().createDirPath(m.io, dir);
++        const feat_cols = 4 * d;
++        const t0 = try m.gpa.alloc(u16, n * d);
++        defer m.gpa.free(t0);
++        const t1 = try m.gpa.alloc(u16, n * d);
++        defer m.gpa.free(t1);
++        const t2 = try m.gpa.alloc(u16, n * d);
++        defer m.gpa.free(t2);
++        const yr = try m.gpa.alloc(u16, n * d);
++        defer m.gpa.free(yr);
++
++        const d_drv = m.ctx.d;
++        try d_drv.check(d_drv.api.cuMemcpyDtoH_v2(t0.ptr, prompt.tapRows(e, ch, 0), n * d * 2), "cuMemcpyDtoH");
++        try d_drv.check(d_drv.api.cuMemcpyDtoH_v2(t1.ptr, prompt.tapRows(e, ch, 1), n * d * 2), "cuMemcpyDtoH");
++        try d_drv.check(d_drv.api.cuMemcpyDtoH_v2(t2.ptr, prompt.tapRows(e, ch, 2), n * d * 2), "cuMemcpyDtoH");
++        try d_drv.check(d_drv.api.cuMemcpyDtoH_v2(yr.ptr, ch.x, n * d * 2), "cuMemcpyDtoH");
++
++        const packed_rows = try m.gpa.alloc(u16, n * feat_cols);
++        defer m.gpa.free(packed_rows);
++        for (0..n) |r| {
++            @memcpy(packed_rows[r * feat_cols + 0 * d ..][0..d], t0[r * d ..][0..d]);
++            @memcpy(packed_rows[r * feat_cols + 1 * d ..][0..d], t1[r * d ..][0..d]);
++            @memcpy(packed_rows[r * feat_cols + 2 * d ..][0..d], t2[r * d ..][0..d]);
++            @memcpy(packed_rows[r * feat_cols + 3 * d ..][0..d], yr[r * d ..][0..d]);
++        }
++
++        var path_buf: [512]u8 = undefined;
++        const mode_tag = if (loop_on) "l2b" else "t1";
++        const fname = try std.fmt.bufPrint(&path_buf, "{s}/{s}_{d:04}_c{d:02}.bin", .{ dir, mode_tag, m.dump_seq_id, m.dump_chunk_id });
++        var file = try std.Io.Dir.cwd().createFile(m.io, fname, .{});
++        defer file.close(m.io);
++        const hdr = [8]i32{ 1, @intFromBool(loop_on), @intCast(n), @intCast(d), @intCast(m.dump_seq_id), @intCast(m.dump_chunk_id), @intCast(start), 0 };
++        const hdr_bytes = std.mem.sliceAsBytes(&hdr);
++        const tok_bytes = std.mem.sliceAsBytes(seq[start .. start + n]);
++        const row_bytes = std.mem.sliceAsBytes(packed_rows);
++        try file.writePositionalAll(m.io, hdr_bytes, 0);
++        try file.writePositionalAll(m.io, tok_bytes, hdr_bytes.len);
++        try file.writePositionalAll(m.io, row_bytes, hdr_bytes.len + tok_bytes.len);
++        m.dump_chunk_id += 1;
++    }
++
+     /// The prompt's logits (its last row's, the ranks' columns in rank order) after a fill's last chunk.
+     pub fn promptLogits(m: *const Model) u64 {
+         return m.ch.head_g;
+@@ -1411,7 +1483,7 @@ pub const Model = struct {
+                 items[n] = .{ .slot = @intCast(rows.slots.?[win.row]), .taps = m.rd.taps + win.row * dr.taps_w * 2, .n = win.n, .start = @intCast(rows.pos[win.row]) };
+                 n += 1;
+             }
+-            if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
++            if (n > 0) try dr.absorbManyMode(e, &m.ch, &m.dpool.?, items[0..n], loop_on);
+         }
+         try m.stream.synchronize();
+         if (m.prof) m.t_absorb = m.now() - t1;
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 746d5f1..8673d74 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -171,6 +171,9 @@ fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+     if (std.mem.eql(u8, mode, "auto")) {
+         return if (!thinking or isLowEffort(effort)) 1 else 0;
+     }
++    if (std.mem.eql(u8, mode, "effort_any")) {
++        return if (isHighEffort(effort)) 0 else 1;
++    }
+     if (std.mem.eql(u8, mode, "effort")) {
+         return if (thinking and isHighEffort(effort)) 0 else 1;
+     }

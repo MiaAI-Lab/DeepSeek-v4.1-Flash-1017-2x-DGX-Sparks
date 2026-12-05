@@ -616,8 +616,10 @@ EOF
   # docker commands (the lines after "[dry-run] rank ...") into <out>
   grun() {
     local tree=$1 out=$2; shift 2
+    local extra=()
+    [[ "$tree" == port ]] && extra=(LOOP_PRESET=stock MAX_TOKENS=32768)
     env -i PATH="$G_T/bin:$PATH" HOME="$G_T/home" WORKER=u@10.9.0.2 DRY_RUN=1 PREPARE=0 IMAGE=tensorfold-dsv41:golden \
-      HF_CACHE="$G_T/home/hf" STATE_DIR="$G_T/state" LOG_DIR="$G_T/logs" CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 "$@" \
+      HF_CACHE="$G_T/home/hf" STATE_DIR="$G_T/state" LOG_DIR="$G_T/logs" CONTEXT=1048576 PARALLEL=8 ROUND_ROWS=16 ${extra[@]+"${extra[@]}"} "$@" \
       "$b4" "$G_T/$tree/start.sh" > "$G_T/$out.log" 2>&1 || { echo "start.sh ($tree) failed:"; tail -5 "$G_T/$out.log"; return 1; }
     awk 'p { print; p = 0 } /^\[dry-run\] rank [01] / { p = 1 }' "$G_T/$out.log" > "$G_T/$out"
     [[ "$(wc -l < "$G_T/$out" | tr -d ' ')" == 2 ]] || { echo "start.sh ($tree) printed no two docker commands:"; tail -5 "$G_T/$out.log"; return 1; }
@@ -629,7 +631,7 @@ EOF
   gcap_sed='s/ (--graph-cap |-e TF_DS_GRAPH_CAP=)[0-9]+//'   # 0033's two tokens, which the base has not
   gcmp() {
     local out=$1 pool=$2 tok x b=${GBASE:-base.out}; shift 2
-    x=$(sed -E -e 's/ --label tf\.recipe\.port=[^ ]+//' -e 's/ --log-driver json-file --log-opt max-size=[^ ]+ --log-opt max-file=[^ ]+//' -e "$gcap_sed" "$G_T/$out")
+    x=$(sed -E -e 's/ --label tf\.recipe\.(port|loop)=[^ ]+//g' -e 's/ --log-driver json-file --log-opt max-size=[^ ]+ --log-opt max-file=[^ ]+//' -e "$gcap_sed" "$G_T/$out")
     [[ "$(grep -c -- ' --label tf\.recipe\.port=' "$G_T/$out")" == 2 ]] || { echo "not both ranks carry tf.recipe.port"; return 1; }
     [[ "$(sed -n 1p "$G_T/$out")" == *" --aio 1 --graph-cap 128 "* && "$(sed -n 2p "$G_T/$out")" == *" -e TF_DS_GRAPHS=1 -e TF_DS_GRAPH_CAP=128 "* ]] || { echo "not both ranks carry the graph cap (0033: --graph-cap, TF_DS_GRAPH_CAP)"; return 1; }
     [[ "$(grep -c -- ' --log-driver json-file --log-opt max-size=100m --log-opt max-file=3 ' "$G_T/$out")" == 2 ]] || { echo "not both ranks carry the container log's rotation (LOG_MAX_SIZE, #49)"; return 1; }
@@ -649,7 +651,7 @@ EOF
   check_ "golden: LOG_MAX_SIZE= (empty) leaves the daemon's log settings: no rotation flags (#49)" '
     grun port nolog.out SPILL_GIB=0 KV_SHARD=0 LOG_MAX_SIZE= || exit 1
     ! grep -q -- "--log-opt" "$G_T/nolog.out" || { echo "a rotation flag with LOG_MAX_SIZE empty"; exit 1; }
-    diff "$G_T/base.out" <(sed -E -e "s/ --label tf\.recipe\.port=[^ ]+//" -e "$gcap_sed" "$G_T/nolog.out")'
+    diff "$G_T/base.out" <(sed -E -e "s/ --label tf\.recipe\.(port|loop)=[^ ]+//g" -e "$gcap_sed" "$G_T/nolog.out")'
   check_ "golden: GRAPH_CAP=0 (keep every graph) reaches both ranks; a bad GRAPH_CAP refuses the start; a raw TF_DS_GRAPH_CAP export loses; GRAPHS=0 sends no --graph-cap (0033, #69)" '
     grun port cap0.out SPILL_GIB=0 KV_SHARD=0 GRAPH_CAP=0 || exit 1
     [[ "$(sed -n 1p "$G_T/cap0.out")" == *" --graph-cap 0 "* && "$(sed -n 2p "$G_T/cap0.out")" == *" -e TF_DS_GRAPH_CAP=0 "* ]] || { echo "GRAPH_CAP=0 is not on both ranks"; exit 1; }
