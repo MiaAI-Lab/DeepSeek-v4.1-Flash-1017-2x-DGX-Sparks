@@ -2,7 +2,7 @@
 
 Turnkey two-node **NVIDIA DGX Spark** (GB10, 2× 128 GB unified memory, ConnectX-7 RoCE TP=2) serving recipe for **Looped DeepSeek-V4.1-Flash-1017 EXL3 (`2.9-bpw`)** on TensorFold's native Zig/CUDA engine.
 
-> **The pitch:** By adding adaptive recurrent depth (`R5-A@300`, `T=2` only inside high-effort `<think>`), EXL3-calibrated `LoopCD` (`ω=0.15`), and fused cuBLAS BF16 Tensor-Core LoRA (`42 → 14` GEMMs/layer) directly into TensorFold's native Zig engine, this recipe **recovers 100% of `2.9-bpw` quantization loss on two desktop DGX Sparks** — tying `4× H200` full-precision coding (**`90.6%` / `48/53`** on LiveCodeBench v6 @ 64K) and doubling multi-turn agentic accuracy (**`26.3% → 52.6%`** on `Agentic19`) at **`47.9 tok/s` looped / `68–87 tok/s` fast** (`1.11×` stock suite wall time) with the full **1,048,576-token window** and lossless **DSpark** speculative decoding intact.
+> **The pitch:** By adding adaptive recurrent depth (`R5-A@300`, `35.4M` params, `T=2` only inside high-effort `<think>`), EXL3-calibrated `LoopCD` (`ω=0.15`), and fused cuBLAS BF16 Tensor-Core LoRA (`42 → 14` GEMMs/layer) directly into TensorFold's native Zig engine, this recipe **doubles multi-turn agentic accuracy (`26.3% → 52.6%` on `Agentic19`) without sacrificing single-shot coding (`90.6%` / `48/53` on LiveCodeBench v6 @ `64K`, tying `4× H200` full precision)** — breaking a coding-vs-agentic trade-off even full precision had — at **`48–52 tok/s` looped / `87 tok/s` post-`</think>`** (`1.11×` Stock `all33` wall time) with the full **1,048,576-token window** and lossless **DSpark** speculative decoding intact.
 
 ---
 

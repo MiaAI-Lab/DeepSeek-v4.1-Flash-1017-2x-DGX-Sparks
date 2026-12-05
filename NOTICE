@@ -58,3 +58,14 @@ Claim script (tools/claims)
 
 NVIDIA PyTorch container (nvcr.io/nvidia/pytorch:26.07-py3)
   The image's base, under NVIDIA's container license and its components' own licenses.
+
+Modifications in Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks (Apache-2.0, section 4)
+  https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks
+  Copyright 2026 Mikehutu. Apache License, Version 2.0.
+  Added native recurrent-depth engine patches zig/patches/0069..0073 (CUDA recurrent core + LoopCD-Hidden, adaptive
+  effort_think dual-graph gating + isolated prefix cache, OpenAI logprobs/json_schema/JsonFenceFilter hardening,
+  DSpark bridge + ring-bound fix, fused pre-scaled BF16 Tensor-Core LoRA + T=3 + subset coda), preset/adapter
+  automation (scripts/loop.sh, scripts/loop_test.sh, adapter staging in scripts/prepare.sh), and benchmark evidence
+  (docs/recurrent-depth-benchmarks.md, docs/evidence/).
+  Downloads Jason Titus's recurrent-depth loop adapters (https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+  at prepare time; those weights retain their upstream license and are not redistributed in this repository.
