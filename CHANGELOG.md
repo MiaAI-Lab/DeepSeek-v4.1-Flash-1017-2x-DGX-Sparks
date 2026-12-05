@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `zig/patches/0091-prefill-slice.patch` (`TF_DS_PREFILL_SLICE=n`, off unless set; needs `TF_DS_PREFILL_INTERLEAVE_MS`): a prompt chunk runs in slices of n layers with one decode round between two slices. On a GB10 pair with n=5, the longest freeze of a decoding stream beside a 5418-token prompt fell from 1.29 to 0.46 s, at a cost of about 248 ms per chunk on the prompt's own first token (21 percent on the long prompt under load). It is a fairness change, not a throughput one: the stalled time is unchanged and spread over more, shorter gaps (the author's engine line). By **Lukasz Raczylo ([lukaszraczylo](https://github.com/lukaszraczylo))**, [pull request #107](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/107).
 - `zig/patches/0090-step-ahead.patch` and `STEP_AHEAD` (off by default): when a reply ends and nothing else runs or waits,
   rank 0 reads the reply ahead while the client runs its tools, so an agent's next request resumes past its own previous
   reply. #66's patch rebased onto `fbbc971` and `0001`-`0038`, with the review fixes from #66 (a finished job leaves
