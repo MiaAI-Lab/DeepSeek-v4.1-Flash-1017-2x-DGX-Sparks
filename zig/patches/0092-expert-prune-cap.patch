@@ -1,3 +1,155 @@
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 8503b89e9..8b877c47c 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -271,6 +271,146 @@ extern "C" __global__ void tf_ds_iota_vis_kernel(const long long* vis, long long
+     }
+ }
+ 
++// Routed-expert top-p prune of a decode window (expert_prune.zig's pruneWindow, op for op), in place on the router's
++// output, one thread a row. A slot the rule drops becomes pick -1, weight 0; the kept weights are scaled by total / kept
++// sum (renorm). With cap > 0 the window then keeps only its cap heaviest experts (the rows' kept shares summed in row
++// and slot order, ties to the lower id), and each row also its cap_min heaviest picks. apply 0 only counts. stats
++// (nullable) u64 [6]: windows, distinct before, distinct after, dropped slots, rows, dropped weight share in millionths.
++// pick/wts [rows, slots] (the routed slots first); one block of 64.
++struct TfDsPrune { float topp; int min_k, renorm, apply, topk, slots, rows, cap, cap_min; };
++#define TF_DS_PRUNE_ROWS 64
++#define TF_DS_PRUNE_TOPK 8
++#define TF_DS_PRUNE_EXPERTS 512
++extern "C" __global__ void __launch_bounds__(TF_DS_PRUNE_ROWS) tf_ds_expert_prune_kernel(int* pick, float* wts, TfDsPrune a, unsigned long long* stats) {
++    __shared__ unsigned mb[16], ma[16], acc[3], ins[16];
++    __shared__ int sp[TF_DS_PRUNE_ROWS * TF_DS_PRUNE_TOPK];
++    __shared__ float sf[TF_DS_PRUNE_ROWS * TF_DS_PRUNE_TOPK], score[TF_DS_PRUNE_EXPERTS];
++    const int r = threadIdx.x;
++    if (r < 16) { mb[r] = 0; ma[r] = 0; ins[r] = 0; }
++    if (r < 3) acc[r] = 0;
++    __syncthreads();
++    int* pk = pick + r * a.slots;
++    float* w = wts + r * a.slots;
++    int p[8], rank[8], live = 0;
++    float f[8], ex[8], tot = 0.f;
++    bool keep[8], ok = false;
++    if (r < a.rows) {
++        for (int i = 0; i < a.topk; ++i) {
++            p[i] = pk[i];
++            keep[i] = true;
++            if (p[i] < 0) continue;
++            ++live;
++            tot = __fadd_rn(tot, w[i]);
++            if (stats && p[i] < 512) atomicOr(&mb[p[i] >> 5], 1u << (p[i] & 31));
++        }
++        ok = live > 0 && tot > 0.f && !isinf(tot);
++        if (ok) {
++            for (int i = 0; i < a.topk; ++i) f[i] = p[i] >= 0 ? __fdiv_rn(w[i], tot) : 0.f;
++            for (int i = 0; i < a.topk; ++i) {
++                rank[i] = 0;
++                if (p[i] < 0) continue;
++                for (int j = 0; j < a.topk; ++j) rank[i] += p[j] >= 0 && (f[j] > f[i] || (f[j] == f[i] && j < i));
++            }
++            float run = 0.f;
++            for (int k = 0; k < live; ++k)
++                for (int i = 0; i < a.topk; ++i)
++                    if (p[i] >= 0 && rank[i] == k) { ex[i] = run; run = __fadd_rn(run, f[i]); }
++            const int floor_k = a.min_k > 1 ? a.min_k : 1;
++            for (int i = 0; i < a.topk; ++i)
++                if (p[i] >= 0) keep[i] = rank[i] < floor_k || ex[i] < a.topp;
++        }
++        if (a.cap > 0)
++            for (int i = 0; i < a.topk; ++i) {
++                const bool in = ok && p[i] >= 0 && p[i] < TF_DS_PRUNE_EXPERTS && keep[i];
++                sp[r * TF_DS_PRUNE_TOPK + i] = in ? p[i] : -1;
++                sf[r * TF_DS_PRUNE_TOPK + i] = in ? f[i] : 0.f;
++            }
++    }
++    if (a.cap > 0) {
++        // over the window's picks only: an expert's score is summed once, at its first pick, in row and slot order;
++        // score[x] < 0 marks a pick that is not an expert's first
++        __syncthreads();
++        const int ne = a.rows * TF_DS_PRUNE_TOPK;
++        for (int x = r; x < ne; x += TF_DS_PRUNE_ROWS) {
++            const int e = (x % TF_DS_PRUNE_TOPK) < a.topk ? sp[x] : -1;
++            float s = -1.f;
++            if (e >= 0) {
++                bool first = true;
++                for (int y = 0; y < x && first; ++y) first = !((y % TF_DS_PRUNE_TOPK) < a.topk && sp[y] == e);
++                if (first) {
++                    s = 0.f;
++                    for (int y = x; y < ne; ++y)
++                        if ((y % TF_DS_PRUNE_TOPK) < a.topk && sp[y] == e) s = __fadd_rn(s, sf[y]);
++                }
++            }
++            score[x] = s;
++        }
++        __syncthreads();
++        for (int x = r; x < ne; x += TF_DS_PRUNE_ROWS) {
++            if (score[x] < 0.f) continue;
++            const int e = sp[x];
++            int k = 0;
++            for (int y = 0; y < ne; ++y)
++                k += score[y] >= 0.f && (score[y] > score[x] || (score[y] == score[x] && sp[y] < e));
++            if (k < a.cap) atomicOr(&ins[e >> 5], 1u << (e & 31));
++        }
++        __syncthreads();
++    }
++    if (r < a.rows) {
++        if (ok) {
++            int kept = 0;
++            float ks = 0.f, mass = 0.f;
++            for (int i = 0; i < a.topk; ++i) {
++                if (p[i] < 0) continue;
++                if (a.cap > 0 && keep[i] && rank[i] >= a.cap_min &&
++                    (p[i] >= TF_DS_PRUNE_EXPERTS || !((ins[p[i] >> 5] >> (p[i] & 31)) & 1u)))
++                    keep[i] = false;
++                if (keep[i]) { ++kept; ks = __fadd_rn(ks, w[i]); }
++                else mass = __fadd_rn(mass, f[i]);
++            }
++            if (kept < live) {
++                if (a.apply) {
++                    const float g = __fdiv_rn(tot, ks);
++                    for (int i = 0; i < a.topk; ++i) {
++                        if (p[i] < 0) continue;
++                        if (keep[i]) { if (a.renorm) w[i] = __fmul_rn(w[i], g); }
++                        else { pk[i] = -1; w[i] = 0.f; }
++                    }
++                }
++                atomicAdd(&acc[0], (unsigned)(live - kept));
++                atomicAdd(&acc[2], (unsigned)(mass * 1e6f + 0.5f));
++            }
++        } else if (a.cap > 0 && live > a.cap_min) {
++            // a row with no usable weight sum keeps its first cap_min live slots (route's heaviest): every row then
++            // keeps its picks in the cap's set and at most cap_min more, which bounds the window's places
++            int seen = 0;
++            for (int i = 0; i < a.topk; ++i) {
++                if (p[i] < 0) continue;
++                keep[i] = seen < a.cap_min;
++                ++seen;
++                if (!keep[i] && a.apply) { pk[i] = -1; w[i] = 0.f; }
++            }
++            atomicAdd(&acc[0], (unsigned)(live - a.cap_min));
++        }
++        if (stats) {
++            atomicAdd(&acc[1], 1u);
++            for (int i = 0; i < a.topk; ++i)
++                if (p[i] >= 0 && keep[i] && p[i] < 512) atomicOr(&ma[p[i] >> 5], 1u << (p[i] & 31));
++        }
++    }
++    __syncthreads();
++    if (stats && r == 0) {
++        int before = 0, after = 0;
++        for (int i = 0; i < 16; ++i) { before += __popc(mb[i]); after += __popc(ma[i]); }
++        atomicAdd(stats, 1ull);
++        atomicAdd(stats + 1, (unsigned long long)before);
++        atomicAdd(stats + 2, (unsigned long long)after);
++        atomicAdd(stats + 3, (unsigned long long)acc[0]);
++        atomicAdd(stats + 4, (unsigned long long)acc[1]);
++        atomicAdd(stats + 5, (unsigned long long)acc[2]);
++    }
++}
++
+ // rounds.py _candidates_fast where the pool takes every block (contexts up to nblocks * bsize keys): a row's block mask
+ // (torch's bool, as u8) = the block's maximum (amax: a NaN wins) above -inf, or the block is the row's newest,
+ // (vis - 1) // bsize (floor division). score [rows, nb * bsize] fp32 (row stride ss), vis [rows], out [rows, nb] (row
+
 diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
 index 5ac250b..656b62f 100644
 --- a/zig/src/families/dsv41/draft.zig
