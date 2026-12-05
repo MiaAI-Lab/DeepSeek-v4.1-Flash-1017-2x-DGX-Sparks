@@ -32,3 +32,7 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # Optional spill-v2 protections, effective only with SPILL_GIB > 0; both default off.
 # SPILL_TTL_H=24
 # SPILL_MEM_FLOOR_GIB=3.5
+
+# Short request lanes:
+# TF_DS_SHORT_RESERVE_LANES=2 # Reserve lanes for short requests (e.g. 2 of 8)
+# TF_DS_SHORT_MAX_TOKENS=40960 # Max uncached prompt + max_tokens to qualify as short (default: 40960)
