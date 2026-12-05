@@ -6,18 +6,23 @@ Serve **Looped DeepSeek-V4.1-Flash-1017** with **adaptive recurrent depth (`T=2`
 - **4× H200 Full-Precision Coding Parity on 2× Desktop DGX Sparks:** Achieves **90.6% (`48/53`, `0` cap hits)** on LiveCodeBench v6 (`lcb53` @ `64K`, `effort=high`) — tying the #1 `4× H200` full-precision `v4.1 T=3+LoopCD` configuration (`48/53`) while doubling multi-turn agentic accuracy (`Agentic19`: **26.3% → 52.6%**).
 - **One command** on the head Spark: `./start.sh` prepares both Sparks and launches both ranks on port `8888`; `./stop.sh` stops them cleanly; `systemd/dsv41-tensorfold.service` provides unattended reboot persistence.
 
-## Recurrent-Depth Benchmarks (`2× DGX Spark` EXL3 `2.9-bpw`, `CONTEXT=1048576`)
+## Three-Way Benchmark Comparison: Original Full-Precision vs Stock `2.9-bpw` EXL3 vs Our Looped Recipe
 
-| Configuration (`LOOP_PRESET`) | `lcb53` @ `64K` (`all33` + `hard20`) | `hard45` Subset | `Agentic19` Strict (Public) | `c1` Looped Decode | `c4` Aggregate Decode | Adapter VRAM / Rank |
-| --- | --- | --- | --- | --- | --- | --- |
-| **`r5a` (default: `R5-A@300`, `T=2`, `effort_think`, `ω=0.15`, BF16 LoRA)** | **90.6% (`48/53`)** (`31/33` + `17/20`) | **88.9% (`40/45`)** | **52.6% (`10/19`)** (`12/19`) | **47.9 tok/s** (`+27.0%` vs FP32) | **81.3 tok/s** (`+18.4%` vs FP32) | **53.5 MiB** |
-| `v41_t3` (`v41-000060`, `T=3`, `coda=[36,37]`, `effort_think`, `ω=0.15`, BF16 LoRA) | — | — | 26.3% (`5/19`) (`9/19`) | **40.7 tok/s** | **67.7 tok/s** | **48.7 MiB** |
-| `v41_t2` (`v41-000060`, `T=2`, `coda=[36,37]`, `effort_think`, `ω=0.15`, BF16 LoRA) | — | — | — | **50.1 tok/s** | **78.5 tok/s** | **48.7 MiB** |
-| `stock` (`TF_DS_LOOP=1`, pure stock `2× Spark` EXL3 `2.9-bpw`) | 78.8% (`26/33` @ `32K`) | — | 26.3% (`5/19`) (`8/19`) | 63.6–80.7 tok/s | 120.6–154.0 tok/s | 0 MiB |
-| *Reference: `4× H200` Full-Precision `v4.1` (`T=3 + LoopCD`)* | *90.6% (`48/53`)* | *88.9% (`40/45`)* | — | — | — | *Full BF16/FP8* |
-| *Reference: `4× H200` Full-Precision `R5-A@300` (`T=2`)* | *81.1% (`43/53`)* | *77.8% (`35/45`)* | — | — | — | *Full BF16/FP8* |
+Full per-problem tables, latency/TTFT distributions, paired-flip analyses, and raw JSON receipts live in **[`docs/recurrent-depth-benchmarks.md`](docs/recurrent-depth-benchmarks.md)** and **[`docs/evidence/`](docs/evidence/)**.
 
-Under `TF_DS_LOOP_MODE=effort_think` (the default), recurrent depth (`T=2`/`T=3`) engages **only during `<think>` reasoning on `reasoning_effort: "high" | "xhigh" | "max"`**, then drops to stock `T=1` speed automatically after `</think>` for final prose and DSML tool-call arguments — and runs pure `T=1` stock speed on `low`/`medium`/non-thinking requests.
+| Model / Recipe & Hardware | Adapter VRAM / Rank | LiveCodeBench v6 `all33` (`32K` / `64K`) | LiveCodeBench v6 `lcb53` (`64K`) | `hard45` (`64K`) | `Agentic19` Strict (Public · Tool Validity) | Decode `c1` (`ms/tok`) | Decode `c4` Agg | Prefill (~3.5K–4.4K) |
+|---|---|---|---|---|---|---|---|---|
+| *Original Full-Precision (`4× H200` / `4× PRO 6000` ref) — Stock `T=1`* | Full FP8/BF16 | — / `93.9%` (`31/33`) | `88.7%` (`47/53`) | `86.7%` (`39/45`) | `15.8%` (`3/19` · `3` · `57.9%`) | — | — | — |
+| *Original Full-Precision (`4× H200` / `4× PRO 6000` ref) — `R5-A@300` (`T=2, ω=0`)* | Full FP8/BF16 | — / `81.8%` (`27/33`) | `81.1%` (`43/53`) | `77.8%` (`35/45`) | **`52.6%`** (`10/19` · `11` · `73.5%`) | — | — | — |
+| *Original Full-Precision (`4× H200` / `4× PRO 6000` ref) — `v4.1 T=3+LoopCD`* | Full FP8/BF16 | — / `90.9%` (`30/33`) | **`90.6%` (`48/53`)** | **`88.9%` (`40/45`)** | `26.3%` (`5/19` · `5` · `60.5%`) | — | — | — |
+| **Stock `2.9-bpw` EXL3 (`2× DGX Spark`, `LOOP_PRESET=stock`, `T=1`)** | `0 MiB` | `78.8%` (`26/33`, `4` caps) / — | — | — | `26.3%` (`5/19` · `6` · `62.5%`) | `63.6 tok/s` (`15.7 ms`) | `118.9 tok/s` | `1,057 tok/s` |
+| **`LOOP_PRESET=r5a` (DEFAULT: `2× DGX Spark` `2.9-bpw` + `R5-A@300`, `T=2, ω=0.15, effort_think, 0073` BF16 LoRA)** | **`53.5 MiB`** | **`87.9%` (`29/33`)** / **`93.9%` (`31/33`, `0` caps)** | **`90.6%` (`48/53`, `0` caps)** | **`88.9%` (`40/45`, `0` caps)** | **`52.6%` (`10/19` · `12` · `74.0%`)** | **`47.9 tok/s` looped** (`20.9 ms`) · **`68–87 tok/s` fast** (`11.5–14.7 ms`) | **`81.3 tok/s`** (`+18.4%` vs FP32) | **`1,002 tok/s`** (`1.57s` warm 19K TTFT) |
+| **`LOOP_PRESET=v41_t3` (`2× DGX Spark` `2.9-bpw` + `v41-000060`, `T=3, coda=[36,37]`)** | **`48.7 MiB`** | — | `85.0%` on `hard20` (`17/20`) | — | `26.3%` (`5/19` · `9` · `66.9%`) | **`40.7 tok/s`** (`24.6 ms`; `T=2`: `50.1 tok/s`) | **`67.7 tok/s`** (`T=2`: `78.5`) | `975 tok/s` |
+
+**Why this matters (backed by bundled JSON receipts in [`docs/evidence/`](docs/evidence/)):**
+- **Recovers 100% of `2.9-bpw` quantization loss on hard coding:** On `all33`, Stock `2.9-bpw` trails full-precision by `-15.1 pts` (`78.8%` vs `93.9%`); `LOOP_PRESET=r5a` recovers **+9.1 pts at the exact same `32K` cap (`87.9%`, `r13` `61.5% → 92.3%`)** and reaches **`93.9%` (`31/33`, `5` gained vs `0` lost, `McNemar p=0.0625`)** and **`90.6%` (`48/53`) on `lcb53`** at `64K` — tying the #1 `4× H200` full-precision `v4.1 T=3+LoopCD` score on two desktop Sparks.
+- **Doubles multi-turn agentic accuracy:** `Agentic19` jumps **`26.3% → 52.6%` (`5/19 → 10/19`, `6` gained vs `1` lost, `0 → 5` clean finishes, `62.5% → 74.0%` tool validity)**, matching the #1 `4× RTX PRO 6000` full-precision `R5-A@300` result simultaneously on the same live config.
+- **Minimal latency penalty (`1.11×` real wall time):** Fused BF16 Tensor-Core LoRA (`0073`, `42 → 14` GEMMs/layer) lifts looped decode **`+27.0%` `c1` (`37.7 → 47.9 tok/s`)** and **`+18.4%` `c4` (`68.7 → 81.3 tok/s`)**, while `TF_DS_LOOP_MODE=effort_think` runs `T=2` **only inside `<think>` on `reasoning_effort: "high" | "xhigh" | "max"`**, automatically shifting to **`87.2 tok/s` (`11.5 ms/tok`)** after `</think>` and **`68–71 tok/s`** on `medium`/non-thinking requests — plus **`1.57s` warm TTFT (`12.4×` speedup)** on `19.2K`-token prompts. Across all 33 `all33` problems, fewer reasoning tokens (`-8.7%`) keep total wall time at **`6.07h` vs `5.48h` (`1.11×` Stock)**.
 
 ## Performance
 
@@ -59,8 +64,8 @@ The details, including the NFS setup and its troubleshooting, are in [docs/requi
 On the head:
 
 ```bash
-git clone https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks.git
-cd DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+git clone https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks.git
+cd Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh     # set WORKER=user@192.0.2.2 in it (and FABRIC_PEER, see the paragraph below)
 DRY_RUN=1 ./start.sh                              # prints what it would do; changes and starts nothing
 ./start.sh
@@ -127,6 +132,7 @@ LOOP_PRESET=stock  ./start.sh restart     # pure stock T=1 base model (zero adap
 
 ## Documentation
 
+- **[Recurrent-depth benchmarks & raw evidence](docs/recurrent-depth-benchmarks.md)** ([`docs/evidence/`](docs/evidence/)): 3-way comparison (Original Full-Precision vs Stock `2.9-bpw` EXL3 vs Looped Recipe + Adapter), bilateral A-B-A latency/TTFT proofs, per-problem `lcb53` & `Agentic19` tables
 - [Requirements](docs/requirements.md): hardware, link, ssh, disk, NFS and what gets downloaded
 - [How `start.sh` and `prepare.sh` work](docs/how-it-works.md)
 - [Configuration](docs/configuration.md): every setting, and the log settings

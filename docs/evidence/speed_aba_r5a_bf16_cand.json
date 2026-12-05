@@ -1,0 +1,260 @@
+{
+  "arm": "p31_clean_r5a_bf16_cand",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "timestamp": "2026-12-04T22:30:35Z",
+  "qualify": {
+    "thinking_off": {
+      "ok": true,
+      "wall_s": 0.259,
+      "reply": "323"
+    },
+    "tool_call": {
+      "ok": true,
+      "wall_s": 1.126,
+      "calls": [
+        {
+          "id": "call_db28dfd324d8d8c02eb2eed9",
+          "type": "function",
+          "function": {
+            "name": "get_cluster_temp",
+            "arguments": "{\"node\":\"gx10-a\",\"unit\":\"celsius\"}"
+          }
+        }
+      ]
+    },
+    "json_schema": {
+      "ok": true,
+      "wall_s": 0.486,
+      "raw": "{\"factors\": [2, 2, 3, 7]}"
+    },
+    "health_ok": true,
+    "health": {
+      "status": "ok",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "model_ids": [
+        "DeepSeek-V4.1-Flash-1017"
+      ],
+      "max_batch_size": 4,
+      "warming": false,
+      "prompt_tokens_total": 447,
+      "cached_tokens_total": 0,
+      "generation_tokens_total": 175,
+      "memory": {
+        "active": 113355364644,
+        "cache": 0,
+        "peak": 113355364644
+      },
+      "live": {
+        "connections": 0,
+        "waiting": 0,
+        "decode_tokens_per_second": 40.0,
+        "prefill_tokens_per_second": 267.6
+      },
+      "pair": {
+        "service_refused": 0,
+        "pair_failed": 0,
+        "busy_ms": 0,
+        "stall_ms": 120000,
+        "stalled": false,
+        "broken": false
+      }
+    }
+  },
+  "c1_loop": {
+    "stats": {
+      "n": 6,
+      "median": 47.907,
+      "mean": 51.956,
+      "min": 43.102,
+      "max": 77.165,
+      "iqr": 9.441
+    },
+    "raw": [
+      77.165,
+      43.102,
+      47.209,
+      48.443,
+      47.554,
+      48.26
+    ],
+    "metrics": {
+      "prompt_tokens_total": 447.0,
+      "prompt_tokens_cached_total": 0.0,
+      "generation_tokens_total": 1536.0,
+      "mtp_drafted_total": 1628.0,
+      "mtp_accepted_total": 996.0,
+      "request_decode_seconds": 0.0,
+      "mtp_accept_pct": 61.18,
+      "metric_decode_tps": 0.0
+    }
+  },
+  "c1_fast_t1": {
+    "stats": {
+      "n": 6,
+      "median": 68.108,
+      "mean": 66.792,
+      "min": 58.025,
+      "max": 70.814,
+      "iqr": 7.308
+    },
+    "raw": [
+      67.749,
+      58.025,
+      68.467,
+      65.109,
+      70.59,
+      70.814
+    ],
+    "metrics": {
+      "prompt_tokens_total": 299.0,
+      "prompt_tokens_cached_total": 0.0,
+      "generation_tokens_total": 1536.0,
+      "mtp_drafted_total": 1547.0,
+      "mtp_accepted_total": 1028.0,
+      "request_decode_seconds": 0.0,
+      "mtp_accept_pct": 66.45,
+      "metric_decode_tps": 0.0
+    }
+  },
+  "c4_loop": {
+    "stats": {
+      "n": 4,
+      "median": 81.335,
+      "mean": 81.209,
+      "min": 80.404,
+      "max": 81.764,
+      "iqr": 1.222
+    },
+    "raw": [
+      81.74,
+      80.404,
+      81.764,
+      80.93
+    ],
+    "metrics": {
+      "prompt_tokens_total": 1223.0,
+      "prompt_tokens_cached_total": 0.0,
+      "generation_tokens_total": 4096.0,
+      "mtp_drafted_total": 3841.0,
+      "mtp_accepted_total": 2570.0,
+      "request_decode_seconds": 0.0,
+      "mtp_accept_pct": 66.91,
+      "metric_decode_tps": 0.0
+    }
+  },
+  "prefill_2k": {
+    "stats": {
+      "n": 3,
+      "median": 1002.15,
+      "mean": 1000.993,
+      "min": 991.68,
+      "max": 1009.15,
+      "iqr": 17.47
+    },
+    "raw": [
+      991.68,
+      1002.15,
+      1009.15
+    ]
+  },
+  "greedy8": [
+    {
+      "idx": 0,
+      "wall_s": 3.542,
+      "tok_per_s": 72.276,
+      "prompt_tokens": 57,
+      "completion_tokens": 256,
+      "sha256": "437757e67f57227e",
+      "text_head": "<think>We need answer. Need solve linear equation over integers? 7x-19=3x+45. Subtract 3x:4x-19=45 add19:4x=64 x=16. Verify LHS 7*16-19=112-19=93. RHS 3*16+45=48+45=93. Over integers x=16. Need concise. Maybe mention integer solution. Final",
+      "token_ids": []
+    },
+    {
+      "idx": 1,
+      "wall_s": 5.4542,
+      "tok_per_s": 46.936,
+      "prompt_tokens": 65,
+      "completion_tokens": 256,
+      "sha256": "4f225b890ba9c88c",
+      "text_head": "<think>We need answer. Need parse P31-G2 likely problem. Need write iterative Python function gcd_list(xs: list[int]) -> int and trace [48,64,80]. Need likely compute gcd of list iteratively. Need provide function and trace. Need consider e",
+      "token_ids": []
+    },
+    {
+      "idx": 2,
+      "wall_s": 4.5998,
+      "tok_per_s": 55.655,
+      "prompt_tokens": 46,
+      "completion_tokens": 256,
+      "sha256": "ab91defa21fbd30a",
+      "text_head": "<think>We need answer proof by contradiction sqrt6 irrational. Need craft. Need maybe mention assume rational in lowest terms. Let's produce concise. Need ensure proof by contradiction. Let sqrt6 = a/b with integers, gcd=1, b nonzero. Then ",
+      "token_ids": []
+    },
+    {
+      "idx": 3,
+      "wall_s": 5.3942,
+      "tok_per_s": 47.458,
+      "prompt_tokens": 61,
+      "completion_tokens": 256,
+      "sha256": "531bd77e4308c488",
+      "text_head": "<think>We need answer. Need parse problem. \"P31-G4: State and prove the invariant of binary search on a sorted array a[0..n) for lower_bound(x).\" Likely from algorithms course. Need state invariant and prove. Need be precise. lower_bound(x)",
+      "token_ids": []
+    },
+    {
+      "idx": 4,
+      "wall_s": 3.841,
+      "tok_per_s": 66.649,
+      "prompt_tokens": 60,
+      "completion_tokens": 256,
+      "sha256": "340fea4d63c1fecc",
+      "text_head": "<think>We need answer. Need derive closed form sum k*3^k k=1..n and check n=3. Need likely formula. Let's derive. Sum k r^k = r(1 - (n+1)r^n + n r^{n+1})/(1-r)^2 for r !=1. For r=3: 3(1 - (n+1)3^n + n 3^{n+1})/(1-3)^2 = 3(1 - (n+1)3^n + 3n ",
+      "token_ids": []
+    },
+    {
+      "idx": 5,
+      "wall_s": 5.5248,
+      "tok_per_s": 46.336,
+      "prompt_tokens": 47,
+      "completion_tokens": 256,
+      "sha256": "adf1ce15567c3a54",
+      "text_head": "<think>We need answer to user. They ask \"P31-G6: Implement Kahn's topological sort in Python and explain cycle detection.\" Need provide implementation and explanation. Likely coding problem. Need be concise but complete. Need include Python",
+      "token_ids": []
+    },
+    {
+      "idx": 6,
+      "wall_s": 4.3545,
+      "tok_per_s": 58.79,
+      "prompt_tokens": 56,
+      "completion_tokens": 256,
+      "sha256": "166ee59c6ffd7f9e",
+      "text_head": "<think>We need answer compute step by step and check modulo 11. Need be careful. 53*47 -29*31. Compute: 53*47 = 50*47 +3*47=2350+141=2491. 29*31=30*31 -31=930-31=899. Difference 2491-899=1592. Check modulo 11: 53 mod11=9? 44 remainder9. 47 ",
+      "token_ids": []
+    },
+    {
+      "idx": 7,
+      "wall_s": 5.0559,
+      "tok_per_s": 50.633,
+      "prompt_tokens": 58,
+      "completion_tokens": 256,
+      "sha256": "7576030aaa99c1bb",
+      "text_head": "<think>We need answer. Need solve. Problem P31-G8 maybe prime triplets p,p+4,p+8. Need find all primes p. Let's reason.\n\nWe need primes p such that p, p+4, p+8 all prime. Mod 3: primes >3 are \u00b11 mod3. Consider p mod3. If p\u22611 mod3, p+8\u22611+2\u22610",
+      "token_ids": []
+    }
+  ],
+  "comparison": {
+    "ref_arm": "p31_clean_r5a_fp32_c1",
+    "c1_loop_median_ratio": 1.2698,
+    "c4_loop_median_ratio": 1.1845,
+    "prefill_2k_median_ratio": 0.997,
+    "greedy8_exact_matches": "5/8",
+    "greedy8_common_prefix_words": [
+      256,
+      256,
+      49,
+      256,
+      256,
+      98,
+      256,
+      9
+    ],
+    "greedy8_median_prefix_words": 256.0
+  }
+}
