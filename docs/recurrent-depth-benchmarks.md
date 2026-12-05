@@ -64,6 +64,17 @@ From [`docs/evidence/gates_adaptive_and_api.json`](evidence/gates_adaptive_and_a
 | **Long-Prompt Prefix Cache (`19,239` prompt tokens)** (`Gate-Cache`) | Cold `effort=high`: **`19.492s`** → Warm `effort=high`: **`1.566s`** (**`12.4×`**) | `18,432` tokens cached (`95.8%`); warm `medium`: **`1.309s`**; strict `T=1`/`T=2` snapshot isolation (`t1_t2_isolated: true`) |
 | **Long-Context Needle Retrieval (`L2`, `DRAFTS=1`)** (`Gate Needle`) | **`65,310` tok:** PASS (`89.42s`) · **`126,206` tok:** PASS (`184.26s`) | Exact passkey match at `96.3%` of test window; `0` memguard kills |
 
+### 2.3 Engram Storage Prefill A/B: USB4 NVMe Enclosure vs Dual Internal PCIe NVMe
+
+Every prefill chunk performs random `4 KiB` AIO reads from the `190 GiB` Engram tables on both ranks, so the slower storage device gates both Sparks. Moving rank 1's Engram tables from a local USB-attached NVMe enclosure (`293.6 µs/4KiB`, `3,406 IOPS`) to internal PCIe NVMe (`76.7 µs/4KiB`, `13,039 IOPS` — `3.83×` lower latency) **more than doubled cold prefill** ([receipt](evidence/prefill_ab_usb_vs_nvme.json)):
+
+| Uncached Prompt Length | BEFORE (Rank 1 Engram on USB NVMe) | AFTER (Dual Internal PCIe NVMe) | Speedup |
+|---|---:|---:|---:|
+| **`7,693` tokens** (`enable_thinking=false`) | `1,057.1 tok/s` (`7.28s` TTFT) | **`2,116.1 tok/s`** (`3.53–3.77s` TTFT) | **`2.00×`** |
+| **`15,373` tokens** (`enable_thinking=false`) | `1,043.9 tok/s` (`14.76s` TTFT) | **`2,249.3 tok/s`** (`6.85–6.87s` TTFT) | **`2.15×`** |
+| **`30,733` tokens** (`enable_thinking=false`) | `1,025.4 tok/s` (`30.02s` TTFT) | **`2,280.8 tok/s`** (`13.52s` TTFT) | **`2.22×`** |
+| **`11,309` tokens** (`effort=high`, `T=2` looped) | `~1,002 tok/s` | **`2,108.7 tok/s`** (`5.36s` prefill, **`51.8 tok/s`** looped decode) | **`~2.10×`** |
+
 ---
 
 ## 3. Coding Quality Proof — LiveCodeBench v6 (`all33`, `r13`, `hard20_disjoint`, `lcb53`)
@@ -186,4 +197,5 @@ All sanitized machine-generated JSON receipts committed directly in this reposit
 - [`docs/evidence/speed_v41_T3_bf16.json`](evidence/speed_v41_T3_bf16.json) — Isolated `v41-000060` (`T=3`, 3-pass, subset `coda=[36,37]`, BF16 LoRA)
 - [`docs/evidence/gates_adaptive_and_api.json`](evidence/gates_adaptive_and_api.json) — `Gate A1` (adaptive fast/deep + mixed `c4`), `Gate A2` (`</think>` `2.38×` shift), `Gate-Cache` (`19.2K` `12.4×` warm TTFT), `65K`/`126K` needle, and `Gate B2` (`logprobs`/`json_schema`/tools)
 - [`docs/evidence/lcb53_per_problem.json`](evidence/lcb53_per_problem.json) — Every single problem (`53/53`) of LiveCodeBench v6 (`all33` + `hard20_disjoint`) with pass/fail, tokens, wall time, and finish reason
+- [`docs/evidence/prefill_ab_usb_vs_nvme.json`](evidence/prefill_ab_usb_vs_nvme.json) — Controlled BEFORE/AFTER cold prefill A/B (`7.7K`/`15.4K`/`30.7K` + `11.3K` `T=2` looped) moving rank 1 Engram from USB NVMe (`293.6 µs/4KiB`) to internal PCIe NVMe (`76.7 µs/4KiB`) → **`2.00×–2.22×`** prefill speedup (`2,281 tok/s`)
 - [`docs/evidence/agentic19_per_task.json`](evidence/agentic19_per_task.json) — Every single task (`19/19`) of `Agentic19` across Stock `2.9-bpw`, `LOOP_PRESET=r5a`, and `LOOP_PRESET=v41_t3`
