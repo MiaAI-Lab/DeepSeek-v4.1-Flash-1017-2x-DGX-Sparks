@@ -13,7 +13,7 @@ Protocol differences (such as `max_tokens=32768` vs `65536`, hardware class, and
 | **Hardware / Memory** | 4× datacenter GPUs (`384–564 GB` VRAM) | **2× desktop DGX Sparks** (`256 GB` unified) | **2× desktop DGX Sparks** (`256 GB` unified) | **2× desktop DGX Sparks** (`256 GB` unified) |
 | **Base Checkpoint + Adapter** | Full FP8/BF16 (~`552B` MoE) | `196 GiB` EXL3 `2.9-bpw` (`0 MiB` adapter) | `196 GiB` EXL3 + **`53.5 MiB/rank`** BF16 LoRA | `196 GiB` EXL3 + **`48.7 MiB/rank`** BF16 LoRA |
 | **Live Context / Default Output** | `64K` eval cap | `1,048,576` ctx / `32K`–`64K` | **`1,048,576` ctx / `65,536` default** | `1,048,576` ctx / `65,536` default |
-| **Steady Free RAM (Head / Worker)** | — | `~6.7 / 8.4 GiB` | **`6.14 / 7.76 GiB`** (`0` memguard kills) | `~6.2 / 7.8 GiB` (`0` memguard kills) |
+| **Steady Free RAM (Head / Worker)** | — | `~6.7 / 8.4 GiB` | **`6.14–6.30 / 7.76–7.83 GiB`** (`0` memguard kills) | `~6.2 / 7.8 GiB` (`0` memguard kills) |
 | **LiveCodeBench v6 `all33` (`32K` apples-to-apples)** | — | `78.8%` (`26/33`, `4` cap hits) | **`87.9%`** (`29/33` strict / `90.9%` lenient, `+9.1 pts`) | — |
 | **LiveCodeBench v6 `r13` hardest (`32K`)** | — | `61.5%` (`8/13`, `3` cap hits) | **`92.3%`** (`12/13`, **`+30.8 pts`**, `0` cap hits) | — |
 | **LiveCodeBench v6 `all33` (`64K`)** | `93.9%` (`31/33` Stock) · `90.9%` (`v4.1 T=3+CD`) | *see `32K` row above* | **`93.9%` (`31/33`, `0` cap hits)** | — |
@@ -23,9 +23,9 @@ Protocol differences (such as `max_tokens=32768` vs `65536`, hardware class, and
 | **`Agentic19` Strict (Public Tests)** | `15.8%` (`3/19`) Stock · **`52.6%` (`10/19` / `11`) `R5-A`** · `26.3%` (`5/19`) `v4.1` | `26.3%` (`5/19` / `6`, `0` clean finishes) | **`52.6%` (`10/19` / `12`, `5` clean finishes)** | `26.3%` (`5/19` / `9`, `2` clean finishes) |
 | **`Agentic19` Tool-Call Validity** | `57.9%` Stock · `73.5%` `R5-A` · `60.5%` `v4.1` | `62.5%` | **`74.0%`** | `66.9%` |
 | **Decode `c1` Fast / Post-`</think>`** | — | `63.6 tok/s` (`15.7 ms/tok`, `think`) · `80.7` prose | **`68.1–70.8 tok/s`** (`14.1–14.7 ms/tok`) · **`87.2 tok/s`** post-`</think>` | `~68–71 tok/s` (`effort_think` fast path) |
-| **Decode `c1` Looped (`effort=high` `<think>`)** | — | `63.6 tok/s` (`15.7 ms/tok`, `T=1`) | **`47.91 tok/s`** (`20.9 ms/tok`, `+27.0%` vs FP32) | **`40.73 tok/s`** (`24.6 ms/tok`; `T=2`: `50.06 tok/s`) |
+| **Decode `c1` Looped (`effort=high` `<think>`)** | — | `63.6 tok/s` (`15.7 ms/tok`, `T=1`) | **`47.91 tok/s`** isolated A-B-A (`+27.0%` vs FP32) · **`51.8 tok/s`** post-NVMe live check | **`40.73 tok/s`** (`24.6 ms/tok`; `T=2`: `50.06 tok/s`) |
 | **Decode `c4` Aggregate Throughput** | — | `118.85 tok/s` (`29.7`/stream) | **`81.33 tok/s`** (`20.3`/stream, `+18.4%` vs FP32) | **`67.68 tok/s`** (`16.9`/stream; `T=2`: `78.49 tok/s`) |
-| **Prefill Throughput (~3.5K–4.4K tok)** | — | `1,056.8 tok/s` (`3.31s` for `3,502` tok) | **`1,002.2 tok/s`** (`0%` regression vs FP32) | `975.0 tok/s` (`T=2`: `1,005.6 tok/s`) |
+| **Prefill Throughput (Uncached)** | — | `1,056.8 tok/s` *(3.5K, rank-1 USB NVMe; `~2.1–2.3K` on dual internal NVMe)* | **`2,109–2,281 tok/s`** *(7.7K–30.7K, dual internal PCIe NVMe, §2.3; earlier USB-NVMe A-B-A: `1,002.2 tok/s`, `0%` vs FP32)* | `975.0 tok/s` *(rank-1 USB NVMe; `T=2`: `1,005.6 tok/s`)* |
 | **Warm Prefix Cache TTFT (`19,239` tok)** | — | `1.309s` (`18,432` cached = `95.8%`) | **`1.566s`** (`18,432` cached = `95.8%`, **`12.4×`** vs `19.49s` cold) | Same `0070` cache path |
 | **End-to-End `all33` Wall Time (`c=4`)** | — | `5.48h` (`19,734s` sum, `586s` med/prob) | **`6.07h`** (`21,837s` sum, **`1.11×` Stock**, `-8.7%` fewer tokens) | — |
 
@@ -37,7 +37,7 @@ Protocol differences (such as `max_tokens=32768` vs `65536`, hardware class, and
 
 ### 2.1 Bilateral A-B-A Speed Proof for `0073` Fused BF16 Tensor-Core LoRA (`CONTEXT=1048576`)
 
-All five arms below were measured on an isolated, firewalled port (`:8889` over SSH tunnel, zero background LAN clients) using identical prompt sets (`n=6` uncached `c1` prompts × `256` tokens, `n=4` concurrent `c4` batches × `1,024` tokens, `n=3` uncached prefill prompts, `DRAFTS=1`, `GRAPHS=1`).
+All five arms below were measured on an isolated, firewalled port (`:8889` over SSH tunnel, zero background LAN clients) using identical prompt sets (`n=6` uncached `c1` prompts × `256` tokens, `n=4` concurrent `c4` batches × `1,024` tokens, `n=3` uncached prefill prompts, `DRAFTS=1`, `GRAPHS=1`). *Note: these A-B-A runs were captured while rank 1's Engram tables lived on a local USB4 NVMe enclosure (`~975–1,057 tok/s` prefill across all arms), prior to migrating rank 1's Engram to internal PCIe NVMe in §2.3 (`2,109–2,281 tok/s` cold prefill, `2.00×–2.22×`).*
 
 | Arm (Receipt) | LoRA Compute & Adapter RAM | `c1` Median (`tok/s`) | `c1` Inter-Token Latency (`ms/tok`) | `c1` DSpark Accept | `c4` Aggregate (`tok/s`) | `c4` Per-Stream (`tok/s`) | Prefill (`tok/s`) |
 |---|---|---:|---:|---:|---:|---:|---:|

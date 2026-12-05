@@ -3,7 +3,7 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # FABRIC_PEER=192.0.2.12       # the worker's CX7 address, when WORKER is reached over another network
 # NFS_SERVER=192.0.2.1         # the head's address the worker mounts the checkpoint from (default: its address on the link)
 # HF_CACHE=/models/hf          # this Spark's Hugging Face cache, if it is not ~/.cache/huggingface (it needs ~505 GB free)
-# WORKER_ENGRAM_DIR='$HOME/.cache/dsv41-tensorfold/engram-1bae0e10'     # on the worker: Engram's tables (~203 GB)
+# WORKER_ENGRAM_DIR='$HOME/.cache/dsv41-tensorfold/engram-1bae0e10'     # on the worker: Engram's tables (~190 GiB) — keep on internal PCIe NVMe (not USB/NFS) for ~2,280 tok/s prefill
 # WORKER_CACHE_DIR='$HOME/.cache/dsv41-tensorfold/rank-cache-c178a012'  # on the worker: rank 1's weight file (~106 GB)
 # LOOP_PRESET=r5a             # recurrent-depth preset: r5a (default: T=2, effort_think, omega=0.15, BF16 LoRA; 90.6% LCB@64K),
 #                             # v41_t3 (v41-000060 T=3), v41_t2 (v41-000060 T=2), or stock (pure stock T=1)
