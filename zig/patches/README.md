@@ -131,6 +131,15 @@ and `SPILL_MEM_FLOOR_GIB` (host `MemAvailable` floor) with spill enabled. Both
 default to zero, preserving current retention and admission. Example: set
 `SPILL_TTL_H=24` and `SPILL_MEM_FLOOR_GIB=3.5` alongside `SPILL_GIB`.
 
+## Optional picture resume metrics
+
+`0088-picture-resume-metrics.patch` publishes four low-overhead counters for
+`0043`: vision tower runs, pictures skipped because a resumed kept state already
+holds them, pictures still needed after the resume point, and picture rows
+installed and sent. The lane thread updates plain counters and the existing
+status snapshot publishes them; there are no clock reads, GPU synchronizations,
+allocations, or picture-data copies.
+
 The memory check includes the configured staging reserve, refuses new writes,
 lookups and reads when memory is insufficient or unknown, and allows admitted
 operations to finish. Expired points are excluded from lookup/read; cache access

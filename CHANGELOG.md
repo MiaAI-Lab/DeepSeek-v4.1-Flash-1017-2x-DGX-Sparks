@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `zig/patches/0088-picture-resume-metrics.patch` (none, always on for vision checkpoints): publishes four
+  low-overhead counters for `0043` through the existing status snapshot: vision tower runs, pictures skipped because a
+  resumed kept state already holds them, pictures still needed after the resume point, and picture rows installed and
+  sent. Text-only families publish none, and the counters add no clock reads, GPU synchronizations, allocations or
+  picture-data copies. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #132](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/132).
 - Native image builds are staged: a compiler stage adds the checksum-verified Zig archive, the engine and inputs builders keep checkouts, patches and Zig caches out of the serving image, and the runtime stage copies only the complete `/opt/tensorfold` install tree from the same pinned NVIDIA base. BuildKit cache mounts retain compiler work across source and patch rebuilds; the engine and inputs builds remain sequential. The runtime image keeps NVIDIA's entrypoint, environment and the pinned Python dependencies. By **Takle
   ([christiantakle](https://github.com/christiantakle))**, [pull request
   #141](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/141).
