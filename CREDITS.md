@@ -289,3 +289,5 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
 
 "DeepSeek" belongs to DeepSeek; "DGX Spark" and "GB10" belong to NVIDIA. This recipe is not affiliated with or endorsed
 by DeepSeek, NVIDIA, the TensorFold authors or BertholomusAI.
+- **`zig/patches/0095-dsv41-recurrent-loop.patch`** (`TF_DS_LOOP`, `TF_DS_LOOP_DIR`, `TF_DS_LOOP_CD_OMEGA`, off by default): the recurrent-depth loop adapter (`R5-A@300` / `R4-B'@200`), `LoopCD-Hidden` spec and LiveCodeBench v6 harness were authored by **Jason Titus** ([jasontitus](https://github.com/jasontitus)) in [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval); ported into TensorFold's Zig/CUDA engine and calibrated (`omega=0.15`) for EXL3 2.9-bpw at 1M context on 2x DGX Spark by **Mike** ([Mikehutu](https://github.com/Mikehutu)); adapted to the fork's prefill-slice `sliceRun` tree for Tier C.
+
