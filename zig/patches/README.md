@@ -157,3 +157,15 @@ metadata keeps an argument fragment such as `}` from being mistaken for it.
 Legacy XML calls remain held until the reply ends. OpenAI chat keep-alives use a
 standard empty `chat.completion.chunk`; Responses keeps its SSE comment and
 Messages its native ping, all from the existing silence clock.
+
+## Optional step-ahead prompt pass
+
+`0090-step-ahead.patch` (`STEP_AHEAD=1`, rank 0 only, off by default) reads a
+finished reply ahead while the client runs its tools: a background prompt pass of
+prompt + reply, cut at its last 2,048-row chunk end before the window and kept
+there. An agent's next request resumes past its own previous reply instead of
+reading it again. Up to the kept point the pass is that request's own cold pass,
+so replies keep their bits. A queued pass yields to any arrival; a running one is
+cancelled by an arrival it is not the prefix of. It never runs beside another
+stream and never parks on a disk restore; it stays off while `TF_FILL_CHUNKS` is
+set. With the switch off, a finished job leaves `admitted` before it is freed.
