@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `zig/patches/0089-stream-single-call-heartbeat.patch` (none, always on): streams the first DSML call when
+  `parallel_tool_calls: false` while still returning at most one call. The final parser stays authoritative for the
+  closing brace, and explicit internal close metadata keeps an argument fragment such as `}` from being mistaken for
+  it. Legacy XML calls remain held until the reply ends; OpenAI chat keep-alives use a standard empty
+  `chat.completion.chunk`, Responses keeps its SSE comment and Messages its native ping, all from the existing silence
+  clock. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #133](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/133).
 - `zig/patches/0088-picture-resume-metrics.patch` (none, always on for vision checkpoints): publishes four
   low-overhead counters for `0043` through the existing status snapshot: vision tower runs, pictures skipped because a
   resumed kept state already holds them, pictures still needed after the resume point, and picture rows installed and

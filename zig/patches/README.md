@@ -131,6 +131,14 @@ and `SPILL_MEM_FLOOR_GIB` (host `MemAvailable` floor) with spill enabled. Both
 default to zero, preserving current retention and admission. Example: set
 `SPILL_TTL_H=24` and `SPILL_MEM_FLOOR_GIB=3.5` alongside `SPILL_GIB`.
 
+The memory check includes the configured staging reserve, refuses new writes,
+lookups and reads when memory is insufficient or unknown, and allows admitted
+operations to finish. Expired points are excluded from lookup/read; cache access
+prunes unpinned expired points. This is not a background deletion timer, a
+secure-erasure feature or a guarantee against host OOM. Creation age persists
+across restarts. No cache-format change is introduced. The same values reach
+both ranks. See `docs/spill-protections.md` for validation scope.
+
 ## Optional picture resume metrics
 
 `0088-picture-resume-metrics.patch` publishes four low-overhead counters for
@@ -140,10 +148,12 @@ installed and sent. The lane thread updates plain counters and the existing
 status snapshot publishes them; there are no clock reads, GPU synchronizations,
 allocations, or picture-data copies.
 
-The memory check includes the configured staging reserve, refuses new writes,
-lookups and reads when memory is insufficient or unknown, and allows admitted
-operations to finish. Expired points are excluded from lookup/read; cache access
-prunes unpinned expired points. This is not a background deletion timer, a
-secure-erasure feature or a guarantee against host OOM. Creation age persists
-across restarts. No cache-format change is introduced. The same values reach
-both ranks. See `docs/spill-protections.md` for validation scope.
+## Optional streamed single-call DSML replies
+
+`0089-stream-single-call-heartbeat.patch` streams the first DSML call when
+`parallel_tool_calls: false` while still returning at most one call. The final
+parser remains authoritative for the closing brace, and explicit internal close
+metadata keeps an argument fragment such as `}` from being mistaken for it.
+Legacy XML calls remain held until the reply ends. OpenAI chat keep-alives use a
+standard empty `chat.completion.chunk`; Responses keeps its SSE comment and
+Messages its native ping, all from the existing silence clock.
