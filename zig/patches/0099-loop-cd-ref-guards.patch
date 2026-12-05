@@ -1,0 +1,31 @@
+# dsv41 loop: guard the LoopCD ref copies by cd_ref on the prompt path (fix to 0095)
+#
+# With TF_DS_LOOP>1 and TF_DS_LOOP_CD_OMEGA set (any nonzero omega), every request failed on both ranks: rank 0
+# logged `error: cuBLAS status 14` then a sticky `cuStreamIsCapturing: CUDA_ERROR_ILLEGAL_ADDRESS (700)`, rank 1
+# first bad op `cuMemcpyHtoDAsync: CUDA_ERROR_ILLEGAL_ADDRESS (700)`. The same build with TF_DS_LOOP_CD_OMEGA=0
+# served requests fine, which isolated the fault to the LoopCD path.
+#
+# The prompt path in 0095 copied s_0 and s_{T-2} whenever omega != 0, but State.open allocates only the ref buffer
+# that TF_DS_LOOP_CD_REF selects: with the recommended ref=prev, ch_s_first stays 0 and the p == 0 copy wrote to a
+# null device pointer (ref=first would fault the mirror way on ch_s_prev at p == depth-2). The decode path in
+# round.zig already guards each copy by cd_ref; this mirrors that guard on the prompt side. applyLoopCd's ref
+# picker reads only the allocated buffer, so no other site changes.
+#
+# Applies on top of 0095 (0096/0097/0098 touch other files or regions). Loop off or omega=0: unchanged behavior.
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1488,8 +1497,11 @@ pub const Model = struct {
+                     ch.pending = false;
+                 }
+                 if (loop_state.cfg.omega != 0.0) {
+-                    if (p == 0) try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_first, row_h, row_h, cn);
+-                    if (p + 2 == loop_state.cfg.depth) try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_prev, row_h, row_h, cn);
++                    if (loop_state.cfg.cd_ref == .first and p == 0) {
++                        try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_first, row_h, row_h, cn);
++                    } else if (loop_state.cfg.cd_ref == .prev and p + 2 == loop_state.cfg.depth) {
++                        try e.ops.copyRows(e.s, ch.h, row_h, loop_state.ch_s_prev, row_h, row_h, cn);
++                    }
+                 }
+             }
+             if (loop_state.cfg.depth >= 2 and loop_state.cfg.omega != 0.0) {
