@@ -5,6 +5,8 @@
 - Native image builds are staged: a compiler stage adds the checksum-verified Zig archive, the engine and inputs builders keep checkouts, patches and Zig caches out of the serving image, and the runtime stage copies only the complete `/opt/tensorfold` install tree from the same pinned NVIDIA base. BuildKit cache mounts retain compiler work across source and patch rebuilds; the engine and inputs builds remain sequential. The runtime image keeps NVIDIA's entrypoint, environment and the pinned Python dependencies. By **Takle
   ([christiantakle](https://github.com/christiantakle))**, [pull request
   #141](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/141).
+- ABLIT preparation validates the pinned EAQ v1.1 graft before generating a rank cache: `scripts/ablit_validate.py` checks the overlay keys, shapes, dtypes and untouched tensor bytes (including mixed BF16 and MTP tensors), and the prepared state now includes the validator hash so older checkpoints are revalidated. The pinned v1.1 checkpoint and Keys overlay revisions are accepted; other revisions fail closed. By **tianxu.zhang ([HelloTianxu](https://github.com/HelloTianxu))**, [pull request
+  #130](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/130).
 - Runtime pins: the engine image builds on NVIDIA PyTorch `26.10-py3` (digest pinned), Zig `0.17.1` and
   Pillow `13.0.0`, with `safetensors` pinned at `0.8.0`. The Dockerfile advances each TensorFold checkout's
   strict `.zig-version` pin from `0.17.0` to `0.17.1` only for the verified release; an explicit
