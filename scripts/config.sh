@@ -145,6 +145,9 @@ THINKING_BUDGET="${THINKING_BUDGET:-}"
 # that replays every turn's reasoning in a tool loop (omp does; the template keeps it all once tools are present) otherwise shows
 # the model its own earlier thinking at every step, and long agent runs drifted into flat, then repeating reasoning (loops).
 DROP_REASONING_HISTORY="${DROP_REASONING_HISTORY:-0}"
+# 1: detect short exact repetition cycles (period <= 8 over 256 tokens) inside <think> and close </think> cleanly
+# instead of burning max_tokens and returning empty content (tensorfold-native --loop-guard).
+LOOP_GUARD="${LOOP_GUARD:-0}"
 # The family's measured sampling (BertholomusAI's two-node launch): temperature 1.0, top_p 0.95, from the 20 likeliest
 # tokens (the family's exact sampler needs a top-k). A request's own values win.
 TEMPERATURE="${TEMPERATURE:-1.0}"

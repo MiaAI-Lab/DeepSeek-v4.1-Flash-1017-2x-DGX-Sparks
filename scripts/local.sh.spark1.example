@@ -37,12 +37,15 @@ REASONING_EFFORT=low
 # while KV_SHARD=1 wasted 43+ GB RDMA prompt fetches & 42,952 cross-node decode fetch rounds.
 # Re-enable KV_SHARD=1 only if concurrent active + resident kept rows routinely exceed ~800K.
 KV_SHARD=0
-# 0070 maintains separate CUDA graphs for T=1 and T=2 (Graphs.Key.mode bit 7); GRAPH_CAP=128 caused
-# 1024+ LRU evictions per rank under mixed low/high traffic. 256 eliminates eviction thrashing and
-# fits comfortably in the ~500+ MiB/rank RAM recovered by KV_SHARD=0 + patch 0074 loop arena trim.
-GRAPH_CAP=256
-# Pin the RDMA ring's busy-polling proxy thread (tf-rdma-proxy, patch 0068) to dedicated Cortex-A725 core 0.
-export TF_DS_RDMA_CPUS=0
+# 0075 deduplicates CUDA graphs on prelude stretches (< core_start) between T=1 and T=2 (-33.3% graph keys).
+# GRAPH_CAP=192 now covers what ~288 graphs covered previously while keeping ~300-500 MiB more unified RAM free.
+GRAPH_CAP=192
+# Prevent <think> repetition cycles from burning max_tokens and returning empty content (--loop-guard).
+LOOP_GUARD=1
+# Pin main engine/HTTP/tokenizer/CUDA threads to all 10x 3.9 GHz Cortex-X925 big cores (patch 0075), and pin the
+# busy-polling RDMA proxy thread (tf-rdma-proxy, patch 0068) exclusively to the quietest A725 core (CPU 3 on both Sparks).
+export TF_DS_MAIN_CPUS=5-9,15-19
+export TF_DS_RDMA_CPUS=3
 export TF_DS_T25_DRAFT_CAL=0.05
 export TF_FILL_CHUNKS=1
 export TF_FILL_FIRST=1
@@ -51,11 +54,12 @@ export TF_FILL_CUT_IN=8192
 # API / reasoning defaults left at upstream 0071 defaults:
 # TF_DS_JSON_EXACT=1, TF_DS_THINK_EXACT=0, DROP_REASONING_HISTORY=0, TENSORFOLD_TOOL_STREAM=live
 
-# --- NVMe Spill v2 (enabled with TF_DS_LOOP>=2 + cross-effort prefix reuse via patch 0074) ---
-# Persists 2048-token pre-replay KV/index blocks & loop pass_rings on each Spark's local NVMe so
-# long sessions survive restarts without cold prefills and share prefix cache across low/high turns.
-# Isolated directory avoids touching Mia c7f2b85 rollback state.
+# --- NVMe Spill v2 (enabled with TF_DS_LOOP>=2 + cross-effort prefix reuse via patch 0074/0075) ---
+# Persists 2048-token pre-replay KV/index blocks on each Spark's local NVMe so long sessions survive restarts without
+# cold prefills. SPILL_TURNS=0 keeps all turns on disk until the 64 GiB cap actually needs room (avoids premature
+# turn eviction when disk usage is low). Isolated directory avoids touching Mia c7f2b85 rollback state.
 SPILL_GIB=64
 SPILL_FLOOR_GIB=50
+SPILL_TURNS=0
 SPILL_DIR=$HOME/.cache/dsv41-tensorfold-looped/spill
 WORKER_SPILL_DIR='$HOME/.cache/dsv41-tensorfold-looped/spill'

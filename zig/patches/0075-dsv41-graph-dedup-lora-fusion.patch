@@ -1,0 +1,584 @@
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 9578109..fbd0933 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -849,3 +849,87 @@ extern "C" __global__ void tf_ds_drop_slot_kernel(int* __restrict__ pick, float*
+         wts[idx] = 0.0f;
+     }
+ }
++
++// Fused rank-16 BF16 LoRA B-projection + optional FP32 residual accumulate:
++//   dst[m, col] += (src ? src[m, col] : 0.0f) + sum_{k=0..15} float(mid[m, k]) * float(b[k, col])
++// Requires rows <= 64, r == 16. Grid = ceil(cols / 128), Block = 128.
++// Cooperatively caches mid[rows, 16] (<= 2 KiB) in shared memory and keeps b[16, col] in 16 registers per thread,
++// replacing both the K=16 cuBLAS GEMM launch and the separate tf_ds_add_f32_kernel round-trip over d_out.
++extern "C" __global__ void __launch_bounds__(128)
++tf_ds_lora_r16_add2_f32_kernel(const __nv_bfloat16* __restrict__ mid,
++                               const __nv_bfloat16* __restrict__ b,
++                               const float* __restrict__ src,
++                               float* __restrict__ dst,
++                               int rows, int cols) {
++    __shared__ float smid[64][16];
++    const int total_mid = rows * 16;
++    for (int idx = (int)threadIdx.x; idx < total_mid; idx += 128) {
++        smid[idx >> 4][idx & 15] = __bfloat162float(mid[idx]);
++    }
++    __syncthreads();
++
++    const int col = (int)blockIdx.x * 128 + (int)threadIdx.x;
++    if (col >= cols) return;
++
++    float wb[16];
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        wb[k] = __bfloat162float(b[(long long)k * cols + col]);
++    }
++
++    for (int m = 0; m < rows; ++m) {
++        float acc = src ? src[(long long)m * cols + col] : 0.0f;
++        #pragma unroll
++        for (int k = 0; k < 16; ++k) {
++            acc = fmaf(smid[m][k], wb[k], acc);
++        }
++        dst[(long long)m * cols + col] += acc;
++    }
++}
++
++// Fused dual rank-16 BF16 LoRA B-projections from concatenated mid [rows, 32] (stride 32):
++//   out0[m, c0] = bf16(float(out0[m, c0]) + sum_{k=0..15} float(mid[m, k])      * float(b0[k, c0]))
++//   out1[m, c1] = bf16(float(out1[m, c1]) + sum_{k=0..15} float(mid[m, 16 + k]) * float(b1[k, c1]))
++// Requires rows <= 64, r == 16. Grid = n_blk0 + ceil(cols1 / 128), Block = 128.
++extern "C" __global__ void __launch_bounds__(128)
++tf_ds_lora_r16_dual_bf16_kernel(const __nv_bfloat16* __restrict__ mid,
++                                const __nv_bfloat16* __restrict__ b0,
++                                __nv_bfloat16* __restrict__ out0, int cols0,
++                                const __nv_bfloat16* __restrict__ b1,
++                                __nv_bfloat16* __restrict__ out1, int cols1,
++                                int rows, int n_blk0) {
++    __shared__ float smid[64][16];
++    const bool is_second = ((int)blockIdx.x >= n_blk0);
++    const int mid_col_off = is_second ? 16 : 0;
++    const int total_mid = rows * 16;
++    for (int idx = (int)threadIdx.x; idx < total_mid; idx += 128) {
++        const int r = idx >> 4;
++        const int k = idx & 15;
++        smid[r][k] = __bfloat162float(mid[r * 32 + mid_col_off + k]);
++    }
++    __syncthreads();
++
++    const int cols = is_second ? cols1 : cols0;
++    const int blk = is_second ? ((int)blockIdx.x - n_blk0) : (int)blockIdx.x;
++    const int col = blk * 128 + (int)threadIdx.x;
++    if (col >= cols) return;
++
++    const __nv_bfloat16* b_ptr = is_second ? b1 : b0;
++    __nv_bfloat16* o_ptr = is_second ? out1 : out0;
++
++    float wb[16];
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        wb[k] = __bfloat162float(b_ptr[(long long)k * cols + col]);
++    }
++
++    for (int m = 0; m < rows; ++m) {
++        __nv_bfloat16* dst_elem = o_ptr + (long long)m * cols + col;
++        float acc = __bfloat162float(*dst_elem);
++        #pragma unroll
++        for (int k = 0; k < 16; ++k) {
++            acc = fmaf(smid[m][k], wb[k], acc);
++        }
++        *dst_elem = __float2bfloat16_rn(acc);
++    }
++}
+diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
+index a6ec0ae..d6d0463 100644
+--- a/zig/src/families/dsv41/lanes_main.zig
++++ b/zig/src/families/dsv41/lanes_main.zig
+@@ -96,6 +96,7 @@ fn dropMemory(io: std.Io, st: *pcache.Store) void {
+ }
+ 
+ pub fn main(init: std.process.Init) !u8 {
++    _ = dsv41.rdma_env.applyMainCpus();
+     const a = init.arena.allocator();
+     const gpa = init.gpa;
+     const io = init.io;
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 6f9784c..565b7dc 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -114,6 +114,7 @@ pub const LayerLora = struct {
+     // Pre-scaled BF16 Tensor-Core fused projections (populated when !cfg.fp32_lora):
+     wqa_wkv_a: u64 = 0, // bf16 [hidden, 2 * r]
+     w1_w3_a: u64 = 0, // bf16 [hidden, 2 * r]
++    w1_w3_b: u64 = 0, // bf16 [2, r, inter_local] (pre-scaled, stacked for strided-batched GEMM)
+     wo_a_batched_a: u64 = 0, // bf16 [wo_a_groups, wo_a_in, r]
+     wo_a_batched_b: u64 = 0, // bf16 [wo_a_groups, r, o_lora] (pre-scaled)
+ };
+@@ -327,8 +328,9 @@ pub const State = struct {
+         }
+ 
+         const inter_local = c.expert_width / sp.world;
+-        st.sh_g = try arena.take(ch_cap_loop * inter_local * 2);
+-        st.sh_u = try arena.take(ch_cap_loop * inter_local * 2);
++        const sh_gu = try arena.take(2 * ch_cap_loop * inter_local * 2);
++        st.sh_g = sh_gu;
++        st.sh_u = sh_gu + ch_cap_loop * inter_local * 2;
+         st.sh_act = try arena.take(ch_cap_loop * inter_local * 2);
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+@@ -449,6 +451,25 @@ pub const State = struct {
+         return st.uploadRawDevice(d, tmp);
+     }
+ 
++    fn uploadStackedColShardsBf16Scaled(st: *State, d: *const cuda.Driver, raw0: []const u8, raw1: []const u8, rows: usize, total_cols: usize, col0: usize, col_n: usize, scale: f32, zero_out: bool) !u64 {
++        const part_elems = rows * col_n;
++        const tmp = try st.gpa.alloc(u8, 2 * part_elems * 2);
++        defer st.gpa.free(tmp);
++        if (zero_out) {
++            @memset(tmp, 0);
++        } else {
++            for (0..rows) |r| {
++                for (0..col_n) |c| {
++                    const v0: f32 = @bitCast(std.mem.readInt(u32, raw0[(r * total_cols + col0 + c) * 4 ..][0..4], .little));
++                    const v1: f32 = @bitCast(std.mem.readInt(u32, raw1[(r * total_cols + col0 + c) * 4 ..][0..4], .little));
++                    std.mem.writeInt(u16, tmp[(r * col_n + c) * 2 ..][0..2], f32ToBf16Bits(v0 * scale), .little);
++                    std.mem.writeInt(u16, tmp[(part_elems + r * col_n + c) * 2 ..][0..2], f32ToBf16Bits(v1 * scale), .little);
++                }
++            }
++        }
++        return st.uploadRawDevice(d, tmp);
++    }
++
+     fn uploadRowShardBf16(st: *State, d: *const cuda.Driver, raw: []const u8, row0: usize, row_n: usize, cols: usize) !u64 {
+         const start = row0 * cols * 4;
+         const len = row_n * cols * 4;
+@@ -618,16 +639,17 @@ pub const State = struct {
+                 if (!ta3.is(.f32, &.{ c.hidden, r }) or !tb3.is(.f32, &.{ r, inter_total })) return error.LoopShapeMismatch;
+                 if (bf16_fast) {
+                     ll.w1_w3_a = try st.uploadCatColsBf16(d, ta1.bytes, r, ta3.bytes, r, c.hidden);
++                    ll.w1_w3_b = try st.uploadStackedColShardsBf16Scaled(d, tb1.bytes, tb3.bytes, r, inter_total, tp_rank * inter_local, inter_local, scale, zero_b);
+                     ll.w1 = .{
+                         .a = 0,
+-                        .b = try st.uploadColShardBf16Scaled(d, tb1.bytes, r, inter_total, tp_rank * inter_local, inter_local, scale, zero_b),
++                        .b = ll.w1_w3_b,
+                         .in_dim = @intCast(c.hidden),
+                         .out_dim = @intCast(inter_local),
+                         .rank = @intCast(r),
+                     };
+                     ll.w3 = .{
+                         .a = 0,
+-                        .b = try st.uploadColShardBf16Scaled(d, tb3.bytes, r, inter_total, tp_rank * inter_local, inter_local, scale, zero_b),
++                        .b = ll.w1_w3_b + r * inter_local * 2,
+                         .in_dim = @intCast(c.hidden),
+                         .out_dim = @intCast(inter_local),
+                         .rank = @intCast(r),
+@@ -790,7 +812,11 @@ pub const State = struct {
+                 const xp = x_bf16 + r0 * x_ld * 2;
+                 const dp = dst_f32 + r0 * out_d * 4;
+                 try e.blas.gemmBf16(xp, x_ld, pair.a, r, st.ws_mid_bf16, r, m, r, in_d, 1.0, 0.0);
+-                try e.blas.gemmBf16OutF32(st.ws_mid_bf16, r, pair.b, out_d, dp, out_d, m, out_d, r, 1.0, 1.0);
++                if (r == 16 and m <= 64) {
++                    try e.ops.loraR16Add2F32(e.s, st.ws_mid_bf16, pair.b, 0, dp, m, out_d);
++                } else {
++                    try e.blas.gemmBf16OutF32(st.ws_mid_bf16, r, pair.b, out_d, dp, out_d, m, out_d, r, 1.0, 1.0);
++                }
+             }
+             return;
+         }
+@@ -823,8 +849,12 @@ pub const State = struct {
+                 const qap = qa + r0 * c.q_lora * 2;
+                 const kvp = ykv + r0 * c.head_dim * 2;
+                 try e.blas.gemmBf16(xp, d, ll.wqa_wkv_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
+-                try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p_qa.b, c.q_lora, qap, c.q_lora, m, c.q_lora, r, 1.0, 1.0);
+-                try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p_kv.b, c.head_dim, kvp, c.head_dim, m, c.head_dim, r, 1.0, 1.0);
++                if (r == 16 and m <= 64) {
++                    try e.ops.loraR16DualBf16(e.s, st.ws_mid_bf16, p_qa.b, qap, c.q_lora, p_kv.b, kvp, c.head_dim, m);
++                } else {
++                    try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p_qa.b, c.q_lora, qap, c.q_lora, m, c.q_lora, r, 1.0, 1.0);
++                    try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p_kv.b, c.head_dim, kvp, c.head_dim, m, c.head_dim, r, 1.0, 1.0);
++                }
+             }
+             return;
+         }
+@@ -907,15 +937,20 @@ pub const State = struct {
+                 const p1 = l.w1.?;
+                 const p3 = l.w3.?;
+                 const r: usize = p1.rank;
++                const stride_gu = st.ch_cap * inter;
+                 var lr0: usize = 0;
+                 while (lr0 < rows) : (lr0 += tile_rows) {
+                     const m = @min(tile_rows, rows - lr0);
+                     const xp = x + lr0 * d * 2;
+                     const gp = st.sh_g + lr0 * inter * 2;
+-                    const up = st.sh_u + lr0 * inter * 2;
+                     try e.blas.gemmBf16(xp, d, l.w1_w3_a, 2 * r, st.ws_mid_bf16, 2 * r, m, 2 * r, d, 1.0, 0.0);
+-                    try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p1.b, inter, gp, inter, m, inter, r, 1.0, 1.0);
+-                    try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p3.b, inter, up, inter, m, inter, r, 1.0, 1.0);
++                    if (l.w1_w3_b != 0) {
++                        try e.blas.gemmBf16StridedBatched(st.ws_mid_bf16, 2 * r, r, l.w1_w3_b, inter, r * inter, gp, inter, stride_gu, m, inter, r, 2, 1.0, 1.0);
++                    } else {
++                        const up = st.sh_u + lr0 * inter * 2;
++                        try e.blas.gemmBf16(st.ws_mid_bf16, 2 * r, p1.b, inter, gp, inter, m, inter, r, 1.0, 1.0);
++                        try e.blas.gemmBf16(st.ws_mid_bf16 + r * 2, 2 * r, p3.b, inter, up, inter, m, inter, r, 1.0, 1.0);
++                    }
+                 }
+             } else {
+                 if (l.w1) |p| try st.applyLoraBf16(e, x, d, st.sh_g, inter, p, rows);
+@@ -931,7 +966,21 @@ pub const State = struct {
+             try prompt.grouped(e, ch, m, &.{w2}, &.{ap}, &.{inter}, &.{dp}, &.{d}, &.{.f32});
+         }
+         if (ll) |l| {
+-            if (l.w2) |p| try st.applyLoraF32Accum(e, st.sh_act, inter, d_out, p, rows);
++            if (l.w2) |p| {
++                if (!st.cfg.fp32_lora and p.rank == 16 and tile_rows <= 64) {
++                    var lr0: usize = 0;
++                    while (lr0 < rows) : (lr0 += tile_rows) {
++                        const m = @min(tile_rows, rows - lr0);
++                        const ap = st.sh_act + lr0 * inter * 2;
++                        const src_p = d_out + lr0 * d * 4;
++                        const dst_p = pm + lr0 * d * 4;
++                        try e.blas.gemmBf16(ap, inter, p.a, 16, st.ws_mid_bf16, 16, m, 16, inter, 1.0, 0.0);
++                        try e.ops.loraR16Add2F32(e.s, st.ws_mid_bf16, p.b, src_p, dst_p, m, d);
++                    }
++                    return;
++                }
++                try st.applyLoraF32Accum(e, st.sh_act, inter, d_out, p, rows);
++            }
+         }
+         try e.ops.addF32(e.s, pm, d_out, rows * d);
+     }
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 2f8f366..955e8e3 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -651,7 +651,9 @@ pub const Model = struct {
+     pub fn snapBytes(m: *const Model) usize {
+         const pb = prompt.raw_rows * m.eng.c.head_dim * 4;
+         var n: usize = m.rings.len * m.eng.ringBytes();
+-        if (m.loop) |lp| n += (lp.cfg.depth - 1) * (lp.core_end - lp.core_start) * m.eng.ringBytes();
++        if (!m.loopAgnosticSnap()) {
++            if (m.loop) |lp| n += (lp.cfg.depth - 1) * (lp.core_end - lp.core_start) * m.eng.ringBytes();
++        }
+         for (m.caches.raw_kv[0..m.eng.c.layers], m.caches.raw_score[0..m.eng.c.layers]) |k, sc| {
+             if (k != 0) n += pb;
+             if (sc != 0) n += pb;
+@@ -669,11 +671,13 @@ pub const Model = struct {
+             try m.copyState(r + slot * rb, at, rb, save);
+             at += rb;
+         }
+-        if (m.loop) |lp| {
+-            for (0..lp.cfg.depth - 1) |pi| {
+-                for (lp.core_start..lp.core_end) |li| {
+-                    try m.copyState(lp.pass_rings[pi][li] + slot * rb, at, rb, save);
+-                    at += rb;
++        if (!m.loopAgnosticSnap()) {
++            if (m.loop) |lp| {
++                for (0..lp.cfg.depth - 1) |pi| {
++                    for (lp.core_start..lp.core_end) |li| {
++                        try m.copyState(lp.pass_rings[pi][li] + slot * rb, at, rb, save);
++                        at += rb;
++                    }
+                 }
+             }
+         }
+@@ -949,11 +953,11 @@ pub const Model = struct {
+             s.* = .{ .ratio = if (kv) lay.ratio else 0, .kv = kv, .idx = kv and lay.idx_wk != null, .raw = kv and lay.ratio > 1 };
+         }
+         const sh = m.caches.shard;
+-        const lp_shape: ?spill.LoopShape = if (m.loop) |lp| .{
++        const lp_shape: ?spill.LoopShape = if (!m.loopAgnosticSnap()) (if (m.loop) |lp| .{
+             .depth = @intCast(lp.cfg.depth),
+             .core_start = @intCast(lp.core_start),
+             .core_end = @intCast(lp.core_end),
+-        } else null;
++        } else null) else null;
+         const raw = try spill.StateLayout.initWithLoop(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated, lp_shape);
+         const l = if (sh) |x| try raw.withParts(x.part) else raw;
+         if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index ed2aed7..98f82f3 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -46,6 +46,8 @@ pub const Ops = struct {
+     swiglu_limit: cuda.Function,
+     zero_slot_wt: cuda.Function,
+     drop_slot: cuda.Function,
++    lora_r16_add2_f32: cuda.Function,
++    lora_r16_dual_bf16: cuda.Function,
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+@@ -86,6 +88,8 @@ pub const Ops = struct {
+             .swiglu_limit = try fm.function("tf_ds_swiglu_limit_kernel"),
+             .zero_slot_wt = try fm.function("tf_ds_zero_slot_wt_kernel"),
+             .drop_slot = try fm.function("tf_ds_drop_slot_kernel"),
++            .lora_r16_add2_f32 = try fm.function("tf_ds_lora_r16_add2_f32_kernel"),
++            .lora_r16_dual_bf16 = try fm.function("tf_ds_lora_r16_dual_bf16_kernel"),
+         };
+     }
+ 
+@@ -446,6 +450,37 @@ pub const Ops = struct {
+         a.add(@as(c_int, @intCast(slot_idx)));
+         try go(o.drop_slot, s, blocks(rows, 256), 256, &a);
+     }
++
++    pub fn loraR16Add2F32(o: *const Ops, s: cuda.Stream, mid: u64, b: u64, src: u64, dst: u64, rows: usize, cols: usize) !void {
++        if (rows == 0 or cols == 0) return;
++        std.debug.assert(rows <= 64);
++        var a: cuda.Args = .{};
++        a.add(mid);
++        a.add(b);
++        a.add(src);
++        a.add(dst);
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(cols)));
++        try go(o.lora_r16_add2_f32, s, blocks(cols, 128), 128, &a);
++    }
++
++    pub fn loraR16DualBf16(o: *const Ops, s: cuda.Stream, mid: u64, b0: u64, out0: u64, cols0: usize, b1: u64, out1: u64, cols1: usize, rows: usize) !void {
++        if (rows == 0 or (cols0 == 0 and cols1 == 0)) return;
++        std.debug.assert(rows <= 64);
++        const n_blk0 = blocks(cols0, 128);
++        const n_blk1 = blocks(cols1, 128);
++        var a: cuda.Args = .{};
++        a.add(mid);
++        a.add(b0);
++        a.add(out0);
++        a.add(@as(c_int, @intCast(cols0)));
++        a.add(b1);
++        a.add(out1);
++        a.add(@as(c_int, @intCast(cols1)));
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(n_blk0)));
++        try go(o.lora_r16_dual_bf16, s, n_blk0 + n_blk1, 128, &a);
++    }
+ };
+ 
+ test "launch geometry of the development launchers" {
+diff --git a/zig/src/families/dsv41/rdma_env.zig b/zig/src/families/dsv41/rdma_env.zig
+index decbe34..5e7ce73 100644
+--- a/zig/src/families/dsv41/rdma_env.zig
++++ b/zig/src/families/dsv41/rdma_env.zig
+@@ -52,6 +52,72 @@ pub fn proxyCpus() [3]?u16 {
+     return parseProxyCpus(if (std.c.getenv("TF_DS_RDMA_CPUS")) |v| std.mem.span(v) else null);
+ }
+ 
++/// Parses a Linux CPU list such as "5-9,15-19" or "0,2,4-6" into a 1024-bit mask (16 x u64).
++/// Returns null if unset, empty, or containing any malformed token or CPU >= 1024.
++pub fn parseCpuMask(text: ?[]const u8) ?[16]u64 {
++    const raw = text orelse return null;
++    const trimmed = std.mem.trim(u8, raw, " ");
++    if (trimmed.len == 0) return null;
++    var mask: [16]u64 = @splat(0);
++    var any = false;
++    var it = std.mem.splitScalar(u8, trimmed, ',');
++    while (it.next()) |part_raw| {
++        const part = std.mem.trim(u8, part_raw, " ");
++        if (part.len == 0) return null;
++        if (std.mem.indexOfScalar(u8, part, '-')) |dash| {
++            const lo = std.fmt.parseInt(u16, part[0..dash], 10) catch return null;
++            const hi = std.fmt.parseInt(u16, part[dash + 1 ..], 10) catch return null;
++            if (lo > hi or hi >= 1024) return null;
++            var c: u16 = lo;
++            while (c <= hi) : (c += 1) {
++                mask[c / 64] |= @as(u64, 1) << @intCast(c % 64);
++            }
++            any = true;
++        } else {
++            const c = std.fmt.parseInt(u16, part, 10) catch return null;
++            if (c >= 1024) return null;
++            mask[c / 64] |= @as(u64, 1) << @intCast(c % 64);
++            any = true;
++        }
++    }
++    return if (any) mask else null;
++}
++
++/// Applies TF_DS_MAIN_CPUS (e.g. "5-9,15-19" for Cortex-X925 cores on GB10) to the calling process before worker
++/// threads spawn; child threads inherit it, while tf-rdma-proxy still overrides its own CPU via TF_DS_RDMA_CPUS.
++pub fn applyMainCpus() bool {
++    if (@import("builtin").os.tag != .linux) return false;
++    const mask = parseCpuMask(if (std.c.getenv("TF_DS_MAIN_CPUS")) |v| std.mem.span(v) else null) orelse return false;
++    var set: std.os.linux.cpu_set_t = @splat(0);
++    const bits = @bitSizeOf(usize);
++    for (0..1024) |c| {
++        if ((mask[c / 64] & (@as(u64, 1) << @intCast(c % 64))) != 0 and c / bits < set.len) {
++            set[c / bits] |= @as(usize, 1) << @intCast(c % bits);
++        }
++    }
++    std.os.linux.sched_setaffinity(0, &set) catch return false;
++    return true;
++}
++
++test "TF_DS_MAIN_CPUS: parseCpuMask handles ranges and lists and rejects invalid specs" {
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask(null));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask(""));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask("   "));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask("9-5"));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask("5-1024"));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask("5,,6"));
++    try std.testing.expectEqual(@as(?[16]u64, null), parseCpuMask("abc"));
++
++    const m = parseCpuMask("5-9, 15-19").?;
++    const expected_w0: u64 = (0b11111 << 5) | (0b11111 << 15);
++    try std.testing.expectEqual(expected_w0, m[0]);
++    for (1..16) |i| try std.testing.expectEqual(@as(u64, 0), m[i]);
++
++    const m2 = parseCpuMask("3,64-65").?;
++    try std.testing.expectEqual(@as(u64, 1 << 3), m2[0]);
++    try std.testing.expectEqual(@as(u64, 0b11), m2[1]);
++}
++
+ test "served GID defaults to 5 and accepts explicit 3 without silently accepting malformed settings" {
+     try std.testing.expectEqual(@as(u8, 5), try parseGidIndex(null));
+     try std.testing.expectEqual(@as(u8, 3), try parseGidIndex("3"));
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 530eb28..e2b518a 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1106,8 +1106,12 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+         var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
+         try prompt.groupedRotated(e, ch, R, &cb_call);
+     }
+-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
+-    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
++    // the prefetch behind wo_b: the ffn mix's weights, the router, and the active shared expert's weights
++    if (lora_on and e.loop != null and e.two == null and lay.shared_w1 != null and lay.shared_w3 != null and lay.shared_w2 != null) {
++        try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, linearBytes(lay.shared_w1.?), linearBytes(lay.shared_w3.?), linearBytes(lay.shared_w2.?) }, prefetch_budget / 2);
++    } else {
++        try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
++    }
+ }
+ 
+ /// TF_DS_KV_SHARD's decode attention by sparse fetch (the reference): each rank packs the picks of the rows it holds
+@@ -1319,7 +1323,7 @@ fn ownerRing(e: *const Engine, rd: *Round, a: tri_attn.Attn, ratio: usize, li: u
+ 
+ /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
+ /// (rowmm_gate), the routing with the shared expert in every row's last slot, the routed experts' decode path.
+-fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool) !void {
++fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, next_li: usize, lora_on: bool) !void {
+     const lay = e.w.layers[li];
+     const c = e.c;
+     const R = rd.r;
+@@ -1344,8 +1348,8 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool)
+     if (lora_on) if (e.loop) |lp| try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.pm, R, true);
+     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
+     // 4 MiB of its wkv), after the last layer the head
+-    if (li + 1 < e.w.layers.len) {
+-        const nx = e.w.layers[li + 1];
++    if (next_li < e.w.layers.len) {
++        const nx = e.w.layers[next_li];
+         if (nx.engram_wkv) |ew| {
+             try rd.prefetch(e, &.{linearBytes(ew)}, prefetch_budget / 4);
+         } else {
+@@ -1574,7 +1578,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+         }
+         try rd.clock(e, Round.clock_wait);
+         if (graphs) |g| {
+-            const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(rd.loop_on)) << 7);
++            const stretch_loops = if (rd.loop_on) (if (e.loop) |lp| (li <= lp.core_start and lp.core_end <= end) else false) else false;
++            const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(stretch_loops)) << 7);
+             try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = mode_key }, e, rd, ch, cs, rings, &cy, li, end);
+         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+         try rd.clock(e, Round.clock_tail);
+@@ -1616,6 +1621,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             ccs: *const Caches,
+             rrings: []const u64,
+             l: usize,
++            next_li: usize,
+             lora_on: bool,
+             sh_p: *prompt.Shared,
+             h_p: *u64,
+@@ -1667,7 +1673,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             h_p.* = try mix(eng, rrd, h_p.*, spare_p, pending_p, lay.hc_ffn, rrd.pre_a, lay.ffn_norm, pre_f_p.*, RR);
+             try rrd.mark(eng, .mix_ffn);
+             try Probe.check(prb, .moe_in, l, rrd.x);
+-            try moe(eng, rrd, cch, l, lora_on);
++            try moe(eng, rrd, cch, l, next_li, lora_on);
+             try rrd.mark(eng, .moe);
+             try Probe.check(prb, .moe_out, l, rrd.pm);
+             if (eng.two) |tw| try tw.quarters(eng, rrd.pm, rrd.gm, RR, tw.dw, 4) else try eng.gatherF32(rrd.pm, rrd.gm, RR * dd);
+@@ -1684,7 +1690,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             const row_h = c.hc * d * 2;
+             const row_p = c.hc * 4;
+             // 1. Prelude tail [li, core_start), stock
+-            for (li..lp.core_start) |l| try RunLayer.run(e, rd, ch, cs, rings, l, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++            for (li..lp.core_start) |l| try RunLayer.run(e, rd, ch, cs, rings, l, l + 1, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+             // Materialize anchor_h and anchor_pre at core entry
+             try rd.joinSide(e);
+             if (pending) |gp| {
+@@ -1703,7 +1709,10 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+                 }
+                 const rings_p = lp.ringsForPass(rings, p);
+                 const lora_on = lp.coreLoraActive(p);
+-                for (lp.core_start..lp.core_end) |l| try RunLayer.run(e, rd, ch, cs, rings_p, l, lora_on, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++                for (lp.core_start..lp.core_end) |l| {
++                    const next_li = if (l + 1 < lp.core_end) l + 1 else if (p + 1 < lp.cfg.depth) lp.core_start else lp.core_end;
++                    try RunLayer.run(e, rd, ch, cs, rings_p, l, next_li, lora_on, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++                }
+                 try rd.joinSide(e);
+                 if (pending) |gp| {
+                     try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+@@ -1726,12 +1735,12 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+             }
+ 
+             // 4. Coda [core_end, end) with per-layer Coda LoRA (e.g. L36..37 in v41-000060, L36..39 in R5-A) and DSpark taps
+-            for (lp.core_end..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, lp.codaLoraActiveForLayer(l), &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++            for (lp.core_end..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, l + 1, lp.codaLoraActiveForLayer(l), &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+         } else {
+-            for (li..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++            for (li..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, l + 1, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+         }
+     } else {
+-        for (li..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
++        for (li..end) |l| try RunLayer.run(e, rd, ch, cs, rings, l, l + 1, false, &sh, &h, &spare, &pre, &pre_f, &ntap, &pending, probe);
+     }
+     try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
+     try rd.joinPrefetch(e);
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 7738831..f53b123 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -44,6 +44,7 @@ pub fn main(init: std.process.Init) !u8 {
+         std.debug.print("usage: tensorfold-native capabilities --json | models | info MODEL | pull REPO[@REVISION] | serve MODEL [flags]\n", .{});
+         return 2;
+     }
++    applyMainCpus(init.environ_map);
+     const started = std.Io.Clock.awake.now(io).toNanoseconds();
+     var u: cli.Usage = .{};
+     const args = cli.parse(a, argv[2..], &u) catch |e| switch (e) {
+@@ -103,3 +104,34 @@ fn sampling(a: std.mem.Allocator, io: std.Io, dir: []const u8, args: cli.Args) !
+     if (args.min_p) |t| try out.put(a, "min_p", .{ .float = t });
+     return if (out.count() > 0) json.Value{ .object = out } else null;
+ }
++
++/// Applies TF_DS_MAIN_CPUS (e.g. "5-9,15-19" for GB10 Cortex-X925 cores) before worker/HTTP/CUDA threads spawn;
++/// invalid or unset values leave the inherited affinity unchanged, and tf-rdma-proxy still pins itself via TF_DS_RDMA_CPUS.
++fn applyMainCpus(environ: ?*const std.process.Environ.Map) void {
++    if (@import("builtin").os.tag != .linux) return;
++    const raw = (environ orelse return).get("TF_DS_MAIN_CPUS") orelse return;
++    const trimmed = std.mem.trim(u8, raw, " ");
++    if (trimmed.len == 0) return;
++    var set: std.os.linux.cpu_set_t = @splat(0);
++    const bits = @bitSizeOf(usize);
++    var any = false;
++    var it = std.mem.splitScalar(u8, trimmed, ',');
++    while (it.next()) |part_raw| {
++        const part = std.mem.trim(u8, part_raw, " ");
++        if (part.len == 0) return;
++        if (std.mem.indexOfScalar(u8, part, '-')) |dash| {
++            const lo = std.fmt.parseInt(u16, part[0..dash], 10) catch return;
++            const hi = std.fmt.parseInt(u16, part[dash + 1 ..], 10) catch return;
++            if (lo > hi or hi / bits >= set.len) return;
++            var c: u16 = lo;
++            while (c <= hi) : (c += 1) set[c / bits] |= @as(usize, 1) << @intCast(c % bits);
++            any = true;
++        } else {
++            const c = std.fmt.parseInt(u16, part, 10) catch return;
++            if (c / bits >= set.len) return;
++            set[c / bits] |= @as(usize, 1) << @intCast(c % bits);
++            any = true;
++        }
++    }
++    if (any) std.os.linux.sched_setaffinity(0, &set) catch {};
++}
