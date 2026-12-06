@@ -312,9 +312,12 @@ detect_links() {
         (self.sim / "image").write_text("")
         for ckpt in ["r5a-000300", "v41-000060"]:
             adir = self.home / ".cache/huggingface/dsv41-loop-adapters" / ckpt
-            adir.mkdir(parents=True, exist_ok=True)
+            (adir / "core").mkdir(parents=True, exist_ok=True)
+            (adir / "coda").mkdir(parents=True, exist_ok=True)
             (adir / "loop.json").write_text("{}\n")
             (adir / "entry.safetensors").write_text("stub\n")
+            (adir / "core" / "adapter.safetensors").write_text("stub\n")
+            (adir / "coda" / "adapter.safetensors").write_text("stub\n")
         self.env["MIN_AVAIL_GIB"] = "0"   # the memory check reads this machine's /proc/meminfo
 
     def launched(self):

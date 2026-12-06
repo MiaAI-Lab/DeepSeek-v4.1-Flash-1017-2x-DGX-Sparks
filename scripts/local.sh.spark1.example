@@ -32,11 +32,17 @@ TF_DS_LOOP_CD_OMEGA=0.15
 TF_DS_LORA_FP32=0
 REASONING_EFFORT=low
 
-# --- Validated Spark1 perf knobs (preserved from Mia c7f2b85 local.sh) ---
-KV_SHARD=1
-# Note: 0070 maintains separate CUDA graphs for T=1 and T=2 (Graphs.Key.mode bit 7).
-# Keep 128 (recipe default) for safer RAM margin on Spark1's ~5.5 GiB headroom, or raise to 256 if MemAvailable stays comfortable.
-GRAPH_CAP=128
+# --- Validated Spark1 perf knobs (optimized via live cluster profiling + patch 0074) ---
+# KV_SHARD=0 (replicated 1M pool): live telemetry showed <15% pool utilization (149K / 1M kept rows)
+# while KV_SHARD=1 wasted 43+ GB RDMA prompt fetches & 42,952 cross-node decode fetch rounds.
+# Re-enable KV_SHARD=1 only if concurrent active + resident kept rows routinely exceed ~800K.
+KV_SHARD=0
+# 0070 maintains separate CUDA graphs for T=1 and T=2 (Graphs.Key.mode bit 7); GRAPH_CAP=128 caused
+# 1024+ LRU evictions per rank under mixed low/high traffic. 256 eliminates eviction thrashing and
+# fits comfortably in the ~500+ MiB/rank RAM recovered by KV_SHARD=0 + patch 0074 loop arena trim.
+GRAPH_CAP=256
+# Pin the RDMA ring's busy-polling proxy thread (tf-rdma-proxy, patch 0068) to dedicated Cortex-A725 core 0.
+export TF_DS_RDMA_CPUS=0
 export TF_DS_T25_DRAFT_CAL=0.05
 export TF_FILL_CHUNKS=1
 export TF_FILL_FIRST=1
@@ -45,9 +51,11 @@ export TF_FILL_CUT_IN=8192
 # API / reasoning defaults left at upstream 0071 defaults:
 # TF_DS_JSON_EXACT=1, TF_DS_THINK_EXACT=0, DROP_REASONING_HISTORY=0, TENSORFOLD_TOOL_STREAM=live
 
-# IMPORTANT (Verified in Audit Pass 2 — hard engine constraint):
-# In-memory prompt cache works cleanly with looping (0069 extends Model.snapBytes() for pass_rings and
-# 0070 isolates Snap.loop_on). However, disk Spill v2 (0016 Model.spillLayout() line 1871) asserts
-# l.small_bytes == m.snapBytes() without pass_rings, so SPILL_GIB>0 with TF_DS_LOOP>=2 crashes on startup
-# with error.SpillLayoutMismatch. scripts/loop.sh now refuses that combination before stopping containers.
-SPILL_GIB=0
+# --- NVMe Spill v2 (enabled with TF_DS_LOOP>=2 + cross-effort prefix reuse via patch 0074) ---
+# Persists 2048-token pre-replay KV/index blocks & loop pass_rings on each Spark's local NVMe so
+# long sessions survive restarts without cold prefills and share prefix cache across low/high turns.
+# Isolated directory avoids touching Mia c7f2b85 rollback state.
+SPILL_GIB=64
+SPILL_FLOOR_GIB=50
+SPILL_DIR=$HOME/.cache/dsv41-tensorfold-looped/spill
+WORKER_SPILL_DIR='$HOME/.cache/dsv41-tensorfold-looped/spill'

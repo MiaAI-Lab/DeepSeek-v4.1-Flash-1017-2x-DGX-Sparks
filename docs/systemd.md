@@ -5,7 +5,7 @@ It runs as your user, with your existing Docker and SSH permissions. Nothing ins
 the normal `./start.sh` workflow is unchanged. This addresses issue [#32](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/32), proposed by **m-naoki-m**.
 
 The service sets `FOREGROUND=1` and `PREPARE=0`. A nonzero launcher exit, including a rank killed by memguard,
-triggers another start after 60 seconds. At most three starts are allowed within systemd's 30-minute rate-limit interval, including
+triggers another start after 30 seconds. At most three starts are allowed within systemd's 15-minute rate-limit interval, including
 the first start; reaching that limit leaves the service failed until you intervene. A successful exit does not restart
 it. The delay and limit contain retries; they do not make an oversized workload fit in memory.
 

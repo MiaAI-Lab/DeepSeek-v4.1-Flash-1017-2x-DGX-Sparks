@@ -1,0 +1,959 @@
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index d2d1084..9578109 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -539,17 +539,62 @@ static __device__ __forceinline__ float tf_ds_block_reduce_sum(float v) {
+ //   pair[i, 0..D) = ns, pair[i, D..2D) = na
+ //   s_hat[i, 0..D) = ns * (rms_af / sqrt(mean(ns^2) + eps))
+ // Launch: grid = N (R * hc), block = 256.
+-extern "C" __global__ void tf_ds_workspace_entry_prep_kernel(const __nv_bfloat16* __restrict__ anchor,
+-                                                             const __nv_bfloat16* __restrict__ s,
+-                                                             float* __restrict__ pair,
+-                                                             float* __restrict__ s_hat,
+-                                                             int D, float eps) {
++// Fast register-cached path for D <= 8192 (5120 / 256 = 20 floats/thread) eliminates 2nd/3rd DRAM reads while
++// preserving the exact same summation stride order (d = threadIdx.x; d < D; d += blockDim.x).
++extern "C" __global__ void __launch_bounds__(256) tf_ds_workspace_entry_prep_kernel(
++    const __nv_bfloat16* __restrict__ anchor,
++    const __nv_bfloat16* __restrict__ s,
++    float* __restrict__ pair,
++    float* __restrict__ s_hat,
++    int D, float eps) {
+     const long long row = blockIdx.x;
+     const __nv_bfloat16* a_row = anchor + row * D;
+     const __nv_bfloat16* s_row = s + row * D;
+     float* p_row = pair + row * (2LL * D);
+     float* sh_row = s_hat + row * D;
+ 
++    const float inv_d = 1.0f / (float)D;
++    if (D == 5120 && blockDim.x == 256) {
++        float af_reg[20];
++        float sf_reg[20];
++        float sum_a2 = 0.0f;
++        float sum_s2 = 0.0f;
++        #pragma unroll
++        for (int k = 0; k < 20; ++k) {
++            const int d = threadIdx.x + k * 256;
++            const float af = __bfloat162float(a_row[d]);
++            const float sf = __bfloat162float(s_row[d]);
++            af_reg[k] = af;
++            sf_reg[k] = sf;
++            sum_a2 += af * af;
++            sum_s2 += sf * sf;
++        }
++        const float rms_af = sqrtf(tf_ds_block_reduce_sum(sum_a2) * inv_d + eps);
++        const float rms_sf = sqrtf(tf_ds_block_reduce_sum(sum_s2) * inv_d + eps);
++        const float inv_rms_af = 1.0f / rms_af;
++        const float inv_rms_sf = 1.0f / rms_sf;
++
++        float sum_ns2 = 0.0f;
++        #pragma unroll
++        for (int k = 0; k < 20; ++k) {
++            const int d = threadIdx.x + k * 256;
++            const float ns = sf_reg[k] * inv_rms_sf;
++            const float na = af_reg[k] * inv_rms_af;
++            sf_reg[k] = ns;
++            p_row[d] = ns;
++            p_row[5120 + d] = na;
++            sum_ns2 += ns * ns;
++        }
++        const float rms_ns = sqrtf(tf_ds_block_reduce_sum(sum_ns2) * inv_d + eps);
++        const float ratio = rms_af / rms_ns;
++        #pragma unroll
++        for (int k = 0; k < 20; ++k) {
++            const int d = threadIdx.x + k * 256;
++            sh_row[d] = sf_reg[k] * ratio;
++        }
++        return;
++    }
++
+     float sum_a2 = 0.0f;
+     float sum_s2 = 0.0f;
+     for (int d = threadIdx.x; d < D; d += blockDim.x) {
+@@ -558,7 +603,6 @@ extern "C" __global__ void tf_ds_workspace_entry_prep_kernel(const __nv_bfloat16
+         sum_a2 += af * af;
+         sum_s2 += sf * sf;
+     }
+-    const float inv_d = 1.0f / (float)D;
+     const float rms_af = sqrtf(tf_ds_block_reduce_sum(sum_a2) * inv_d + eps);
+     const float rms_sf = sqrtf(tf_ds_block_reduce_sum(sum_s2) * inv_d + eps);
+     const float inv_rms_af = 1.0f / rms_af;
+@@ -582,6 +626,7 @@ extern "C" __global__ void tf_ds_workspace_entry_prep_kernel(const __nv_bfloat16
+ }
+ 
+ // WorkspaceEntry mix: out[r, h, d] = bf16(af + tanh(gs[h, d]) * (s_hat - af) + gm[h, d] * delta).
++// Vectorized 2-element path when hcD is even and pointers are 8-byte aligned (always true for D=5120).
+ extern "C" __global__ void tf_ds_workspace_entry_mix_kernel(const __nv_bfloat16* __restrict__ anchor,
+                                                             const float* __restrict__ s_hat,
+                                                             const float* __restrict__ delta,
+@@ -590,6 +635,33 @@ extern "C" __global__ void tf_ds_workspace_entry_mix_kernel(const __nv_bfloat16*
+                                                             __nv_bfloat16* __restrict__ out,
+                                                             long long rows, int hc, int D) {
+     const long long hcD = (long long)hc * D;
++    if ((hcD & 1LL) == 0 &&
++        ((((uintptr_t)anchor | (uintptr_t)out) & 3u) == 0) &&
++        ((((uintptr_t)s_hat | (uintptr_t)delta | (uintptr_t)gs | (uintptr_t)gm) & 7u) == 0)) {
++        const long long hcD2 = hcD >> 1;
++        const long long total2 = rows * hcD2;
++        const __nv_bfloat162* a2 = (const __nv_bfloat162*)anchor;
++        const float2* sh2 = (const float2*)s_hat;
++        const float2* dl2 = (const float2*)delta;
++        const float2* gs2 = (const float2*)gs;
++        const float2* gm2 = (const float2*)gm;
++        __nv_bfloat162* o2 = (__nv_bfloat162*)out;
++        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total2;
++             i += (long long)gridDim.x * blockDim.x) {
++            const long long hd_idx = i % hcD2;
++            const __nv_bfloat162 av = a2[i];
++            const float2 shv = sh2[i];
++            const float2 dlv = dl2[i];
++            const float2 gsv = gs2[hd_idx];
++            const float2 gmv = gm2[hd_idx];
++            const float af0 = __bfloat162float(av.x);
++            const float af1 = __bfloat162float(av.y);
++            const float v0 = af0 + tanhf(gsv.x) * (shv.x - af0) + gmv.x * dlv.x;
++            const float v1 = af1 + tanhf(gsv.y) * (shv.y - af1) + gmv.y * dlv.y;
++            o2[i] = __halves2bfloat162(__float2bfloat16_rn(v0), __float2bfloat16_rn(v1));
++        }
++        return;
++    }
+     const long long total = rows * hcD;
+     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total;
+          i += (long long)gridDim.x * blockDim.x) {
+@@ -604,15 +676,42 @@ extern "C" __global__ void tf_ds_workspace_entry_mix_kernel(const __nv_bfloat16*
+ //   pushed = mf + omega * (mf - rf)
+ //   out = bf16(pushed * (rms(mf) / rms(pushed)))
+ // Launch: grid = N (R * hc), block = 256.
+-extern "C" __global__ void tf_ds_loop_cd_kernel(const __nv_bfloat16* __restrict__ final_s,
+-                                                const __nv_bfloat16* __restrict__ ref_s,
+-                                                __nv_bfloat16* __restrict__ out,
+-                                                int D, float omega, float eps) {
++// Register-cached path for D <= 8192 avoids re-reading final_s/ref_s on pass 2 while preserving exact order.
++extern "C" __global__ void __launch_bounds__(256) tf_ds_loop_cd_kernel(const __nv_bfloat16* __restrict__ final_s,
++                                                                       const __nv_bfloat16* __restrict__ ref_s,
++                                                                       __nv_bfloat16* __restrict__ out,
++                                                                       int D, float omega, float eps) {
+     const long long row = blockIdx.x;
+     const __nv_bfloat16* m_row = final_s + row * D;
+     const __nv_bfloat16* r_row = ref_s + row * D;
+     __nv_bfloat16* o_row = out + row * D;
+ 
++    const float inv_d = 1.0f / (float)D;
++    if (D == 5120 && blockDim.x == 256) {
++        float p_reg[20];
++        float sum_m2 = 0.0f;
++        float sum_p2 = 0.0f;
++        #pragma unroll
++        for (int k = 0; k < 20; ++k) {
++            const int d = threadIdx.x + k * 256;
++            const float mf = __bfloat162float(m_row[d]);
++            const float rf = __bfloat162float(r_row[d]);
++            const float pushed = mf + omega * (mf - rf);
++            p_reg[k] = pushed;
++            sum_m2 += mf * mf;
++            sum_p2 += pushed * pushed;
++        }
++        const float rms_m = sqrtf(tf_ds_block_reduce_sum(sum_m2) * inv_d + eps);
++        const float rms_p = sqrtf(tf_ds_block_reduce_sum(sum_p2) * inv_d + eps);
++        const float scale = rms_m / rms_p;
++        #pragma unroll
++        for (int k = 0; k < 20; ++k) {
++            const int d = threadIdx.x + k * 256;
++            o_row[d] = __float2bfloat16_rn(p_reg[k] * scale);
++        }
++        return;
++    }
++
+     float sum_m2 = 0.0f;
+     float sum_p2 = 0.0f;
+     for (int d = threadIdx.x; d < D; d += blockDim.x) {
+@@ -622,7 +721,6 @@ extern "C" __global__ void tf_ds_loop_cd_kernel(const __nv_bfloat16* __restrict_
+         sum_m2 += mf * mf;
+         sum_p2 += pushed * pushed;
+     }
+-    const float inv_d = 1.0f / (float)D;
+     const float rms_m = sqrtf(tf_ds_block_reduce_sum(sum_m2) * inv_d + eps);
+     const float rms_p = sqrtf(tf_ds_block_reduce_sum(sum_p2) * inv_d + eps);
+     const float scale = rms_m / rms_p;
+@@ -665,9 +763,25 @@ extern "C" __global__ void tf_ds_lora_add_bf16_kernel(__nv_bfloat16* __restrict_
+     }
+ }
+ 
+-// Add fp32 src into fp32 dst in place: dst[i] += src[i].
++// Add fp32 src into fp32 dst in place: dst[i] += src[i] (float4 vectorized when 16B aligned).
+ extern "C" __global__ void tf_ds_add_f32_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                                 unsigned long long count) {
++    if ((count & 3ull) == 0 && ((((uintptr_t)dst | (uintptr_t)src) & 15u) == 0)) {
++        const unsigned long long n4 = count >> 2;
++        float4* d4 = (float4*)dst;
++        const float4* s4 = (const float4*)src;
++        for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n4;
++             i += (unsigned long long)gridDim.x * blockDim.x) {
++            float4 dv = d4[i];
++            const float4 sv = s4[i];
++            dv.x += sv.x;
++            dv.y += sv.y;
++            dv.z += sv.z;
++            dv.w += sv.w;
++            d4[i] = dv;
++        }
++        return;
++    }
+     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+          i += (unsigned long long)gridDim.x * blockDim.x) {
+         dst[i] += src[i];
+@@ -678,10 +792,34 @@ extern "C" __global__ void tf_ds_add_f32_kernel(float* __restrict__ dst, const f
+ //   g = float(gate[i]), u = float(up[i])
+ //   if limit > 0: g = min(g, limit); u = clamp(u, -limit, limit)
+ //   out[i] = bf16((g / (1 + exp(-g))) * u)
++// Vectorized bf162 path when even and 4B aligned.
+ extern "C" __global__ void tf_ds_swiglu_limit_kernel(const __nv_bfloat16* __restrict__ gate,
+                                                      const __nv_bfloat16* __restrict__ up,
+                                                      __nv_bfloat16* __restrict__ out,
+                                                      unsigned long long count, float limit) {
++    if ((count & 1ull) == 0 && ((((uintptr_t)gate | (uintptr_t)up | (uintptr_t)out) & 3u) == 0)) {
++        const unsigned long long n2 = count >> 1;
++        const __nv_bfloat162* g2 = (const __nv_bfloat162*)gate;
++        const __nv_bfloat162* u2 = (const __nv_bfloat162*)up;
++        __nv_bfloat162* o2 = (__nv_bfloat162*)out;
++        for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n2;
++             i += (unsigned long long)gridDim.x * blockDim.x) {
++            const __nv_bfloat162 gv = g2[i];
++            const __nv_bfloat162 uv = u2[i];
++            float gx = __bfloat162float(gv.x), gy = __bfloat162float(gv.y);
++            float ux = __bfloat162float(uv.x), uy = __bfloat162float(uv.y);
++            if (limit > 0.0f) {
++                gx = fminf(gx, limit);
++                gy = fminf(gy, limit);
++                ux = fminf(fmaxf(ux, -limit), limit);
++                uy = fminf(fmaxf(uy, -limit), limit);
++            }
++            const __nv_bfloat16 ox = __float2bfloat16_rn((gx / (1.0f + expf(-gx))) * ux);
++            const __nv_bfloat16 oy = __float2bfloat16_rn((gy / (1.0f + expf(-gy))) * uy);
++            o2[i] = __halves2bfloat162(ox, oy);
++        }
++        return;
++    }
+     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+          i += (unsigned long long)gridDim.x * blockDim.x) {
+         float g = __bfloat162float(gate[i]);
+@@ -700,3 +838,14 @@ extern "C" __global__ void tf_ds_zero_slot_wt_kernel(float* __restrict__ wts, in
+         wts[(long long)r * slots + slot_idx] = 0.0f;
+     }
+ }
++
++// Drop one slot column (the shared expert slot) on LoRA layers: sets pick = -1 and wts = 0.0 so decode_prep and
++// grouped_cp_kernel (with store_y=0) completely skip loading and computing the shared expert's EXL3 weights.
++extern "C" __global__ void tf_ds_drop_slot_kernel(int* __restrict__ pick, float* __restrict__ wts,
++                                                  int rows, int slots, int slot_idx) {
++    for (int r = (int)(blockIdx.x * blockDim.x + threadIdx.x); r < rows; r += (int)(gridDim.x * blockDim.x)) {
++        const long long idx = (long long)r * slots + slot_idx;
++        pick[idx] = -1;
++        wts[idx] = 0.0f;
++    }
++}
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 8810b3c..39f0f0f 100644
+--- a/zig/src/families/dsv41/exl3_experts.zig
++++ b/zig/src/families/dsv41/exl3_experts.zig
+@@ -355,7 +355,13 @@ pub const DecodeLaunch = struct {
+ /// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
+ /// dependents.
+ pub fn decode(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) !void {
+-    var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit);
++    return decodeOpt(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, true);
++}
++
++/// decode with configurable `store_y`: when false, slots whose `pick < 0` (dropped shared expert on LoRA layers)
++/// are skipped by decode_prep, gate_up, down, and the combine loop without loading `sc.y`.
++pub fn decodeOpt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, store_y: bool) !void {
++    var ls = try decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, store_y);
+     var fs: [3]cuda.Function = undefined;
+     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
+         .prep => k.decode_prep,
+@@ -374,6 +380,10 @@ pub fn isWindow(sc: DecodeScratch, r: usize) bool {
+ /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
+ /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
+ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32) ![3]DecodeLaunch {
++    return decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, true);
++}
++
++pub fn decodeLaunchesOpt(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, store_y: bool) ![3]DecodeLaunch {
+     const d: usize = ex.dims;
+     const i: usize = ex.width;
+     const e: usize = ex.count;
+@@ -399,7 +409,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride:
+     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
+     i32a(&prep, r); // maxm: the member lists' stride
+     for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v); // no add
+-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v); // store_y: a slot that is not routed adds the y it finds
++    for ([_]usize{ d, if (store_y) 1 else 0 }) |v| i32a(&prep, v); // store_y: 0 skips unrouted slots (pick < 0) without reading sc.y
+     prep.add(sc.epoch);
+     const prep_warps = prep_threads / 32;
+     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+@@ -420,7 +430,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride:
+     var dn: cuda.Args = .{};
+     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
+     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
+-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
++    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .store_y = @intFromBool(store_y), .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+ 
+     return .{
+         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
+@@ -478,6 +488,10 @@ test "a decode window under the scratch's rows, up to the kernel's member list"
+         // a place's member tiles: gate / up's z holds 2 * splits * tiles, down's tiles
+         try std.testing.expectEqual(@as(u32, @intCast(2 * 4 * ((r + 15) / 16))), ls[1].cfg.grid.z);
+         try std.testing.expectEqual(@as(u32, @intCast((r + 15) / 16)), ls[2].cfg.grid.z);
++        // store_y=false skips unrouted slots (pick < 0) without reading sc.y
++        const ls0 = try decodeLaunchesOpt(ex, sc, 0, 5120, 0, 0, 0, r, 10, false);
++        try std.testing.expectEqual(ls[0].cfg.grid.x, ls0[0].cfg.grid.x);
++        try std.testing.expectEqual(ls[2].cfg.grid.x, ls0[2].cfg.grid.x);
+     }
+     // 127 rows: eight member tiles, the most the scratch of 128 rows serves
+     sc.rows = 128;
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 06b184c..a09e798 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -787,7 +787,7 @@ pub const Lanes = struct {
+         const no_replay = self.m.dump_feats_dir != null or (want_loop and !self.m.loop.?.cfg.replay);
+         if (!no_replay) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+-            if (self.usable(sn, len) and sn.loop_on == want_loop) src = sn else s.reuse_failed = true;
++            if (self.usable(sn, len) and (self.m.loopAgnosticSnap() or sn.loop_on == want_loop)) src = sn else s.reuse_failed = true;
+         };
+         // (lanes owns the clock, held_wait_ns from the first wait: the planner waits on it for a live stream that holds
+         // the state, as placeKept does, and for the streams over a hit's tail, planRoom)
+@@ -1002,7 +1002,7 @@ pub const Lanes = struct {
+         if (parted == null and !no_replay) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
+-            if (self.usable(sn, len) and sn.loop_on == want_loop) {
++            if (self.usable(sn, len) and (self.m.loopAgnosticSnap() or sn.loop_on == want_loop)) {
+                 kept = sn;
+                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
+                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
+@@ -2499,6 +2499,7 @@ fn testLanes(m: *Model) Lanes {
+     m.cfg.window = 0;
+     m.io = std.testing.io;
+     m.loop = null;
++    m.dump_feats_dir = null;
+     return .{ .gpa = std.testing.allocator, .m = m, .peer = null };
+ }
+ 
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index bda7056..6f9784c 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -23,7 +23,7 @@ const round = @import("round.zig");
+ 
+ pub const entry_eps: f32 = 1e-6;
+ pub const max_depth: usize = 4;
+-pub const tile_rows: usize = 128; // >= round.max_rows (48), so decode runs untiled in 1 step (CUDA-graph safe)
++pub const tile_rows: usize = 64; // >= round.max_rows (48), so decode runs untiled in 1 step (CUDA-graph safe); saves ~20 MiB/rank vs 128
+ 
+ pub const CdRef = enum { prev, first };
+ 
+@@ -128,6 +128,7 @@ pub const State = struct {
+     lora_rank: usize,
+     lora_scale: f32,
+     control: bool,
++    ch_cap: usize = 0, // allocated row capacity of ch_anchor_* and sh_* (window when bounded replay cuts before core_start)
+ 
+     entries: [max_depth]EntryWeights = @splat(.{}),
+     layers: [max_layers]?LayerLora = @splat(null),
+@@ -285,20 +286,29 @@ pub const State = struct {
+         }
+         st.setFillSlot(0, base_rings, rb);
+ 
+-        // 5. Allocate boundary & scratch buffers
++        // 5. Allocate boundary & scratch buffers.
++        // With bounded replay (TF_DS_LOOP_REPLAY=1, no feature dump) and core_start > layers/2 (24 > 20 on DSV4.1),
++        // prompt.replayCut at layers/2 slices every chunk entering core_start to at most c.window (128) rows,
++        // recovering ~162.7 MiB/rank from ch_anchor_h, ch_s_prev, and sh_g/sh_u/sh_act.
+         const r_max = e.round_rows;
+         const hc_d = c.hc * c.hidden;
++        const dump_feats = if (std.c.getenv("TF_DS_DUMP_FEATS_DIR")) |v| std.mem.span(v).len > 0 else false;
++        const ch_cap_loop = if (cfg.replay and !dump_feats and st.core_start > c.layers / 2)
++            @max(r_max, @min(chunk_cap, c.window))
++        else
++            chunk_cap;
++        st.ch_cap = ch_cap_loop;
+         st.rd_anchor_h = try arena.take(r_max * hc_d * 2);
+         st.rd_anchor_pre = try arena.take(r_max * c.hc * 4);
+-        st.ch_anchor_h = try arena.take(chunk_cap * hc_d * 2);
+-        st.ch_anchor_pre = try arena.take(chunk_cap * c.hc * 4);
++        st.ch_anchor_h = try arena.take(ch_cap_loop * hc_d * 2);
++        st.ch_anchor_pre = try arena.take(ch_cap_loop * c.hc * 4);
+         if (cfg.omega != 0.0) {
+             if (cfg.cd_ref == .first) {
+                 st.rd_s_first = try arena.take(r_max * hc_d * 2);
+-                st.ch_s_first = try arena.take(chunk_cap * hc_d * 2);
++                st.ch_s_first = try arena.take(ch_cap_loop * hc_d * 2);
+             } else {
+                 st.rd_s_prev = try arena.take(r_max * hc_d * 2);
+-                st.ch_s_prev = try arena.take(chunk_cap * hc_d * 2);
++                st.ch_s_prev = try arena.take(ch_cap_loop * hc_d * 2);
+             }
+         }
+ 
+@@ -317,14 +327,14 @@ pub const State = struct {
+         }
+ 
+         const inter_local = c.expert_width / sp.world;
+-        st.sh_g = try arena.take(chunk_cap * inter_local * 2);
+-        st.sh_u = try arena.take(chunk_cap * inter_local * 2);
+-        st.sh_act = try arena.take(chunk_cap * inter_local * 2);
++        st.sh_g = try arena.take(ch_cap_loop * inter_local * 2);
++        st.sh_u = try arena.take(ch_cap_loop * inter_local * 2);
++        st.sh_act = try arena.take(ch_cap_loop * inter_local * 2);
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) core_lora={d} coda_lora={d} lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} margin_tau={d:.3} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, core_cnt, coda_cnt, if (cfg.fp32_lora) "fp32" else "bf16", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.margin_tau, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) core_lora={d} coda_lora={d} lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} ch_cap={d} tile={d} margin_tau={d:.3} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, core_cnt, coda_cnt, if (cfg.fp32_lora) "fp32" else "bf16", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, st.ch_cap, tile_rows, cfg.margin_tau, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -872,6 +882,7 @@ pub const State = struct {
+         rows: usize,
+         is_decode: bool,
+     ) !void {
++        if (rows > st.ch_cap) return error.ChunkTooLong;
+         const w1 = lay.shared_w1 orelse return error.MissingSharedLinear;
+         const w3 = lay.shared_w3 orelse return error.MissingSharedLinear;
+         const w2 = lay.shared_w2 orelse return error.MissingSharedLinear;
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index ff43ab9..2f8f366 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -871,7 +871,7 @@ pub const Model = struct {
+                 .comp_scales => cs.comp_scales[p.layer],
+                 .idx_codes => cs.idx_codes[p.layer],
+                 .idx_scales => cs.idx_scales[p.layer],
+-                .ring, .raw_kv, .raw_score => 0,
++                .ring, .pass_ring, .raw_kv, .raw_score => 0,
+             };
+         }
+ 
+@@ -880,6 +880,7 @@ pub const Model = struct {
+             const m = dv.m;
+             const base: u64 = switch (p.kind) {
+                 .ring => m.rings[p.layer],
++                .pass_ring => if (m.loop) |lp| (if (p.pass_idx < lp.cfg.depth - 1 and p.layer < m.eng.c.layers) lp.pass_rings[p.pass_idx][p.layer] else 0) else 0,
+                 .raw_kv => m.caches.raw_kv[p.layer],
+                 .raw_score => m.caches.raw_score[p.layer],
+                 .comp_codes, .comp_scales, .idx_codes, .idx_scales => 0,
+@@ -926,26 +927,41 @@ pub const Model = struct {
+         }
+     };
+ 
++    /// Whether pre-replay checkpoint snapshots (`at <= len - window`, `at % chunk_rows == 0`) are bit-identical
++    /// across T=1 and T>=2: true when loop is off, or when bounded replay stops pre-replay chunks at `layers / 2`
++    /// strictly before `lp.core_start` (so layers `[core_start..layers)` and `pass_rings` never execute on pre-replay
++    /// chunks and resumed replay tails rebuild `[replay, len)` fresh).
++    pub fn loopAgnosticSnap(m: *const Model) bool {
++        const lp = m.loop orelse return true;
++        return lp.cfg.replay and m.dump_feats_dir == null and lp.core_start > m.eng.c.layers / 2;
++    }
++
+     /// The spill state descriptor of this rank, derived from the loaded layers (Caches.init's reading of them) and
+     /// checked against the live allocation: snapCopy's bytes, a ring per layer, every plane present. TF_DS_KV_SHARD:
+     /// owner_sharded, cut into the shard's parts (its codes and scales owner-only, at their part-local rows).
+     pub fn spillLayout(m: *const Model) !spill.StateLayout {
+         const layers = m.eng.w.layers;
+         if (layers.len > spill.max_layers) return error.SpillLayoutMismatch;
++        if (m.loop != null and !m.loopAgnosticSnap()) return error.SpillLoopUnsupported;
+         var shapes: [spill.max_layers]spill.LayerShape = undefined;
+         for (layers, shapes[0..layers.len]) |lay, *s| {
+             const kv = lay.comp_wkv != null;
+             s.* = .{ .ratio = if (kv) lay.ratio else 0, .kv = kv, .idx = kv and lay.idx_wk != null, .raw = kv and lay.ratio > 1 };
+         }
+         const sh = m.caches.shard;
+-        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
++        const lp_shape: ?spill.LoopShape = if (m.loop) |lp| .{
++            .depth = @intCast(lp.cfg.depth),
++            .core_start = @intCast(lp.core_start),
++            .core_end = @intCast(lp.core_end),
++        } else null;
++        const raw = try spill.StateLayout.initWithLoop(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated, lp_shape);
+         const l = if (sh) |x| try raw.withParts(x.part) else raw;
+         if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
+         const dv: SpillDev = .{ .m = @constCast(m) };
+         for (l.blockPlanes()) |p| if (dv.blockPlane(p) == 0) return error.SpillLayoutMismatch;
+         for (l.smallPlanes()) |p| {
+             if (dv.slotPlane(p, 0) == 0) return error.SpillLayoutMismatch;
+-            if (p.kind == .ring and p.slotBytes() != m.eng.ringBytes()) return error.SpillLayoutMismatch;
++            if ((p.kind == .ring or p.kind == .pass_ring) and p.slotBytes() != m.eng.ringBytes()) return error.SpillLayoutMismatch;
+         }
+         return l;
+     }
+@@ -1280,6 +1296,7 @@ pub const Model = struct {
+         }
+         if (active_lp) |lp| {
+             const cn = ch.n;
++            if (cn > lp.ch_cap) return error.ChunkTooLong;
+             const row_h = c.hc * c.hidden * 2;
+             const row_p = c.hc * 4;
+             // Flush prelude boundary post and snapshot anchor_h, anchor_pre
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 73a0466..720bd66 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -472,17 +472,44 @@ pub fn getenvFn(name: [:0]const u8) ?[]const u8 {
+ /// recipe's identity from the environment, its switches and its state layout). Without the spill tier (`s` null:
+ /// TF_DS_KV_SHARD alone) nothing persists, so a missing recipe identity reads "unset" (Extra.envFor).
+ pub fn rankExchange(gpa: std.mem.Allocator, io: std.Io, mo: model.Options, m: *model.Model, s: ?spill_tier.Settings, layout: *const model.Model.spill.StateLayout) !@import("fingerprint.zig").Exchange {
++    const fingerprint = @import("fingerprint.zig");
+     const envp = try rank_identity.Extra.envFor(getenvFn, s != null);
+-    var fbuf: [256]u8 = undefined;
++    var fbuf: [512]u8 = undefined;
+     const image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE"));
+     // TF_DS_KV_SHARD's switches every rank's planner takes (carry, twins) and its part size: agreed in `features`
+     const kvs: kv_lanes.Settings = if (m.kvs != null) try kv_lanes.Settings.fromEnv(getenvFn) else .{ .carry = false, .twins = false };
+     const part_rows: u64 = if (m.caches.shard) |x| x.part else 0;
+-    const features = try rank_identity.featureString(&fbuf, .{ .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
+-    var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
+-    const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
++    var feat: rank_identity.Features = .{
++        .spill = s != null,
++        .spill_min_tokens = if (s) |x| x.min_tokens else 0,
++        .kv_shard = m.kvs != null,
++        .kv_carry = kvs.carry,
++        .twins = kvs.twins,
++        .part_rows = part_rows,
++        .image_cache = image_cache,
++        .streams = @intCast(m.streams),
++        .round_rows = @intCast(m.eng.round_rows),
++        .pool = m.pool_cap,
++        .drafts = m.drafting(),
++    };
++    if (m.loop) |lp| {
++        feat.loop_depth = @intCast(lp.cfg.depth);
++        feat.loop_core_start = @intCast(lp.core_start);
++        feat.loop_core_end = @intCast(lp.core_end);
++        feat.loop_omega_bits = @bitCast(lp.cfg.omega);
++        feat.loop_cd_ref = @intFromEnum(lp.cfg.cd_ref);
++        feat.loop_fp32_lora = lp.cfg.fp32_lora;
++        feat.loop_replay = lp.cfg.replay;
++        feat.loop_zero = lp.cfg.zero;
++        if (lp.cfg.dir) |ldir| {
++            feat.loop_digest = try fingerprint.treeDigest(arena.allocator(), io, std.Io.Dir.cwd(), ldir, null);
++        }
++    }
++    const features = try rank_identity.featureString(&fbuf, feat);
++    var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
++    const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
+     const rc_name = try rank_cache.find(arena.allocator(), io, m.cache_dir, m.rank, m.world);
+     const x: rank_identity.Extra = .{
+         .engine_id = envp.engine_id,
+@@ -676,6 +703,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.SpillNoPart => "the spill tier with TF_DS_KV_SHARD=1 found a point without its part (an engine bug, or a store written by another build): restart with --spill-dir unset or TF_DS_KV_SHARD=0",
+         error.SpillCarryMismatch => "the spill tier with TF_DS_KV_SHARD=1: the KV planner's carried bytes a token differ from the spill layout's owner-only rows (an engine bug): restart with --spill-dir unset or TF_DS_KV_SHARD=0",
+         error.SpillLayoutMismatch => "the spill state layout does not match the loaded model or its allocation (an engine bug)",
++        error.SpillLoopUnsupported => "the spill tier with TF_DS_LOOP>=2 requires bounded replay (TF_DS_LOOP_REPLAY=1) and core_start > layers/2",
+         error.SpillSelfCheckSharded => "the spill self-check reads the replicated planes: run it with TF_DS_KV_SHARD=0 (sharded packing is checked by the restored token_sha)",
+         error.SpillNeedsTwoRanks => "the spill tier runs on the TP2 pair (TF_TP_WORLD=2)",
+         error.SpillFingerprintMismatch => "the ranks' configurations differ (the log names the rank and field): start every rank from the same image, model, kit and TF_DS_* settings, with the spill tier on both (rank 1: TF_DS_SPILL_DIR/TF_DS_SPILL_GIB)",
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 83f5dcb..ed2aed7 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -45,6 +45,7 @@ pub const Ops = struct {
+     add_f32: cuda.Function,
+     swiglu_limit: cuda.Function,
+     zero_slot_wt: cuda.Function,
++    drop_slot: cuda.Function,
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+     pub fn load(d: *const cuda.Driver, pointwise: []const u8, movement: []const u8, family: []const u8) !Ops {
+@@ -84,6 +85,7 @@ pub const Ops = struct {
+             .add_f32 = try fm.function("tf_ds_add_f32_kernel"),
+             .swiglu_limit = try fm.function("tf_ds_swiglu_limit_kernel"),
+             .zero_slot_wt = try fm.function("tf_ds_zero_slot_wt_kernel"),
++            .drop_slot = try fm.function("tf_ds_drop_slot_kernel"),
+         };
+     }
+ 
+@@ -348,6 +350,9 @@ pub const Ops = struct {
+     pub fn workspaceEntryMix(o: *const Ops, s: cuda.Stream, anchor: u64, s_hat: u64, delta: u64, gs: u64, gm: u64, out: u64, rows: usize, hc: usize, dim: usize) !void {
+         const total = rows * hc * dim;
+         if (total == 0) return;
++        const hcD = hc * dim;
++        const vec2 = (hcD & 1) == 0 and ((anchor | out) & 3) == 0 and ((s_hat | delta | gs | gm) & 7) == 0;
++        const elems = if (vec2) total / 2 else total;
+         var a: cuda.Args = .{};
+         a.add(anchor);
+         a.add(s_hat);
+@@ -358,7 +363,7 @@ pub const Ops = struct {
+         a.add(@as(c_longlong, @intCast(rows)));
+         a.add(@as(c_int, @intCast(hc)));
+         a.add(@as(c_int, @intCast(dim)));
+-        try go(o.ws_entry_mix, s, blocks(total, 256), 256, &a);
++        try go(o.ws_entry_mix, s, blocks(elems, 256), 256, &a);
+     }
+ 
+     pub fn loopCd(o: *const Ops, s: cuda.Stream, final_s: u64, ref_s: u64, out: u64, n_rows: usize, dim: usize, omega: f32, eps: f32) !void {
+@@ -399,22 +404,26 @@ pub const Ops = struct {
+ 
+     pub fn addF32(o: *const Ops, s: cuda.Stream, dst: u64, src: u64, count: usize) !void {
+         if (count == 0) return;
++        const vec4 = (count & 3) == 0 and ((dst | src) & 15) == 0;
++        const elems = if (vec4) count / 4 else count;
+         var a: cuda.Args = .{};
+         a.add(dst);
+         a.add(src);
+         a.add(@as(u64, count));
+-        try go(o.add_f32, s, blocks(count, 256), 256, &a);
++        try go(o.add_f32, s, blocks(elems, 256), 256, &a);
+     }
+ 
+     pub fn swigluLimit(o: *const Ops, s: cuda.Stream, gate: u64, up: u64, out: u64, count: usize, limit: f32) !void {
+         if (count == 0) return;
++        const vec2 = (count & 1) == 0 and ((gate | up | out) & 3) == 0;
++        const elems = if (vec2) count / 2 else count;
+         var a: cuda.Args = .{};
+         a.add(gate);
+         a.add(up);
+         a.add(out);
+         a.add(@as(u64, count));
+         a.add(limit);
+-        try go(o.swiglu_limit, s, blocks(count, 256), 256, &a);
++        try go(o.swiglu_limit, s, blocks(elems, 256), 256, &a);
+     }
+ 
+     pub fn zeroSlotWt(o: *const Ops, s: cuda.Stream, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
+@@ -426,6 +435,17 @@ pub const Ops = struct {
+         a.add(@as(c_int, @intCast(slot_idx)));
+         try go(o.zero_slot_wt, s, blocks(rows, 256), 256, &a);
+     }
++
++    pub fn dropSlot(o: *const Ops, s: cuda.Stream, pick: u64, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        a.add(pick);
++        a.add(wts);
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(slots)));
++        a.add(@as(c_int, @intCast(slot_idx)));
++        try go(o.drop_slot, s, blocks(rows, 256), 256, &a);
++    }
+ };
+ 
+ test "launch geometry of the development launchers" {
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 94a8b02..80ed19f 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1399,11 +1399,17 @@ pub fn moeLoop(e: *const Engine, ch: *Chunk, li: usize, lora_on: bool) !void {
+         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+     }
+     try routeSpans(e, ch, lay, shared_id, sl, kc);
+-    if (lora_on) if (e.loop != null) try e.ops.zeroSlotWt(e.s, ch.wts, n, sl, c.top_k);
++    const win_path = e.two == null and prompt_rows.moeInWindow(n, e.window_rows);
++    const drop_shared = lora_on and e.loop != null and win_path;
++    if (drop_shared) {
++        try e.ops.dropSlot(e.s, ch.pick, ch.wts, n, sl, c.top_k);
++    } else if (lora_on and e.loop != null) {
++        try e.ops.zeroSlotWt(e.s, ch.wts, n, sl, c.top_k);
++    }
+     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
+-    if (prompt_rows.moeInWindow(n, e.window_rows)) {
+-        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
++    if (win_path) {
++        try exl3_experts.decodeOpt(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, !drop_shared);
+     } else {
+         try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+     }
+diff --git a/zig/src/families/dsv41/rank_identity.zig b/zig/src/families/dsv41/rank_identity.zig
+index 38ed2c2..3bd9883 100644
+--- a/zig/src/families/dsv41/rank_identity.zig
++++ b/zig/src/families/dsv41/rank_identity.zig
+@@ -134,18 +134,37 @@ pub const Features = struct {
+     round_rows: u32,
+     pool: u64,
+     drafts: bool,
++    // TF_DS_LOOP>=2: agreed across ranks & hashed into spill namespace (omitted when loop_depth <= 1).
++    loop_depth: u8 = 1,
++    loop_core_start: u16 = 0,
++    loop_core_end: u16 = 0,
++    loop_omega_bits: u32 = 0,
++    loop_cd_ref: u8 = 0,
++    loop_fp32_lora: bool = false,
++    loop_replay: bool = true,
++    loop_zero: bool = false,
++    loop_digest: ?fingerprint.Digest = null,
+ };
+ 
+-/// TF_DS_KV_SHARD adds "part=N;" (the part size: the owner layout's, also in the planes field); off, the bytes are
+-/// what they always were.
++/// TF_DS_KV_SHARD adds "part=N;"; TF_DS_LOOP>=2 adds its switches and adapter tree digest. With both off, the bytes
++/// are what they always were.
+ pub fn featureString(buf: []u8, f: Features) ![]const u8 {
+-    const head = try std.fmt.bufPrint(buf, "spill={d};spill_min={d};kv_shard={d};kv_carry={d};twins={d};engram_lanes={d};image_cache={d};streams={d};round_rows={d};pool={d};drafts={d};", .{
++    var pos: usize = (try std.fmt.bufPrint(buf, "spill={d};spill_min={d};kv_shard={d};kv_carry={d};twins={d};engram_lanes={d};image_cache={d};streams={d};round_rows={d};pool={d};drafts={d};", .{
+         @intFromBool(f.spill), f.spill_min_tokens, @intFromBool(f.kv_shard), @intFromBool(f.kv_carry), @intFromBool(f.twins),
+         f.engram_lanes, @intFromBool(f.image_cache), f.streams, f.round_rows, f.pool, @intFromBool(f.drafts),
+-    });
+-    if (!f.kv_shard) return head;
+-    const tail = try std.fmt.bufPrint(buf[head.len..], "part={d};", .{f.part_rows});
+-    return buf[0 .. head.len + tail.len];
++    })).len;
++    if (f.kv_shard) {
++        pos += (try std.fmt.bufPrint(buf[pos..], "part={d};", .{f.part_rows})).len;
++    }
++    if (f.loop_depth > 1) {
++        pos += (try std.fmt.bufPrint(buf[pos..], "loop={d};core={d}-{d};omega={x:0>8};cd_ref={d};lora_fp32={d};replay={d};zero={d};", .{
++            f.loop_depth, f.loop_core_start, f.loop_core_end, f.loop_omega_bits, f.loop_cd_ref, @intFromBool(f.loop_fp32_lora), @intFromBool(f.loop_replay), @intFromBool(f.loop_zero),
++        })).len;
++        if (f.loop_digest) |dg| {
++            pos += (try std.fmt.bufPrint(buf[pos..], "loop_dir={x};", .{&dg})).len;
++        }
++    }
++    return buf[0..pos];
+ }
+ 
+ /// The split of every rank (prompt2d.split's rule: world 2 is plain TP2; world 4 is two TP2 pairs).
+@@ -601,6 +620,14 @@ test "the features: off as they always were; TF_DS_KV_SHARD adds its switches an
+     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=0;kv_carry=0;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=1048576;drafts=1;", off);
+     const on = try featureString(&b2, .{ .spill = true, .spill_min_tokens = 8192, .kv_shard = true, .kv_carry = true, .twins = false, .part_rows = 1050624, .streams = 8, .round_rows = 16, .pool = 2101248, .drafts = true });
+     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=1;kv_carry=1;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=2101248;drafts=1;part=1050624;", on);
++    var b3: [512]u8 = undefined;
++    var b4: [512]u8 = undefined;
++    const dg1: fingerprint.Digest = @splat(0xab);
++    const dg2: fingerprint.Digest = @splat(0xcd);
++    const lp1 = try featureString(&b3, .{ .spill = true, .streams = 4, .round_rows = 16, .pool = 1 << 20, .drafts = true, .loop_depth = 2, .loop_core_start = 24, .loop_core_end = 36, .loop_omega_bits = @bitCast(@as(f32, 0.15)), .loop_digest = dg1 });
++    const lp2 = try featureString(&b4, .{ .spill = true, .streams = 4, .round_rows = 16, .pool = 1 << 20, .drafts = true, .loop_depth = 2, .loop_core_start = 24, .loop_core_end = 36, .loop_omega_bits = @bitCast(@as(f32, 0.15)), .loop_digest = dg2 });
++    try testing.expect(std.mem.indexOf(u8, lp1, "loop=2;core=24-36;") != null);
++    try testing.expect(!std.mem.eql(u8, lp1, lp2));
+ }
+ 
+ test "TF_DS_KV_SHARD alone: a missing recipe identity reads unset, never a refusal; with the spill tier it is refused" {
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 4e5a7fe..530eb28 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1016,8 +1016,11 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
+     }
+     try rd.mark(e, .a_idx);
+-    // rot_attn: the merge applies the inverse RoPE and writes wo_a's rotated input rows; wo_ab with its fold
++    // rot_attn: _sparse_attn_merge_rot2 writes BOTH post-inv-RoPE BF16 to rd.o AND pre-rotated FP16 to rd.xhwo
++    // when R <= tri.decode_rows (split attention), so LoRA layers can keep .rot enabled, skip ropeHeads + rot_many
++    // on wo_a, and still feed rd.o directly into applyWoALora.
+     const gk = lay.wo_a[0].k;
++    const fused_rot = R <= tri.decode_rows;
+     const attn: tri_attn.Attn = .{
+         .q = rd.q,
+         .out = rd.o,
+@@ -1038,7 +1041,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+         .wbase = rd.g(.wbase),
+         .cbase = cbase,
+         .ring_rows = ring_rows,
+-        .rot = if (lora_on) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
++        .rot = if (lora_on and !fused_rot) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
+     };
+     // TF_DS_KV_SHARD: a compressed layer's picked rows are on each row's owner only; the round's mode (rd.smode: the
+@@ -1056,19 +1059,31 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     try rd.mark(e, .a_core);
+     const uw = lay.groups * lay.wo_a[0].n;
+     if (lora_on) {
+-        try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
+-        var xs: [4]u64 = undefined;
+-        var outs: [4]u64 = undefined;
+-        var col: usize = 0;
+-        for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
+-            xs[gi] = rd.o + gi * gk * 2;
+-            outs[gi] = rd.u + col * 2;
+-            col += wo.n;
++        if (fused_rot) {
++            var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
++            var col: usize = 0;
++            var off: usize = 0;
++            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
++                calls[gi] = .{ .layer = wo, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xhwo + off * 2, .y = rd.u + col * 2, .ldy = @intCast(uw), .y_dtype = .bf16, .counters = 0 };
++                col += wo.n;
++                off += R * wo.k;
++            }
++            try prompt.groupedRotated(e, ch, R, calls[0..lay.groups]);
++        } else {
++            try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
++            var xs: [4]u64 = undefined;
++            var outs: [4]u64 = undefined;
++            var col: usize = 0;
++            for (lay.wo_a[0..lay.groups], 0..) |wo, gi| {
++                xs[gi] = rd.o + gi * gk * 2;
++                outs[gi] = rd.u + col * 2;
++                col += wo.n;
++            }
++            const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
++            const oss = [_]usize{ uw, uw, uw, uw };
++            const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
++            try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
+         }
+-        const lds = [_]usize{ hl * hd, hl * hd, hl * hd, hl * hd };
+-        const oss = [_]usize{ uw, uw, uw, uw };
+-        const dts = [_]exl3_linear.DType{ .bf16, .bf16, .bf16, .bf16 };
+-        try prompt.grouped(e, ch, R, lay.wo_a[0..lay.groups], xs[0..lay.groups], lds[0..lay.groups], outs[0..lay.groups], oss[0..lay.groups], dts[0..lay.groups]);
+         if (e.loop) |lp| try lp.applyWoALora(e, li, rd.o, rd.u, R);
+         try rd.mark(e, .a_woa);
+         try rd.mark(e, .a_x);
+@@ -1312,7 +1327,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool)
+     const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
+     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
+     try rd.mark(e, .m_rt);
+-    if (lora_on) if (e.loop != null) try e.ops.zeroSlotWt(e.s, rd.mw, R, sl, c.top_k);
++    const drop_shared = lora_on and e.loop != null and e.two == null;
++    if (drop_shared) {
++        try e.ops.dropSlot(e.s, rd.pick, rd.mw, R, sl, c.top_k);
++    } else if (lora_on and e.loop != null) {
++        try e.ops.zeroSlotWt(e.s, rd.mw, R, sl, c.top_k);
++    }
+     if (e.two) |tw| {
+         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
+         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+@@ -1320,7 +1340,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool)
+         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
+         try rd.mark(e, .m_x);
+         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
+-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
++    } else try exl3_experts.decodeOpt(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit, !drop_shared);
+     if (lora_on) if (e.loop) |lp| try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.pm, R, true);
+     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
+     // 4 MiB of its wkv), after the last layer the head
+diff --git a/zig/src/families/dsv41/spill_state.zig b/zig/src/families/dsv41/spill_state.zig
+index b9a2b3a..067b220 100644
+--- a/zig/src/families/dsv41/spill_state.zig
++++ b/zig/src/families/dsv41/spill_state.zig
+@@ -18,9 +18,9 @@ const Config = @import("config.zig").Config;
+ 
+ /// The native spill state format (bumped with any change to the plane order, the encoding or the digest input).
+ pub const format_version: u32 = 1;
+-/// Planes a layout holds at most: 4 block planes for each of up to 8 kv sources, a ring for each of up to 64 layers
+-/// and 2 raw stores for each of up to 8 sources.
+-pub const max_planes = 4 * 8 + 64 + 2 * 8;
++/// Planes a layout holds at most: 4 block planes for each of up to 8 kv sources, a ring for each of up to 64 layers,
++/// up to 3 extra loop pass rings for each of up to 64 layers (TF_DS_LOOP <= 4), and 2 raw stores for each of up to 8 sources.
++pub const max_planes = 4 * 8 + 64 + 3 * 64 + 2 * 8;
+ /// Layers a layout describes at most (Caches' arrays).
+ pub const max_layers = 64;
+ /// Pool slots the generations track (draft.max_streams; model.zig checks it).
+@@ -38,7 +38,15 @@ pub const OwnerLayout = enum(u8) { replicated = 0, owner_sharded = 1 };
+ /// A block plane a rank does not hold for a point (an owner_only plane of another part's point): no staging offset.
+ pub const absent = std.math.maxInt(usize);
+ 
+-pub const Kind = enum(u8) { comp_codes = 0, comp_scales = 1, idx_codes = 2, idx_scales = 3, ring = 4, raw_kv = 5, raw_score = 6 };
++pub const Kind = enum(u8) { comp_codes = 0, comp_scales = 1, idx_codes = 2, idx_scales = 3, ring = 4, raw_kv = 5, raw_score = 6, pass_ring = 7 };
++
++/// Recurrent-depth loop shape carried into StateLayout (TF_DS_LOOP >= 2): extra pass rings for passes 1..depth-1
++/// over core layers [core_start, core_end), ordered identically to Model.snapCopy.
++pub const LoopShape = struct {
++    depth: u8 = 1,
++    core_start: u16 = 0,
++    core_end: u16 = 0,
++};
+ 
+ /// A plane's element encoding (the digest's, not a kernel's): FP4 E2M1 two a byte, E8M0 scales, BF16, FP32.
+ pub const DType = enum(u8) { fp4x2 = 0, e8m0 = 1, bf16 = 2, f32 = 3 };
+@@ -54,6 +62,7 @@ pub const Plane = struct {
+     dtype: DType,
+     sentinel: u8 = 0, // a fresh pool's byte (Caches.clear: the index scales' 127, E8M0 1.0; zeros elsewhere)
+     owner_only: bool = false, // owner_sharded: only the point's owner rank holds (and stores) these rows
++    pass_idx: u8 = 0, // pass_ring only: 0 .. depth - 2 (pass p = pass_idx + 1)
+ 
+     pub fn isBlock(p: Plane) bool {
+         return p.ratio != 0;
+@@ -128,6 +137,10 @@ pub const StateLayout = struct {
+     owner_token_bytes: usize = 0,
+ 
+     pub fn init(shapes: []const LayerShape, g: Geometry, owner: OwnerLayout) !StateLayout {
++        return initWithLoop(shapes, g, owner, null);
++    }
++
++    pub fn initWithLoop(shapes: []const LayerShape, g: Geometry, owner: OwnerLayout, loop_shape: ?LoopShape) !StateLayout {
+         // owner_sharded: the same planes, the compressed codes/scales marked owner_only (0118); packing it needs the
+         // part size (withParts) and the packing rank (Packer.rank)
+         const own = owner == .owner_sharded;
+@@ -152,6 +165,14 @@ pub const StateLayout = struct {
+         }
+         const ring_rows: u32 = @intCast(g.ringRows());
+         for (0..shapes.len) |i| try l.add(.{ .kind = .ring, .layer = @intCast(i), .row = hd * 2, .rows = ring_rows, .dtype = .bf16 });
++        if (loop_shape) |lp| if (lp.depth > 1) {
++            if (lp.depth > 4 or lp.core_start >= lp.core_end or lp.core_end > shapes.len) return error.BadLayout;
++            for (0..lp.depth - 1) |pi| {
++                for (lp.core_start..lp.core_end) |li| {
++                    try l.add(.{ .kind = .pass_ring, .layer = @intCast(li), .row = hd * 2, .rows = ring_rows, .dtype = .bf16, .pass_idx = @intCast(pi) });
++                }
++            }
++        };
+         for (shapes, 0..) |s, i| if (s.raw) {
+             try l.add(.{ .kind = .raw_kv, .layer = @intCast(i), .row = hd * 4, .rows = @intCast(g.raw_rows), .dtype = .f32 });
+             try l.add(.{ .kind = .raw_score, .layer = @intCast(i), .row = hd * 4, .rows = @intCast(g.raw_rows), .dtype = .f32 });
+@@ -211,8 +232,12 @@ pub const StateLayout = struct {
+ 
+     /// The layout of a config.json (host checks; the server derives it from the loaded weights, Model.spillLayout).
+     pub fn fromConfig(c: *const Config, g: Geometry, owner: OwnerLayout) !StateLayout {
++        return fromConfigWithLoop(c, g, owner, null);
++    }
++
++    pub fn fromConfigWithLoop(c: *const Config, g: Geometry, owner: OwnerLayout, loop_shape: ?LoopShape) !StateLayout {
+         var buf: [max_layers]LayerShape = undefined;
+-        return init(try shapesOf(c, &buf), g, owner);
++        return initWithLoop(try shapesOf(c, &buf), g, owner, loop_shape);
+     }
+ 
+     fn n(l: *const StateLayout) usize {
+@@ -288,7 +313,8 @@ pub const StateLayout = struct {
+             put(&w, u8, p.ratio) catch return error.NoSpace;
+             put(&w, u8, p.sentinel) catch return error.NoSpace;
+             put(&w, u16, p.layer) catch return error.NoSpace;
+-            put(&w, u16, @intFromBool(p.owner_only)) catch return error.NoSpace;
++            const flags: u16 = @as(u16, @intFromBool(p.owner_only)) | (@as(u16, p.pass_idx) << 8);
++            put(&w, u16, flags) catch return error.NoSpace;
+             put(&w, u32, p.row) catch return error.NoSpace;
+             put(&w, u32, p.rows) catch return error.NoSpace; // (0 for block planes: their rows follow the point's `at`)
+         }
+@@ -1370,3 +1396,37 @@ test "switch off: the replicated layout's digest is round 2's (no store namespac
+     try std.testing.expectEqual(@as(usize, 0), l.owner_token_bytes);
+     for (0..l.n_block) |i| try std.testing.expectEqual(l.blockOffset(i), l.blockOffsetOf(i, false));
+ }
++
++test "loop layout adds pass_rings in snapCopy order, updates small_bytes and digest, and keeps stock digest intact" {
++    const c = try fixtureConfig();
++    const g = Geometry.of(&c, 2048, 16, 64);
++    const stock = try StateLayout.fromConfig(&c, g, .replicated);
++    const lp2 = try StateLayout.fromConfigWithLoop(&c, g, .replicated, .{ .depth = 2, .core_start = 24, .core_end = 36 });
++    const lp3 = try StateLayout.fromConfigWithLoop(&c, g, .replicated, .{ .depth = 3, .core_start = 24, .core_end = 36 });
++
++    try std.testing.expectEqual(stock.n_block, lp2.n_block);
++    try std.testing.expectEqual(stock.block_bytes, lp2.block_bytes);
++    try std.testing.expectEqual(stock.n_small + 12, lp2.n_small);
++    try std.testing.expectEqual(stock.small_bytes + 12 * 144 * 512 * 2, lp2.small_bytes);
++    try std.testing.expectEqual(stock.n_small + 24, lp3.n_small);
++    try std.testing.expectEqual(stock.small_bytes + 24 * 144 * 512 * 2, lp3.small_bytes);
++
++    // Order matches Model.snapCopy: base rings [0..40), pass_rings [40..52), raw stores [52..58)
++    try std.testing.expectEqual(Kind.ring, lp2.smallPlanes()[39].kind);
++    try std.testing.expectEqual(Kind.pass_ring, lp2.smallPlanes()[40].kind);
++    try std.testing.expectEqual(@as(u16, 24), lp2.smallPlanes()[40].layer);
++    try std.testing.expectEqual(@as(u8, 0), lp2.smallPlanes()[40].pass_idx);
++    try std.testing.expectEqual(Kind.pass_ring, lp2.smallPlanes()[51].kind);
++    try std.testing.expectEqual(@as(u16, 35), lp2.smallPlanes()[51].layer);
++    try std.testing.expectEqual(@as(u8, 0), lp2.smallPlanes()[51].pass_idx);
++    try std.testing.expectEqual(Kind.raw_kv, lp2.smallPlanes()[52].kind);
++    try std.testing.expectEqual(@as(u8, 1), lp3.smallPlanes()[52].pass_idx);
++
++    // Digests isolate stock vs T=2 vs T=3
++    try std.testing.expect(!std.mem.eql(u8, &stock.digest(), &lp2.digest()));
++    try std.testing.expect(!std.mem.eql(u8, &lp2.digest(), &lp3.digest()));
++    // Invalid loop shapes refused
++    try std.testing.expectError(error.BadLayout, StateLayout.fromConfigWithLoop(&c, g, .replicated, .{ .depth = 5, .core_start = 24, .core_end = 36 }));
++    try std.testing.expectError(error.BadLayout, StateLayout.fromConfigWithLoop(&c, g, .replicated, .{ .depth = 2, .core_start = 36, .core_end = 24 }));
++    try std.testing.expectError(error.BadLayout, StateLayout.fromConfigWithLoop(&c, g, .replicated, .{ .depth = 2, .core_start = 24, .core_end = 41 }));
++}

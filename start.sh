@@ -65,7 +65,7 @@ for v in CONTEXT PARALLEL MAX_TOKENS TOP_K; do [[ "${!v}" =~ ^[1-9][0-9]*$ ]] ||
 [[ -z "$ROUND_ROWS" ]] || { [[ "$ROUND_ROWS" =~ ^[0-9]+$ ]] && (( ROUND_ROWS == 16 )); } || die "ROUND_ROWS must be empty or 16: the pinned kit has no wider row kernels (issue #23), not $ROUND_ROWS"
 [[ -z "$THINKING_BUDGET" || "$THINKING_BUDGET" =~ ^[1-9][0-9]*$ ]] || die "THINKING_BUDGET is a positive count of reasoning tokens (or empty for no cap), not $THINKING_BUDGET"
 [[ "$DROP_REASONING_HISTORY" =~ ^[01]$ ]] || die "DROP_REASONING_HISTORY is 0 or 1, not $DROP_REASONING_HISTORY"
-[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "REASONING_EFFORT is low, medium, high or xhigh (or empty), not $REASONING_EFFORT"
+[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT is low, medium, high, xhigh or max (or empty), not $REASONING_EFFORT"
 [[ "$MIN_AVAIL_GIB" =~ ^[0-9]+$ ]] || die "MIN_AVAIL_GIB is a whole number of GiB (0 turns it off), not $MIN_AVAIL_GIB"
 [[ "$MIN_AVAIL_WAIT_S" =~ ^[0-9]+$ ]] && (( MIN_AVAIL_WAIT_S <= 3600 )) || die "MIN_AVAIL_WAIT_S is 0 to 3600 seconds, not $MIN_AVAIL_WAIT_S"
 [[ "$MEMGUARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "MEMGUARD_GIB is a number of GiB (2.5 is fine; 0 turns it off), not $MEMGUARD_GIB"
@@ -378,6 +378,15 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
   log "OK: $smoke"
 else
   fail "the smoke test request failed (no reply text, or one character repeated); the ranks are still running"
+fi
+if loop_on; then
+  if smoke_loop=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
+                    -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 32, \"temperature\": 0, \"reasoning_effort\": \"high\", \"messages\": [{\"role\": \"user\", \"content\": \"Compute 17*23.\"}]}" |
+                  python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; t = (m.get("reasoning_content") or m.get("content") or "").strip(); assert t; assert len(t) < 8 or len(set(t)) > 2, "one repeated character"; print("loop T=" + str(r["usage"]["completion_tokens"]) + " tokens:", repr(t[:40]))' 2>/dev/null); then
+    log "OK (loop T=$TF_DS_LOOP): $smoke_loop"
+  else
+    fail "the looped T=$TF_DS_LOOP smoke test failed (no reasoning/content, or one character repeated); the ranks are still running"
+  fi
 fi
 # Headroom: how far MemAvailable sits above memguard's floor once the weights, graphs and caches are loaded (issue #4). Nothing in
 # the engine holds MemAvailable above that floor while it runs: a long prompt's workspace comes out of this headroom, and memguard

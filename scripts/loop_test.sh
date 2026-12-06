@@ -66,7 +66,9 @@ case_ "TF_DS_LOOP_MARGIN alias maps to engine TF_DS_LOOP_MARGIN_TAU" 0 "LOOP_PRE
 case_ "TF_DS_LOOP_MARGIN_TAU accepted directly" 0 "LOOP_PRESET=r5a TF_DS_LOOP_MODE=effort_margin TF_DS_LOOP_MARGIN_TAU=1.8" "$expect
   loop_validate; loop_map
   expect \"\${LOOP_ENV[*]}\" 'TF_DS_LOOP=2 TF_DS_LOOP_DIR=/hf/dsv41-loop-adapters/r5a-000300 TF_DS_LOOP_MODE=effort_margin TF_DS_LOOP_CD_OMEGA=0.15 TF_DS_LORA_FP32=0 TF_DS_LOOP_MARGIN_TAU=1.8'"
-case_ "refuse SPILL_GIB>0 when loop is active (SpillLayoutMismatch)" 1 "LOOP_PRESET=r5a SPILL_GIB=64" "loop_validate"
+case_ "allow SPILL_GIB>0 when loop is active with bounded replay (0074)" 0 "LOOP_PRESET=r5a SPILL_GIB=64" "loop_validate"
+case_ "refuse SPILL_GIB>0 when loop is active with TF_DS_LOOP_REPLAY=0" 1 "LOOP_PRESET=r5a SPILL_GIB=64 TF_DS_LOOP_REPLAY=0" "loop_validate"
+case_ "allow TF_DS_LOOP_MODE=effort_any (0072)" 0 "LOOP_PRESET=r5a TF_DS_LOOP_MODE=effort_any" "loop_validate"
 case_ "allow SPILL_GIB>0 when LOOP_PRESET=stock" 0 "LOOP_PRESET=stock SPILL_GIB=64" "loop_validate"
 case_ "refuse KV_SHARD=1 + KV_SHARD_DECODE=owner when loop is active" 1 "LOOP_PRESET=r5a KV_SHARD=1 KV_SHARD_DECODE=owner" "loop_validate"
 case_ "allow KV_SHARD=1 + KV_SHARD_DECODE=fetch when loop is active" 0 "LOOP_PRESET=r5a KV_SHARD=1 KV_SHARD_DECODE=fetch" "loop_validate"

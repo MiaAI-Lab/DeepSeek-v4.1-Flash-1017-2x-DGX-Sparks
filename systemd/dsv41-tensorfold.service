@@ -1,7 +1,7 @@
 # Optional user service. Copy and configure manually; see docs/systemd.md.
 [Unit]
 Description=Looped DeepSeek V4.1 Flash TensorFold on two DGX Sparks
-StartLimitIntervalSec=30min
+StartLimitIntervalSec=15min
 StartLimitBurst=3
 
 [Service]
@@ -12,7 +12,7 @@ Environment=FOREGROUND=1 PREPARE=0
 ExecStart=/usr/bin/bash ./start.sh
 ExecStop=/usr/bin/bash ./stop.sh
 Restart=on-failure
-RestartSec=60s
+RestartSec=30s
 TimeoutStopSec=120s
 
 [Install]

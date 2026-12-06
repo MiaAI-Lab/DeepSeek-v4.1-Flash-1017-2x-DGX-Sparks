@@ -84,8 +84,8 @@ loop_validate() {
   [[ -n "$TF_DS_LOOP_DIR" && "$TF_DS_LOOP_DIR" == /* ]] ||
     die "TF_DS_LOOP=$TF_DS_LOOP requires an absolute container path in TF_DS_LOOP_DIR (e.g. /hf/dsv41-loop-adapters/r5a-000300), not '$TF_DS_LOOP_DIR'"
   case "$TF_DS_LOOP_MODE" in
-    ""|always|auto|effort|think|effort_think|margin|effort_margin) ;;
-    *) die "TF_DS_LOOP_MODE must be always, auto, effort, think, effort_think, margin or effort_margin, not '$TF_DS_LOOP_MODE'" ;;
+    ""|always|auto|effort|effort_any|think|effort_think|margin|effort_margin) ;;
+    *) die "TF_DS_LOOP_MODE must be always, auto, effort, effort_any, think, effort_think, margin or effort_margin, not '$TF_DS_LOOP_MODE'" ;;
   esac
   [[ "$TF_DS_LOOP_CD_OMEGA" =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
     awk -v w="$TF_DS_LOOP_CD_OMEGA" 'BEGIN { exit !(w + 0 >= 0 && w + 0 <= 2.0) }' ||
@@ -99,9 +99,11 @@ loop_validate() {
     [[ "$mtau" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TF_DS_LOOP_MARGIN / TF_DS_LOOP_MARGIN_TAU must be a non-negative number, not '$mtau'"
   fi
   # Fail fast before stopping live containers on engine-enforced incompatibilities:
-  # 1) 0016 Model.spillLayout() checks l.small_bytes == m.snapBytes(); 0069 extends snapBytes() for pass_rings -> SpillLayoutMismatch.
+  # 1) 0074 supports SPILL_GIB>0 with TF_DS_LOOP>=2 only when bounded replay is active (TF_DS_LOOP_REPLAY!=0).
   if [[ -n "${SPILL_GIB:-}" && "$SPILL_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v g="$SPILL_GIB" 'BEGIN { exit !(g + 0 > 0) }'; then
-    die "TF_DS_LOOP=$TF_DS_LOOP is incompatible with SPILL_GIB=$SPILL_GIB (0016 spillLayout fails with SpillLayoutMismatch because 0069 extends snapBytes for loop pass_rings): set SPILL_GIB=0 or LOOP_PRESET=stock"
+    if [[ "${TF_DS_LOOP_REPLAY:-1}" == 0 || "${TF_DS_LOOP_REPLAY:-1}" == false ]]; then
+      die "TF_DS_LOOP=$TF_DS_LOOP with SPILL_GIB=$SPILL_GIB requires bounded replay (TF_DS_LOOP_REPLAY=1): set TF_DS_LOOP_REPLAY=1 or SPILL_GIB=0"
+    fi
   fi
   # 2) 0069 round.zig refuses KV_SHARD=1 with KV_SHARD_DECODE=owner (LoopOwnerShardUnsupported); fetch decode is supported.
   if [[ "${KV_SHARD:-0}" == 1 && "${KV_SHARD_DECODE:-}" == "owner" ]]; then
@@ -114,8 +116,8 @@ loop_files_check() {
   [[ "${DRY:-0}" == 1 ]] && return 0
   if [[ "$TF_DS_LOOP_DIR" == /hf/* ]]; then
     local host_dir="$HF_CACHE/${TF_DS_LOOP_DIR#/hf/}"
-    [[ -s "$host_dir/loop.json" && -s "$host_dir/entry.safetensors" ]] ||
-      die "loop adapter missing at $host_dir (container path $TF_DS_LOOP_DIR): run ./scripts/prepare.sh or check TF_DS_LOOP_DIR"
+    [[ -s "$host_dir/loop.json" && -s "$host_dir/entry.safetensors" && -s "$host_dir/core/adapter.safetensors" && -s "$host_dir/coda/adapter.safetensors" ]] ||
+      die "loop adapter incomplete or missing at $host_dir (container path $TF_DS_LOOP_DIR): run ./scripts/prepare.sh or check TF_DS_LOOP_DIR"
   fi
 }
 

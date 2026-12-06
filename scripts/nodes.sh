@@ -121,7 +121,7 @@ worker_files_check() {
   local i=$1 out
   local files=("$(model_in_container)/config.json" "/hf/$KIT_SUB/kit/MANIFEST" "/hf/$DATA_SUB/dsv41_token_map.json")
   if declare -F loop_on >/dev/null 2>&1 && loop_on && [[ "${TF_DS_LOOP_DIR:-}" == /hf/* ]]; then
-    files+=("$TF_DS_LOOP_DIR/loop.json" "$TF_DS_LOOP_DIR/entry.safetensors")
+    files+=("$TF_DS_LOOP_DIR/loop.json" "$TF_DS_LOOP_DIR/entry.safetensors" "$TF_DS_LOOP_DIR/core/adapter.safetensors" "$TF_DS_LOOP_DIR/coda/adapter.safetensors")
   fi
   if out=$(worker_nfs "$i" sh -ec '
     for f in "$@"; do

@@ -152,18 +152,18 @@ log "Engram: $ESNAP ($(du -shL "$ESNAP" | cut -f1))"
 LOOP_ADAPTERS_DIR="$HF_CACHE/$LOOP_ADAPTERS_SUB"
 mkdir -p "$LOOP_ADAPTERS_DIR"
 for ckpt in r5a-000300 v41-000060; do
-  if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" ]]; then
+  if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" && -s "$LOOP_ADAPTERS_DIR/$ckpt/core/adapter.safetensors" && -s "$LOOP_ADAPTERS_DIR/$ckpt/coda/adapter.safetensors" ]]; then
     log "Loop adapter $ckpt: ready ($LOOP_ADAPTERS_DIR/$ckpt)"
   else
     asnap="$HF_CACHE/hub/models--${LOOP_ADAPTER_ID//\//--}/snapshots/$LOOP_ADAPTER_REVISION/checkpoints/$ckpt"
     log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
     if ! hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
       --include "checkpoints/$ckpt/*" >/dev/null; then
-      [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] ||
+      [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" && -s "$asnap/core/adapter.safetensors" && -s "$asnap/coda/adapter.safetensors" ]] ||
         die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
       warn "loop adapter $ckpt: could not reach Hugging Face; using the cached snapshot already here"
     fi
-    [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
+    [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" && -s "$asnap/core/adapter.safetensors" && -s "$asnap/coda/adapter.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
     rm -rf "$LOOP_ADAPTERS_DIR/$ckpt.new" && mkdir -p "$LOOP_ADAPTERS_DIR/$ckpt.new"
     cp -rL --no-preserve=mode "$asnap/." "$LOOP_ADAPTERS_DIR/$ckpt.new/"
     chmod -R u=rwX,go=rX "$LOOP_ADAPTERS_DIR/$ckpt.new"
@@ -283,18 +283,27 @@ rm -rf "$VIEW" && mv "$VIEW.new" "$VIEW"
 log "Served folder: $VIEW (the checkpoint linked, the recipe's chat template)"
 
 # ---------------------------------------------------------------- 6. the worker's NFS volume
+_worker_local_hf=$(worker_local_hf_dir 1)
+# Local-HF mode: rank 1 reads its own rank1of2-*.bin from WORKER_CACHE_DIR, never rank 0's DATA_SUB/rank-cache.
 manifest() {  # the files a rank reads, with their sizes, as paths under HF_CACHE
+  local extra_prune=()
+  [[ -z "$_worker_local_hf" ]] || extra_prune=(-o -path "$DATA_SUB/rank-cache" -prune)
   (cd "$HF_CACHE" && find -L "hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)" \
      "hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)" "$DATA_SUB" "$KIT_SUB/kit" "$LOOP_ADAPTERS_SUB" \
-     -path '*/.git' -prune -o -type f -printf '%p %s\n' | LC_ALL=C sort)
+     \( -path '*/.git' -prune "${extra_prune[@]}" \) -o -type f -printf '%p %s\n' | LC_ALL=C sort)
 }
 want=$(manifest)
-_worker_local_hf=$(worker_local_hf_dir 1)
 if [[ -n "$_worker_local_hf" ]]; then
-  log "Worker ($(worker_host 1)) uses local HF cache ($_worker_local_hf): syncing loop adapters ($LOOP_ADAPTERS_SUB)"
-  tar -C "$HF_CACHE/$LOOP_ADAPTERS_SUB" -cf - . | worker 1 \
-    "rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && mkdir -p '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && tar -C '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' -xf - && rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB' && mv '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' '$_worker_local_hf/$LOOP_ADAPTERS_SUB'" ||
-    die "failed to sync $LOOP_ADAPTERS_SUB to $(worker_host 1):$_worker_local_hf"
+  _lp_local_sha=$( (cd "$HF_CACHE/$LOOP_ADAPTERS_SUB" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-64) 2>/dev/null || echo "" )
+  _lp_worker_sha=$(worker 1 "[[ -d '$_worker_local_hf/$LOOP_ADAPTERS_SUB' ]] && (cd '$_worker_local_hf/$LOOP_ADAPTERS_SUB' && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-64) || true")
+  if [[ -n "$_lp_local_sha" && "$_lp_local_sha" == "$_lp_worker_sha" ]]; then
+    log "Worker ($(worker_host 1)) local loop adapters ($LOOP_ADAPTERS_SUB) already match (${_lp_local_sha:0:12})"
+  else
+    log "Worker ($(worker_host 1)) uses local HF cache ($_worker_local_hf): syncing loop adapters ($LOOP_ADAPTERS_SUB)"
+    tar -C "$HF_CACHE/$LOOP_ADAPTERS_SUB" -cf - . | worker 1 \
+      "rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && mkdir -p '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && tar -C '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' -xf - && rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB' && mv '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' '$_worker_local_hf/$LOOP_ADAPTERS_SUB'" ||
+      die "failed to sync $LOOP_ADAPTERS_SUB to $(worker_host 1):$_worker_local_hf"
+  fi
   # Keep served chat_template.jinja in sync on worker-local HF copies so template updates match across both nodes.
   _tpl_local_sha=$(sha256sum "$VIEW/chat_template.jinja" 2>/dev/null | cut -c1-64 || echo "")
   _tpl_worker_sha=$(worker 1 "sha256sum '$_worker_local_hf/$DATA_SUB/model/chat_template.jinja' 2>/dev/null | cut -c1-64 || true")
@@ -307,7 +316,9 @@ fi
 ensure_nfs_volume 1
 worker_files_check 1
 _wmount="${WORKER_HF_DIR:-$NFS_VOLUME}"
-have=$(worker 1 "docker run --rm --network none -v '$_wmount:/hf:ro' -w /hf --entrypoint find '$IMAGE' -L 'hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)' 'hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)' '$DATA_SUB' '$KIT_SUB/kit' '$LOOP_ADAPTERS_SUB' -path '*/.git' -prune -o -type f -printf '%p %s\n'" 2>/dev/null | LC_ALL=C sort || true)
+_wprune=""
+[[ -z "$_worker_local_hf" ]] || _wprune="-o -path '$DATA_SUB/rank-cache' -prune"
+have=$(worker 1 "docker run --rm --network none -v '$_wmount:/hf:ro' -w /hf --entrypoint find '$IMAGE' -L 'hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)' 'hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)' '$DATA_SUB' '$KIT_SUB/kit' '$LOOP_ADAPTERS_SUB' '(' -path '*/.git' -prune $_wprune ')' -o -type f -printf '%p %s\n'" 2>/dev/null | LC_ALL=C sort || true)
 [[ "$have" == "$want" ]] || { diff <(printf '%s\n' "$want") <(printf '%s\n' "$have") | head -10 >&2
   die "$(worker_host 1) does not see every file under $_wmount"; }
 log "Worker ($(worker_host 1)) reads the checkpoint, the kit, rank 0's files and loop adapters (${_worker_local_hf:+local bind}${_worker_local_hf:-NFS})"
