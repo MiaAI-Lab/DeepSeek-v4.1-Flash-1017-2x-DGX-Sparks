@@ -18,6 +18,10 @@ WORKER_ENGRAM_DIR=/home/wujiang/models/dsv41-1017-engram-src
 HOST=127.0.0.1
 PORT=8810
 
+# --- Serving window & reply budget (confirmed defaults) ---
+CONTEXT=1048576
+MAX_TOKENS=65536
+
 # --- Recurrent-Depth Loop (Option 2: R5-A@300 adaptive BF16 Tensor-Core LoRA) ---
 # Default reasoning_effort=low runs pure T=1 stock speed (zero overhead).
 # Requests passing reasoning_effort=high|xhigh|max activate T=2 recurrent depth inside <think>
@@ -37,6 +41,9 @@ export TF_DS_T25_DRAFT_CAL=0.05
 export TF_FILL_CHUNKS=1
 export TF_FILL_FIRST=1
 export TF_FILL_CUT_IN=8192
+
+# API / reasoning defaults left at upstream 0071 defaults:
+# TF_DS_JSON_EXACT=1, TF_DS_THINK_EXACT=0, DROP_REASONING_HISTORY=0, TENSORFOLD_TOOL_STREAM=live
 
 # IMPORTANT (Verified in Audit Pass 2 — hard engine constraint):
 # In-memory prompt cache works cleanly with looping (0069 extends Model.snapBytes() for pass_rings and
