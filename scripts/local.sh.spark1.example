@@ -1,0 +1,42 @@
+# Spark1 (head) + Spark2 (worker 10.100.8.1) Looped DeepSeek-V4.1-Flash-1017 overrides
+# Copy to scripts/local.sh on spark1 (scripts/local.sh is gitignored). No secrets belong here.
+
+WORKER=wujiang@10.100.8.1
+# Local HF cache on spark2 (no NFS cross-node reads; prepare.sh auto-syncs ~280 MB loop adapters over SSH)
+WORKER_HF_DIR=/home/wujiang/.cache/huggingface
+
+# Keep existing EAQ v1 2.9-bpw weights & dual local NVMe Engram tables (zero re-download of 390 GB)
+EAQ_V1_1=0
+HEAD_ENGRAM_DIR=/home/wujiang/models/dsv41-1017-engram-src
+WORKER_ENGRAM_DIR=/home/wujiang/models/dsv41-1017-engram-src
+
+# Bind on loopback:8810 behind existing glm-tf-proxy (nginx 127.0.0.1:8888 -> 127.0.0.1:8810)
+HOST=127.0.0.1
+PORT=8810
+
+# --- Recurrent-Depth Loop (Option 2: R5-A@300 adaptive BF16 Tensor-Core LoRA) ---
+# Default reasoning_effort=low runs pure T=1 stock speed (zero overhead).
+# Requests passing reasoning_effort=high|xhigh|max activate T=2 recurrent depth inside <think>
+# (~48-52 tok/s looped, then ~87 tok/s post-</think>; only +53.5 MiB/rank VRAM).
+LOOP_PRESET=r5a
+TF_DS_LOOP_MODE=effort_think
+TF_DS_LOOP_CD_OMEGA=0.15
+TF_DS_LORA_FP32=0
+REASONING_EFFORT=low
+
+# --- Validated Spark1 perf knobs (preserved from Mia c7f2b85 local.sh) ---
+KV_SHARD=1
+GRAPH_CAP=256
+export TF_DS_T25_DRAFT_CAL=0.05
+export TF_FILL_CHUNKS=1
+export TF_FILL_FIRST=1
+export TF_FILL_CUT_IN=8192
+
+# IMPORTANT (Audit finding):
+# Mikehutu patches 0069..0073 save pass_rings in IN-MEMORY prompt cache (Model.snapBytes/copyState),
+# so normal ~9.5K-100K in-RAM prefix cache hits work cleanly with looping.
+# However, disk Spill v2 (spill_state.zig) does NOT serialize pass_rings in 0069..0073.
+# Keeping SPILL_GIB=0 avoids restoring stale pass_rings on a disk-spilled high-effort looped turn,
+# and also saves ~128 MiB staging RAM on the 5.5 GiB memory headroom.
+# Set SPILL_GIB=64 only if you accept that caveat or after porting Archmonger patch 0098.
+SPILL_GIB=0

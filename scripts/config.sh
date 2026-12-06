@@ -195,6 +195,8 @@ LOOP_ADAPTERS_SUB="${LOOP_ADAPTERS_SUB:-dsv41-loop-adapters}"
 NFS_PATH="${NFS_PATH:-$HF_CACHE}"
 NFS_SERVER="${NFS_SERVER:-}"
 NFS_VOLUME="${NFS_VOLUME:-dsv41-1017-exl3-hf}"
+# Optional worker-local HF cache path (set when the worker holds its own full local copy of HF_CACHE instead of NFS).
+WORKER_HF_DIR="${WORKER_HF_DIR:-}"
 # On the worker's own disk (paths on the worker): Engram's tables (a decode round reads ~70 random 4 KiB rows from
 # them; over NFS that took most of a round), and its weight file (~106 GB; written there by prepare.sh from the
 # checkpoint over NFS, so it never crosses the network twice).
