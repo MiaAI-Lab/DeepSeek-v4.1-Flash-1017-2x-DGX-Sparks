@@ -13,7 +13,7 @@ case_() {
     die()  { echo "DIE: $*"; exit 1; }
     warn() { echo "WARN: $*"; }
     log()  { echo "LOG: $*"; }
-    unset LOOP_PRESET TF_DS_LOOP TF_DS_LOOP_DIR TF_DS_LOOP_MODE TF_DS_LOOP_CD_OMEGA TF_DS_LORA_FP32 TF_DS_LOOP_CD_REF TF_DS_LOOP_MARGIN TF_DS_LOOP_REPLAY TF_DS_LOOP_ZERO
+    unset LOOP_PRESET TF_DS_LOOP TF_DS_LOOP_DIR TF_DS_LOOP_MODE TF_DS_LOOP_CD_OMEGA TF_DS_LORA_FP32 TF_DS_LOOP_CD_REF TF_DS_LOOP_MARGIN TF_DS_LOOP_MARGIN_TAU TF_DS_LOOP_REPLAY TF_DS_LOOP_ZERO SPILL_GIB KV_SHARD KV_SHARD_DECODE
     eval "$1"
     source "$here/loop.sh"
     eval "$2"
@@ -59,6 +59,17 @@ case_ "refuse invalid TF_DS_LOOP=4" 1 "TF_DS_LOOP=4" "loop_validate"
 case_ "refuse invalid TF_DS_LOOP_MODE" 1 "TF_DS_LOOP_MODE=bogus" "loop_validate"
 case_ "refuse relative TF_DS_LOOP_DIR" 1 "TF_DS_LOOP_DIR=relative/dir" "loop_validate"
 case_ "refuse out-of-range TF_DS_LOOP_CD_OMEGA" 1 "TF_DS_LOOP_CD_OMEGA=3.5" "loop_validate"
+case_ "TF_DS_LOOP_MARGIN alias maps to engine TF_DS_LOOP_MARGIN_TAU" 0 "LOOP_PRESET=r5a TF_DS_LOOP_MODE=margin TF_DS_LOOP_MARGIN=2.5" "$expect
+  loop_validate; loop_map
+  expect \"\${LOOP_ENV[*]}\" 'TF_DS_LOOP=2 TF_DS_LOOP_DIR=/hf/dsv41-loop-adapters/r5a-000300 TF_DS_LOOP_MODE=margin TF_DS_LOOP_CD_OMEGA=0.15 TF_DS_LORA_FP32=0 TF_DS_LOOP_MARGIN_TAU=2.5'
+  expect \"\$(loop_identity)\" 'T=2,dir=/hf/dsv41-loop-adapters/r5a-000300,mode=margin,omega=0.15,fp32=0,margin=2.5'"
+case_ "TF_DS_LOOP_MARGIN_TAU accepted directly" 0 "LOOP_PRESET=r5a TF_DS_LOOP_MODE=effort_margin TF_DS_LOOP_MARGIN_TAU=1.8" "$expect
+  loop_validate; loop_map
+  expect \"\${LOOP_ENV[*]}\" 'TF_DS_LOOP=2 TF_DS_LOOP_DIR=/hf/dsv41-loop-adapters/r5a-000300 TF_DS_LOOP_MODE=effort_margin TF_DS_LOOP_CD_OMEGA=0.15 TF_DS_LORA_FP32=0 TF_DS_LOOP_MARGIN_TAU=1.8'"
+case_ "refuse SPILL_GIB>0 when loop is active (SpillLayoutMismatch)" 1 "LOOP_PRESET=r5a SPILL_GIB=64" "loop_validate"
+case_ "allow SPILL_GIB>0 when LOOP_PRESET=stock" 0 "LOOP_PRESET=stock SPILL_GIB=64" "loop_validate"
+case_ "refuse KV_SHARD=1 + KV_SHARD_DECODE=owner when loop is active" 1 "LOOP_PRESET=r5a KV_SHARD=1 KV_SHARD_DECODE=owner" "loop_validate"
+case_ "allow KV_SHARD=1 + KV_SHARD_DECODE=fetch when loop is active" 0 "LOOP_PRESET=r5a KV_SHARD=1 KV_SHARD_DECODE=fetch" "loop_validate"
 
 printf '\n%d/%d loop checks passed\n' "$((n - fails))" "$n"
 exit "$((fails > 0))"

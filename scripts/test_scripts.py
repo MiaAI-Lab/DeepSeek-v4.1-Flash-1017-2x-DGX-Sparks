@@ -494,7 +494,7 @@ class PreparedState(ScriptTest):
         self.assertEqual(marker.read_text(), "model=valid-before\n")
 
     def test_existing_fields_still_change_marker(self):
-        for var, value in [("ABLIT", "1"), ("WORKER_ENGRAM_DIR", "/other/engram"), ("WORKER_CACHE_DIR", "/other/cache"), ("WORKER2", "w9"), ("LOOP_ADAPTER_REVISION", "0" * 40)]:
+        for var, value in [("ABLIT", "1"), ("WORKER_HF_DIR", "/other/hf"), ("WORKER_ENGRAM_DIR", "/other/engram"), ("WORKER_CACHE_DIR", "/other/cache"), ("WORKER2", "w9"), ("LOOP_ADAPTER_REVISION", "0" * 40)]:
             with self.subTest(var=var):
                 self.assertChanges({var: value})
 

@@ -77,7 +77,12 @@ worker_hf_cache() {
 nfs_server() { local s; s=$(wval NFS_SERVER "$1"); echo "${s:-${LINK_HEAD_ADDR[$1]:-}}"; }
 ensure_nfs_volume() {
   local i=$1 server have h
-  server=$(nfs_server "$i"); h=$(worker_host "$i")
+  h=$(worker_host "$i")
+  if [[ -n "${WORKER_HF_DIR:-}" ]]; then
+    worker "$i" "[[ -d '$WORKER_HF_DIR' ]]" || die "$h has no local HF cache directory $WORKER_HF_DIR (WORKER_HF_DIR)"
+    return 0
+  fi
+  server=$(nfs_server "$i")
   [[ -n "$server" ]] || die "no NFS server address for $h: set $(wvar NFS_SERVER "$i") to the head's address on that worker's link"
   have=$(worker "$i" "docker volume inspect -f '{{index .Options \"device\"}} {{index .Options \"o\"}}' '$NFS_VOLUME'" 2>/dev/null || true)
   if [[ -z "$have" ]]; then

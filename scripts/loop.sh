@@ -62,10 +62,17 @@ else
 fi
 unset _loop_def_t _loop_def_dir _loop_def_mode _loop_def_omega _loop_def_fp32
 
-LOOP_MAPPED_RE='TF_DS_LOOP|TF_DS_LOOP_DIR|TF_DS_LOOP_MODE|TF_DS_LOOP_CD_OMEGA|TF_DS_LOOP_CD_REF|TF_DS_LOOP_MARGIN|TF_DS_LOOP_REPLAY|TF_DS_LOOP_ZERO|TF_DS_LORA_FP32'
+LOOP_MAPPED_RE='TF_DS_LOOP|TF_DS_LOOP_DIR|TF_DS_LOOP_MODE|TF_DS_LOOP_CD_OMEGA|TF_DS_LOOP_CD_REF|TF_DS_LOOP_MARGIN|TF_DS_LOOP_MARGIN_TAU|TF_DS_LOOP_REPLAY|TF_DS_LOOP_ZERO|TF_DS_LORA_FP32'
 LOOP_ENV=()
 
 loop_on() { [[ "$TF_DS_LOOP" == 2 || "$TF_DS_LOOP" == 3 ]]; }
+
+# Effective margin threshold: engine (0070 loop.zig) reads TF_DS_LOOP_MARGIN_TAU; accept recipe alias TF_DS_LOOP_MARGIN too.
+_loop_margin_tau() {
+  if [[ -n "${TF_DS_LOOP_MARGIN_TAU:-}" ]]; then echo "$TF_DS_LOOP_MARGIN_TAU"
+  elif [[ -n "${TF_DS_LOOP_MARGIN:-}" ]]; then echo "$TF_DS_LOOP_MARGIN"
+  fi
+}
 
 loop_validate() {
   case "$LOOP_PRESET" in
@@ -87,8 +94,18 @@ loop_validate() {
   if [[ -n "${TF_DS_LOOP_CD_REF:-}" ]]; then
     [[ "$TF_DS_LOOP_CD_REF" =~ ^(prev|first)$ ]] || die "TF_DS_LOOP_CD_REF must be prev or first, not '$TF_DS_LOOP_CD_REF'"
   fi
-  if [[ -n "${TF_DS_LOOP_MARGIN:-}" ]]; then
-    [[ "$TF_DS_LOOP_MARGIN" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TF_DS_LOOP_MARGIN must be a non-negative number, not '$TF_DS_LOOP_MARGIN'"
+  local mtau; mtau=$(_loop_margin_tau)
+  if [[ -n "$mtau" ]]; then
+    [[ "$mtau" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TF_DS_LOOP_MARGIN / TF_DS_LOOP_MARGIN_TAU must be a non-negative number, not '$mtau'"
+  fi
+  # Fail fast before stopping live containers on engine-enforced incompatibilities:
+  # 1) 0016 Model.spillLayout() checks l.small_bytes == m.snapBytes(); 0069 extends snapBytes() for pass_rings -> SpillLayoutMismatch.
+  if [[ -n "${SPILL_GIB:-}" && "$SPILL_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v g="$SPILL_GIB" 'BEGIN { exit !(g + 0 > 0) }'; then
+    die "TF_DS_LOOP=$TF_DS_LOOP is incompatible with SPILL_GIB=$SPILL_GIB (0016 spillLayout fails with SpillLayoutMismatch because 0069 extends snapBytes for loop pass_rings): set SPILL_GIB=0 or LOOP_PRESET=stock"
+  fi
+  # 2) 0069 round.zig refuses KV_SHARD=1 with KV_SHARD_DECODE=owner (LoopOwnerShardUnsupported); fetch decode is supported.
+  if [[ "${KV_SHARD:-0}" == 1 && "${KV_SHARD_DECODE:-}" == "owner" ]]; then
+    die "TF_DS_LOOP=$TF_DS_LOOP is incompatible with KV_SHARD=1 + KV_SHARD_DECODE=owner (0069 LoopOwnerShardUnsupported): use KV_SHARD_DECODE=fetch (or unset)"
   fi
 }
 
@@ -112,17 +129,20 @@ loop_map() {
     "TF_DS_LOOP_CD_OMEGA=$TF_DS_LOOP_CD_OMEGA"
     "TF_DS_LORA_FP32=$TF_DS_LORA_FP32"
   )
-  local opt
-  for opt in TF_DS_LOOP_CD_REF TF_DS_LOOP_MARGIN TF_DS_LOOP_REPLAY TF_DS_LOOP_ZERO; do
+  local opt mtau
+  for opt in TF_DS_LOOP_CD_REF TF_DS_LOOP_REPLAY TF_DS_LOOP_ZERO; do
     [[ -z "${!opt:-}" ]] || LOOP_ENV+=("$opt=${!opt}")
   done
+  mtau=$(_loop_margin_tau)
+  [[ -z "$mtau" ]] || LOOP_ENV+=("TF_DS_LOOP_MARGIN_TAU=$mtau")
 }
 
 loop_identity() {
   if ! loop_on; then echo "off"; return 0; fi
   local id="T=${TF_DS_LOOP},dir=${TF_DS_LOOP_DIR},mode=${TF_DS_LOOP_MODE:-always},omega=${TF_DS_LOOP_CD_OMEGA},fp32=${TF_DS_LORA_FP32}"
+  local mtau; mtau=$(_loop_margin_tau)
   [[ -z "${TF_DS_LOOP_CD_REF:-}" ]] || id+=",ref=$TF_DS_LOOP_CD_REF"
-  [[ -z "${TF_DS_LOOP_MARGIN:-}" ]] || id+=",margin=$TF_DS_LOOP_MARGIN"
+  [[ -z "$mtau" ]] || id+=",margin=$mtau"
   [[ -z "${TF_DS_LOOP_REPLAY:-}" ]] || id+=",replay=$TF_DS_LOOP_REPLAY"
   [[ -z "${TF_DS_LOOP_ZERO:-}" ]] || id+=",zero=$TF_DS_LOOP_ZERO"
   echo "$id"

@@ -155,11 +155,14 @@ for ckpt in r5a-000300 v41-000060; do
   if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" ]]; then
     log "Loop adapter $ckpt: ready ($LOOP_ADAPTERS_DIR/$ckpt)"
   else
-    log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
-    hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
-      --include "checkpoints/$ckpt/*" >/dev/null ||
-      die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
     asnap="$HF_CACHE/hub/models--${LOOP_ADAPTER_ID//\//--}/snapshots/$LOOP_ADAPTER_REVISION/checkpoints/$ckpt"
+    log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
+    if ! hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
+      --include "checkpoints/$ckpt/*" >/dev/null; then
+      [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] ||
+        die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
+      warn "loop adapter $ckpt: could not reach Hugging Face; using the cached snapshot already here"
+    fi
     [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
     rm -rf "$LOOP_ADAPTERS_DIR/$ckpt.new" && mkdir -p "$LOOP_ADAPTERS_DIR/$ckpt.new"
     cp -rL --no-preserve=mode "$asnap/." "$LOOP_ADAPTERS_DIR/$ckpt.new/"
@@ -289,9 +292,17 @@ want=$(manifest)
 _worker_local_hf=$(worker_local_hf_dir 1)
 if [[ -n "$_worker_local_hf" ]]; then
   log "Worker ($(worker_host 1)) uses local HF cache ($_worker_local_hf): syncing loop adapters ($LOOP_ADAPTERS_SUB)"
-  worker 1 "mkdir -p '$_worker_local_hf/$LOOP_ADAPTERS_SUB'"
-  tar -C "$HF_CACHE" -cf - "$LOOP_ADAPTERS_SUB" | worker 1 "tar -C '$_worker_local_hf' -xf -" ||
+  tar -C "$HF_CACHE/$LOOP_ADAPTERS_SUB" -cf - . | worker 1 \
+    "rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && mkdir -p '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' && tar -C '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' -xf - && rm -rf '$_worker_local_hf/$LOOP_ADAPTERS_SUB' && mv '$_worker_local_hf/$LOOP_ADAPTERS_SUB.new' '$_worker_local_hf/$LOOP_ADAPTERS_SUB'" ||
     die "failed to sync $LOOP_ADAPTERS_SUB to $(worker_host 1):$_worker_local_hf"
+  # Keep served chat_template.jinja in sync on worker-local HF copies so template updates match across both nodes.
+  _tpl_local_sha=$(sha256sum "$VIEW/chat_template.jinja" 2>/dev/null | cut -c1-64 || echo "")
+  _tpl_worker_sha=$(worker 1 "sha256sum '$_worker_local_hf/$DATA_SUB/model/chat_template.jinja' 2>/dev/null | cut -c1-64 || true")
+  if [[ -n "$_tpl_local_sha" && "$_tpl_local_sha" != "$_tpl_worker_sha" ]] && worker 1 "[[ -d '$_worker_local_hf/$DATA_SUB/model' ]]"; then
+    log "Syncing $DATA_SUB/model/chat_template.jinja to $(worker_host 1):$_worker_local_hf"
+    worker 1 "cat > '$_worker_local_hf/$DATA_SUB/model/chat_template.jinja.new' && mv -f '$_worker_local_hf/$DATA_SUB/model/chat_template.jinja.new' '$_worker_local_hf/$DATA_SUB/model/chat_template.jinja'" < "$VIEW/chat_template.jinja" ||
+      die "failed to sync chat_template.jinja to $(worker_host 1):$_worker_local_hf"
+  fi
 fi
 ensure_nfs_volume 1
 worker_files_check 1

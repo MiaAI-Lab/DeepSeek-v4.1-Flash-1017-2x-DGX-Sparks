@@ -58,7 +58,8 @@ curl -s http://127.0.0.1:8810/v1/chat/completions \
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"Prove sqrt(2) is irrational in 3 steps."}],"reasoning_effort":"high","max_tokens":1024}'
 ```
 
-## Instant Rollback (30 seconds, zero rebuild)
+## Instant Rollback (30 seconds, zero rebuild, zero re-prepare)
+Because `scripts/local.sh.spark1.example` isolates `STATE_DIR` (`~/.local/state/dsv41-tensorfold-looped`) and `LOG_DIR` (`~/.cache/dsv41-tensorfold-looped/logs`), Mia `c7f2b85`'s `~/.local/state/dsv41-tensorfold/prepared` marker remains intact:
 ```bash
 cd ~/dsv41-1017-looped && ./stop.sh
 cd ~/dsv41-1017-candidate-31457d0 && ./start.sh

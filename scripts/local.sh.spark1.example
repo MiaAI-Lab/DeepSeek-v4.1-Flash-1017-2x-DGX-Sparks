@@ -5,6 +5,10 @@ WORKER=wujiang@10.100.8.1
 # Local HF cache on spark2 (no NFS cross-node reads; prepare.sh auto-syncs ~280 MB loop adapters over SSH)
 WORKER_HF_DIR=/home/wujiang/.cache/huggingface
 
+# Isolate state & logs from Mia c7f2b85 (~/.local/state/dsv41-tensorfold) so 30s rollback never invalidates Mia's prepared marker
+STATE_DIR=$HOME/.local/state/dsv41-tensorfold-looped
+LOG_DIR=$HOME/.cache/dsv41-tensorfold-looped/logs
+
 # Keep existing EAQ v1 2.9-bpw weights & dual local NVMe Engram tables (zero re-download of 390 GB)
 EAQ_V1_1=0
 HEAD_ENGRAM_DIR=/home/wujiang/models/dsv41-1017-engram-src
@@ -26,17 +30,17 @@ REASONING_EFFORT=low
 
 # --- Validated Spark1 perf knobs (preserved from Mia c7f2b85 local.sh) ---
 KV_SHARD=1
-GRAPH_CAP=256
+# Note: 0070 maintains separate CUDA graphs for T=1 and T=2 (Graphs.Key.mode bit 7).
+# Keep 128 (recipe default) for safer RAM margin on Spark1's ~5.5 GiB headroom, or raise to 256 if MemAvailable stays comfortable.
+GRAPH_CAP=128
 export TF_DS_T25_DRAFT_CAL=0.05
 export TF_FILL_CHUNKS=1
 export TF_FILL_FIRST=1
 export TF_FILL_CUT_IN=8192
 
-# IMPORTANT (Audit finding):
-# Mikehutu patches 0069..0073 save pass_rings in IN-MEMORY prompt cache (Model.snapBytes/copyState),
-# so normal ~9.5K-100K in-RAM prefix cache hits work cleanly with looping.
-# However, disk Spill v2 (spill_state.zig) does NOT serialize pass_rings in 0069..0073.
-# Keeping SPILL_GIB=0 avoids restoring stale pass_rings on a disk-spilled high-effort looped turn,
-# and also saves ~128 MiB staging RAM on the 5.5 GiB memory headroom.
-# Set SPILL_GIB=64 only if you accept that caveat or after porting Archmonger patch 0098.
+# IMPORTANT (Verified in Audit Pass 2 — hard engine constraint):
+# In-memory prompt cache works cleanly with looping (0069 extends Model.snapBytes() for pass_rings and
+# 0070 isolates Snap.loop_on). However, disk Spill v2 (0016 Model.spillLayout() line 1871) asserts
+# l.small_bytes == m.snapBytes() without pass_rings, so SPILL_GIB>0 with TF_DS_LOOP>=2 crashes on startup
+# with error.SpillLayoutMismatch. scripts/loop.sh now refuses that combination before stopping containers.
 SPILL_GIB=0
