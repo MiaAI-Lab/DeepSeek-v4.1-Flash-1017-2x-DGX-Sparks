@@ -40,3 +40,5 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # FP8 E4M3 prefill stack (zig/patches/0100, 0101): MoE FP8 is ON by default once merged; opt out or in:
 # TF_DS_MOE_PREFILL_FP8=0   # back to bf16 routed-MoE prompt experts
 # TF_DS_LINEAR_FP8=1        # FP8 MLA linear-projection prompt GEMMs (the authors measured +2.5-7.2% prefill)
+# Engram reads (scripts/config.sh): paced path by default since the ENGRAM_AIO PR;
+# ENGRAM_AIO=1              # opt back into Linux AIO reads (the engine's served setting)

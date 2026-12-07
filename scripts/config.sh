@@ -166,7 +166,10 @@ GRAPHS="${GRAPHS:-1}"
 GRAPH_CAP="${GRAPH_CAP:-128}"
 SIDE="${SIDE:-1}"
 PREFETCH="${PREFETCH:-1}"
-ENGRAM_AIO="${ENGRAM_AIO:-1}"
+# Engram reads: the paced path by default (ENGRAM_AIO=0). HelloTianxu's port measured ENGRAM_AIO=0 at +19.5%/+20.1%
+# cold prefix with GPU idle during prefill dropping 17.55% -> 0.04% (E-ENGRAM-01); ENGRAM_AIO=1 in local.sh restores
+# the engine's served setting (reads by Linux AIO).
+ENGRAM_AIO="${ENGRAM_AIO:-0}"
 # TF_DS_REPLAY_FLOOR=1 is the family's served setting: a last prompt chunk of 16 rows or fewer reads its window from the
 # replay cut, not from the previous request's keys. It goes to both ranks.
 REPLAY_FLOOR="${REPLAY_FLOOR:-1}"
