@@ -159,6 +159,14 @@ RDMA="${RDMA:-1}"
 # always-spinning proxy (the stock engine's behavior). A decode round's gathers never see a nap.
 RDMA_IDLE_S="${RDMA_IDLE_S:-2}"       # 0 to 3600 seconds
 RDMA_NAP_US="${RDMA_NAP_US:-500}"    # 1 to 1000000 microseconds; bounds wake and shutdown delay
+# MykhailoTamarin's NCCL prefill bundle (measured on a 2x GB10 pair, adopted 2026-12-02): +1.5-1.7% cold
+# prefill, decode unchanged. Exported to both ranks (scripts/nodes.sh picks up every exported NCCL_* variable).
+# NCCL_PROTO stays unset: nodes.sh refuses ^LL128 and Simple is neutral. Each overridable in scripts/local.sh.
+NCCL_CROSS_NIC="${NCCL_CROSS_NIC:-0}"
+NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
+NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
+NCCL_LL128_BUFFSIZE="${NCCL_LL128_BUFFSIZE:-262144}"
+export NCCL_CROSS_NIC NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_LL128_BUFFSIZE
 GRAPHS="${GRAPHS:-1}"
 # zig/patches/0033: with GRAPHS=1, the captured CUDA graphs each rank keeps at most; past it the least recently replayed
 # one is destroyed and captured again when it comes up. 0 keeps every one, as before 0033: they add up over days of

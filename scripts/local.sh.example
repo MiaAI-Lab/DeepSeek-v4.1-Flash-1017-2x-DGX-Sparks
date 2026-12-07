@@ -42,3 +42,8 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # TF_DS_LINEAR_FP8=1        # FP8 MLA linear-projection prompt GEMMs (the authors measured +2.5-7.2% prefill)
 # Engram reads (scripts/config.sh): paced path by default since the ENGRAM_AIO PR;
 # ENGRAM_AIO=1              # opt back into Linux AIO reads (the engine's served setting)
+# NCCL prefill bundle (scripts/config.sh now exports these by default; override here if needed):
+# NCCL_CROSS_NIC=0
+# NCCL_MAX_NCHANNELS=8
+# NCCL_BUFFSIZE=1048576
+# NCCL_LL128_BUFFSIZE=262144
