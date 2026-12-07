@@ -32,7 +32,10 @@ TF_DS_LOOP_CD_OMEGA=0.15
 TF_DS_LORA_FP32=0
 REASONING_EFFORT=low
 
-# --- Validated Spark1 perf knobs (optimized via live cluster profiling + patch 0074) ---
+# --- Validated Spark1 perf knobs (optimized via live cluster profiling + patches 0074/0075/0076) ---
+# Patch 0076 is automatic (no new env knobs): exact GPU top-K + float4 argmax (~3-8 MiB/round DtoH & CPU scan
+# eliminated on default T=1.0/top_k=20), custom small-M BF16 LoRA-A + fused wq_b+RoPE / w1+w3+SwiGLU / WorkspaceEntry,
+# ~28 MiB/rank unified RAM recovery (WorkspaceEntry + unused Drafter chunk MoE scratch), and 128 KiB LUT Engram decode.
 # KV_SHARD=0 (replicated 1M pool): live telemetry showed <15% pool utilization (149K / 1M kept rows)
 # while KV_SHARD=1 wasted 43+ GB RDMA prompt fetches & 42,952 cross-node decode fetch rounds.
 # Re-enable KV_SHARD=1 only if concurrent active + resident kept rows routinely exceed ~800K.
