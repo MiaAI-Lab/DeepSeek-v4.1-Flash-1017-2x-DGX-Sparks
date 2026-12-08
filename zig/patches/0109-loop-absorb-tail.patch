@@ -1,0 +1,43 @@
+# dsv41 loop: the absorb tail's taps copy overran the drafter rings (0095 fix)
+#
+# With TF_DS_LOOP>1 and a prompt over ~144 tokens the first big prefill chunk's tail died with
+#   cuMemcpyHtoDAsync: CUDA_ERROR_ILLEGAL_ADDRESS (700)
+# and the sticky error failed every later request until the container restarted (health stayed 200).
+#
+# Root cause: sliceRun's drafter tail copies the chunk's tap rows into dr.at, sized for the rings'
+# rows (window + ring_extra = 144). Stock never overruns: the served bounded replay (replay = the
+# prompt's length - the window) makes replayCut end every chunk but the last as encoder-only before
+# the tail, and the last chunk cuts to exactly the window's 128 rows <= 144. 0095's loop mode runs
+# with replay = 0 unless TF_DS_LOOP_REPLAY=1 (the whole prefill), so replayCut never fires: every
+# chunk reaches the tail with up to chunk_rows (4096) rows, and the copy wrote up to ~126 MB into
+# the ~4.4 MB buffer.
+#
+# Fix: the tail copies and absorbs the chunk's last min(ch.n, window + ring_extra) rows. Stock:
+# ch.n <= 128 at the tail, so the copy and the absorb see the same rows and positions as before -
+# bit-identical. Loop: absorb gets the chunk's last ring rows, its positions (start + from) and
+# pool.absorbed's end-of-chunk bookkeeping unchanged.
+#
+# Applies on top of 0095..0108. Verified: zig build test green (the standalone re-run of the RAM-
+# pressured harness's one flagged binary: 378/378); live on the 2x DGX Spark pair: the loop T=3
+# 16k-token prefill probe completes, the greedy trio stays bit-identical with the loop off.
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1530,10 +1530,14 @@
+         try prompt.head(e, ch);
+         if (pt) |t| try t.mark(m.stream, .head);
+         if (m.dr) |*dr| {
+-            // its taps (the tap layers side by side) into the slot's drafter rings
++            // its taps (the tap layers side by side) into the slot's drafter rings. The rings hold a window's rows
++            // (window + ring_extra): the served bounded replay has cut the chunk to them by this tail, but the loop's
++            // full-prefill mode does not cut, so the tail takes the chunk's last `keep` rows — the rows absorb reads.
+             const dw = c.hidden;
+-            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j), dw * 2, dr.at + j * dw * 2, dr.taps_w * 2, dw * 2, ch.n);
+-            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, ch.n, ch.start);
++            const keep = @min(ch.n, c.window + draft.ring_extra);
++            const from = ch.n - keep;
++            for (0..c.dspark_taps.slice().len) |j| try e.ops.copyRows(e.s, prompt.tapRows(e, ch, j) + from * dw * 2, dw * 2, dr.at, dr.taps_w * 2, dw * 2, keep);
++            try dr.absorb(e, ch, &m.dpool.?, m.fill_slot, dr.at, keep, ch.start + from);
+         }
+         // no synchronize: the next chunk's host steps (its first Engram layer's hashing, table reads and decode, ~0.14 s
+         // at 2,048 rows) run while this chunk's kernels do; readers of the results (the prompt's logits) synchronize.
