@@ -9,9 +9,9 @@ Suites (--suite, comma separated, default prefill,decode,multi,needle):
            (all completion tokens / the window from the first token anywhere to the last token anywhere).
   needle   a passphrase hidden in prose of --needle-sizes tokens at each --depths: right or wrong, TTFT, prefill tok/s.
 
-    python3 -I tools/bench.py --out runs/base.json --label base
-    python3 -I tools/bench.py --suite decode,multi --streams 1,2,4 --reps 3 --out runs/x.json
-    python3 -I tools/bench.py --compare runs/base.json runs/x.json        # per-metric table, no server needed
+    python3 -I tools/bench.py --out bench/base.json --label base
+    python3 -I tools/bench.py --suite decode,multi --streams 1,2,4 --reps 3 --out bench/x.json
+    python3 -I tools/bench.py --compare bench/base.json bench/x.json      # per-metric table, no server needed
 
 Every request is streamed with stream_options.include_usage, temperature 0, a fixed seed and thinking OFF (--thinking
 turns it on). Prompts are built from --seed and a salt: the salt is random per run (so a repeated run does not read

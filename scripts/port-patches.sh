@@ -183,7 +183,7 @@ recipe_default() {
 rows() {
   local i d; d=$(recipe_default)
   for i in "${!new[@]}"; do
-    printf '| `%s` | the ported settings: `SPILL_GIB`, `KV_SHARD`, `POOL` ([docs/PORT-RECIPE.md](../../docs/PORT-RECIPE.md)) | %s | %s (engine `%s` @ `%s`, exported by `scripts/port-patches.sh`) <!-- port-patches --> |\n' \
+    printf '| `%s` | the ported settings: `SPILL_GIB`, `KV_SHARD`, `POOL` ([docs/configuration.md](../../docs/configuration.md)) | %s | %s (engine `%s` @ `%s`, exported by `scripts/port-patches.sh`) <!-- port-patches --> |\n' \
       "${new[$i]}" "$d" "${subjects[$i]//|/\\|}" "$branch" "${branch_sha:0:12}"
   done
 }

@@ -37,7 +37,7 @@
 #   port     SPILL_GIB (default 0: off), SPILL_DIR, WORKER_SPILL_DIR, SPILL_FLOOR_GIB, SPILL_QUOTA_GIB, SPILL_MIN_TOKENS,
 #            SPILL_STAGING_MIB, SPILL_TURNS, SPILL_FLUSH_MS, SPILL_WEIGHTS_SHA, KV_SHARD (default 0: off), KV_SHARD_DECODE,
 #            KV_SHARD_CARRY, KV_SHARD_TWINS, KV_SHARD_CHECK (with KV_SHARD=1 an empty POOL is the pool it needs): the
-#            ported spill v2 / KV sharding, OFF by default (scripts/port.sh, docs/PORT-RECIPE.md). Set explicitly, a
+#            ported spill v2 / KV sharding, OFF by default (scripts/port.sh, docs/configuration.md). Set explicitly, a
 #            setting that cannot run (a Spark's spill folder fails its checks) refuses; a fork's default that cannot
 #            starts without it and warns. Both ranks get the same values, the spill tier's identity
 #            (derived from the image and the pins), and each its own local spill directory at /spill. Spill settings

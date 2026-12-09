@@ -47,6 +47,8 @@ needle test and what was and was not checked are in [docs/measurements.md](docs/
 - **Two DGX Sparks** (or two GB10 systems with 128 GB unified memory) with nothing else large on them: the weights take ~98 GiB a
   Spark, and `start.sh` refuses to start unless `MIN_AVAIL_GIB` (112) is available on each.
 - **The same GPU clock ceiling on both** (`nvidia-smi -lgc 0,2200`): the ranks meet twice a layer, so the slower GPU sets the pace.
+  The lock is only needed on Sparks with overheating issues (instant shutdown above 96 C) — a band-aid; replacing the
+  thermal paste and/or adding a cooling fan is the appropriate fix ([requirements](docs/requirements.md)).
 - **A direct ConnectX-7 link** (a QSFP cable, an IPv4 address on each end in one private subnet, a RoCE v2 GID); address both PCIe
   "twin" netdevs of the port on each Spark and both are used as rails.
 - **Key-based ssh** from the head (which runs `./start.sh` and the API) to the worker; Docker with the NVIDIA runtime on both; `git`,
@@ -106,7 +108,7 @@ Settings come from the environment, `scripts/local.sh` or `.env`; every setting 
 | `API_KEY` | 0 | `1` makes rank 0 require a key; the API is open on the network by default |
 | `HOST`, `PORT`, `SERVED_NAME` | 0.0.0.0, 8888, `DeepSeek-V4.1-Flash-1017` | |
 | `MIN_AVAIL_GIB`, `MEMGUARD_GIB` | 112, 2.5 | the memory `start.sh` demands, and the floor under which `scripts/memguard.sh` kills a rank |
-| `SPILL_GIB`, `KV_SHARD`, `POOL` | 0 (off), 0 (off), empty | [spill v2 and KV sharding](docs/spill-and-kv-sharding.md) |
+| `SPILL_GIB`, `KV_SHARD`, `POOL` | 0 (off), 0 (off), empty | [spill v2 and KV sharding](docs/configuration.md#spill-v2-and-kv-sharding-ported-off-by-default) |
 
 Extra arguments to `./start.sh` go to rank 0's `tensorfold-native serve` after the defaults; every `TENSORFOLD_*`, `TF_DS_*`,
 `TF_FILL_*` and `TF_SPILL_*` variable you set goes to both ranks.
@@ -117,12 +119,11 @@ decode (`live`, the default; `zig/patches/README.md`, `0065`).
 
 - [Requirements](docs/requirements.md): hardware, link, ssh, disk, NFS and what gets downloaded
 - [How `start.sh` and `prepare.sh` work](docs/how-it-works.md)
-- [Configuration](docs/configuration.md): every setting, and the log settings
+- [Configuration](docs/configuration.md): every setting, spill v2 and KV sharding (ported, off by default), and the log settings
 - [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission, `memguard`, the head's headroom
-- [Spill v2 and KV sharding](docs/spill-and-kv-sharding.md) (ported, off by default) and [the port's settings](docs/PORT-RECIPE.md)
 - [Abliterated mode](docs/abliterated.md)
 - [Status and measurements](docs/measurements.md): what was checked, benchmarks, the engine patches' results
-- [The engine](docs/zig-engine.md), [systemd](docs/systemd.md), [Hermes Agent](docs/hermes-agent.md), [fork deploys](docs/FORK-DEPLOY.md)
+- [The engine](docs/zig-engine.md), [systemd](docs/systemd.md)
 - [Engine patches](zig/patches/README.md), [CHANGELOG](CHANGELOG.md), [CREDITS](CREDITS.md)
 
 ## Repository layout
@@ -149,11 +150,8 @@ tools/toolcheck.py, needle.py, end_of_turn.py, anthropiccheck.py   single checks
 tools/claims/                checks of a patch's promise against a running server
 docs/zig-engine.md           how the pieces fit, and what is not verified
 docs/measurements.md       what was checked and measured on a pair of Sparks
-docs/requirements.md, how-it-works.md, configuration.md, memory-and-safety.md, abliterated.md, spill-and-kv-sharding.md
+docs/requirements.md, how-it-works.md, configuration.md, memory-and-safety.md, abliterated.md
                              the recipe's setup, settings and safety notes, one page each
-docs/PORT-RECIPE.md          the GLM port's settings, their engine mapping, deploy and rollback
-docs/FORK-DEPLOY.md          updating and rolling back the port fork that serves on gx10-a
-docs/hermes-agent.md         Hermes Agent as a client (by Steve Darlow)
 ```
 
 ## License
@@ -254,8 +252,7 @@ third-party parts keep theirs ([`NOTICE`](NOTICE)).
   [GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold)
   (branch `zig-engine`), with code by webzone (both PCIe links of a port as twin rails), [Alexbob0](https://github.com/Alexbob0)
   (workers by host name; `tools/end_of_turn.py`) and john (each rank's rendezvous address); `tools/anthropiccheck.py` by
-  Eduardo Florencio ([eduffd](https://github.com/eduffd)), and the Hermes Agent page by Steve Darlow
-  ([@kerpopule](https://github.com/kerpopule)).
+  Eduardo Florencio ([eduffd](https://github.com/eduffd)).
 - **hashd1ve** ([hashd1ve](https://github.com/hashd1ve)): the change to `model/chat_template.jinja` that writes each piece of the
   prompt out as it is made instead of adding it to one growing string, which cut rank 0's memory growth with long
   conversations ([issue #1](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/1)).

@@ -10,6 +10,9 @@ The hardware, link, ssh, Docker, disk and NFS setup the recipe needs. The README
 - **The same GPU clock ceiling on both Sparks** (`nvidia-smi -lgc 0,2200`; check with `nvidia-smi -q -d CLOCK`). With TP=2 the
   ranks meet twice a layer, so the slower GPU sets the pace: one Spark found locked at 1,800 MHz cost about 3-6% of prefill
   and 3% of decode against 2,200 MHz on both (rigmark, same prompts; the GPUs peaked at 85 / 81 C and nothing throttled).
+  Locking to 2,200 MHz is only required on Sparks with an overheating problem, which shut down the instant the CPU or GPU
+  hits over 96 C: it is a band-aid, and the more appropriate fix is to replace the thermal paste on your DGX Spark and/or
+  add an extra cooling fan. Where a pair does need the lock, lock both Sparks to the same value.
 - **A direct ConnectX-7 link:** a QSFP cable between the CX7 ports and an IPv4 address on each end in one private subnet
   (e.g. `192.0.2.1/24` and `192.0.2.2/24`; `ping` must work), with a RoCE v2 GID (`start.sh` checks). One QSFP port of a
   Spark reaches the GB10 over two PCIe Gen5 x4 links, so it appears as two netdevs and two RoCE devices (`enp1s0f0np0` /

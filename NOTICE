@@ -47,7 +47,7 @@ GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
   https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
   Copyright 2026 MiaAI-Lab and its contributors. Apache License, Version 2.0. scripts/config.sh, scripts/nodes.sh,
   start.sh, stop.sh, scripts/banner.sh, scripts/zig_flags.py, scripts/publish-image.sh, the tools/ checks other than
-  validate.py, bench.py and smoke.py, docs/hermes-agent.md and the .github templates are adapted from it, including
+  validate.py, bench.py and smoke.py and the .github templates are adapted from it, including
   code by webzone, Alexbob0, john, Eduardo Florencio and Steve Darlow (see CREDITS.md). scripts/memguard.sh, bench.py and
   smoke.py are written for this project.
 

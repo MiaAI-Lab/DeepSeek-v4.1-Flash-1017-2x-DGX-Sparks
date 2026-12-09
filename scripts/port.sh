@@ -10,8 +10,8 @@
 # The pool is zig/patches/0008's single POOL setting (config.sh; start.sh gives both ranks TF_DS_POOL, TF_DS_WINDOW and
 # rank 1's --pool from it): KV_SHARD=1 cuts that same pool into one part a Spark, and with POOL empty port_map derives
 # the pool sharding needs (2,101,248 at the 1,048,576 window).
-# docs/PORT-RECIPE.md lists each setting, its engine name (checked against the engine branch port/series-pair-370daf0),
-# and the deploy and rollback steps; docs/FORK-DEPLOY.md how the fork checkout on gx10-a is updated and rolled back.
+# docs/configuration.md (spill v2 and KV sharding) lists each setting, its engine name (checked against the engine
+# branch port/series-pair-370daf0), and the deploy and rollback steps.
 # Kept to bash 3.2 syntax so that scripts/port_test.sh runs on a Mac too.
 
 # ---------------------------------------------------------------- the settings
@@ -251,7 +251,7 @@ port_validate() {
 #   PORT_MAPPED_RE  the engine variable names set here: an exported variable of these names is not passed a second time
 # port_ident_map (called by start.sh once the image is there) fills PORT_IDENT_ENV, the spill tier's identity, and
 # port_weights_check PORT_RANK_SHA (each rank's own TF_DS_RANK_CACHE_SHA).
-# Engine names (docs/PORT-RECIPE.md has the table), checked 2026-10-22 against port/series-pair-370daf0:
+# Engine names (docs/configuration.md has the table), checked 2026-10-22 against port/series-pair-370daf0:
 #   rank 0 (server/cli.zig): --spill-dir, --spill-gib, --spill-min-free-gib, --spill-min-tokens, --spill-quota,
 #     TF_SPILL_TURNS, TF_SPILL_FLUSH_MS; TF_DS_SPILL_STAGING_MIB (native.spillSettings)
 #   rank 1 (tf-dsv41-lanes: spill_tier.Settings.follower): TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, TF_DS_SPILL_MIN_FREE_GIB,

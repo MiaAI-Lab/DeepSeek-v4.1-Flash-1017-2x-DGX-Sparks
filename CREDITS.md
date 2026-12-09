@@ -184,8 +184,7 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
 - Taken from the GLM-5.3-Flash recipe, with the model name and the native server's reply fields changed:
   `tools/client.py`, `tools/toolcheck.py` and `tools/needle.py` by Mia's AI Lab; `tools/end_of_turn.py` by
   **[Alexbob0](https://github.com/Alexbob0)**; `tools/anthropiccheck.py` by **Eduardo Florencio**
-  ([eduffd](https://github.com/eduffd)); `docs/hermes-agent.md`, the Hermes Agent setup, by **Steve Darlow**
-  ([@kerpopule](https://github.com/kerpopule)); `scripts/zig_flags.py` (the serve flags checked against
+  ([eduffd](https://github.com/eduffd)); `scripts/zig_flags.py` (the serve flags checked against
   `tensorfold-native capabilities --json`), `scripts/publish-image.sh` and the registry pull in `scripts/prepare.sh`, and the
   issue and pull request templates and `FUNDING.yml` in `.github`, by Mia's AI Lab.
 - **`zig/patches/0001-c7-indexer-split.patch`** is a change to BertholomusAI's engine written by Mia's AI Lab for this recipe (Apache-2.0),
@@ -250,7 +249,8 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   which `0013` ports as `core/spill/store_test.zig`, and twelve fix commits to `0110` there, from `269dc92` to
   [`f32226b`](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold/pull/124/commits/f32226b3cc5f443117d6d2411b1f2433c52f33a6)
   (the read-ahead's preallocated buffers), which the port of `0110` carries. The recipe side (`scripts/port.sh`, `scripts/port_test.sh`,
-  `scripts/port-patches.sh`, the spill folder checks and ownership in `start.sh` / `stop.sh`, `docs/PORT-RECIPE.md`) was written
+  `scripts/port-patches.sh`, the spill folder checks and ownership in `start.sh` / `stop.sh`, the spill and KV sharding
+  section of `docs/configuration.md`) was written
   for this recipe by wojo, after the GLM recipe's spill settings (`SPILL_GIB`, `SPILL_DIR`, the `/spill` mount; Mia's AI Lab and wojo).
 - **`zig/patches/0023-server-prepare-memory.patch`** (rank 0's memory when several long prompts are prepared at once,
   `TENSORFOLD_PREPARE_FLOOR_GIB`), a fix to the base engine rather than a part of the port, was authored by **Robert

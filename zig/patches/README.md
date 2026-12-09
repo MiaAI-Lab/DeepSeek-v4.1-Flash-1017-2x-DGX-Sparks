@@ -116,7 +116,7 @@ back, never one in the middle (each builds on those before it). KV sharding buil
 Spark when `KV_SHARD=1`. Every switch of these patches is off by default, in the engine and in the recipe (`SPILL_GIB=0`,
 `KV_SHARD=0`, `POOL` empty: the recipe as before the port), but for `0020`'s broken-pair exit, which acts only after a
 failure; set them in `scripts/local.sh` to turn them on. The recipe's settings for
-them are in `scripts/port.sh`, and [docs/PORT-RECIPE.md](../../docs/PORT-RECIPE.md) has their mapping, deployment and rollback.
+them are in `scripts/port.sh`, and [docs/configuration.md](../../docs/configuration.md) has their mapping, deployment and rollback.
 Engine work after the series is exported on top by `scripts/port-patches.sh --base port/series-pair-370daf0` as `0024-...` and later,
 never by hand: it refuses unless the patches here reproduce its base and every new patch applies on a clean `TF_REF` and reproduces
 the branch, and it rewrites only the table rows it owns (marked `<!-- port-patches -->`). `scripts/port-patches.sh --dry-run` checks

@@ -263,7 +263,7 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 # ---------------------------------------------------------------- the ported features (off by default: spill v2, KV sharding)
 # Spill v2 (SPILL_GIB, SPILL_DIR, WORKER_SPILL_DIR, SPILL_FLOOR_GIB, SPILL_QUOTA_GIB), KV sharding (KV_SHARD,
 # KV_SHARD_DECODE; it builds on POOL above): defaults, checks and their mapping to the engine's flags and variables in
-# scripts/port.sh (docs/PORT-RECIPE.md).
+# scripts/port.sh (docs/configuration.md).
 source "$_cfg_root/scripts/port.sh"
 
 # Colours only on a terminal.
