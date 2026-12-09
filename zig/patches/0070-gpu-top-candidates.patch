@@ -1,0 +1,382 @@
+From 3492cf217830db426cc658b706a6f3707874d4bc Mon Sep 17 00:00:00 2001
+From: Teppei.F <37261985+T3pp31@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:22:15 +0900
+Subject: [PATCH] 0070: GPU top-k candidates kernel for non-greedy decode
+ sampling
+
+---
+ zig/kernels/cuda/dsv41_ops.cu       | 145 ++++++++++++++++++++++++++++
+ zig/src/families/dsv41/lanes.zig    |  51 +++++++++-
+ zig/src/families/dsv41/model.zig    |  22 +++++
+ zig/src/families/dsv41/ops.zig      |  18 ++++
+ zig/src/families/dsv41/sampling.zig |  28 +++++-
+ 5 files changed, 259 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 8503b89..d0c42d1 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -406,6 +406,151 @@ extern "C" __global__ void __launch_bounds__(1024) tf_ds_argmax_rows_kernel(cons
+     if (lane == 0) out[blockIdx.x] = row[0] != row[0] ? 0u : (unsigned)bi;
+ }
+ 
++__device__ __forceinline__ unsigned int tf_ds_f32_ord(float x) {
++    unsigned int u = __float_as_uint(x);
++    if (u == 0x80000000u) u = 0u;
++    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
++}
++
++__device__ __forceinline__ bool tf_ds_cand_before(float va, int ia, float vb, int ib) {
++    return va > vb || (va == vb && ia < ib);
++}
++
++// Each row's top `k` (k <= 64) (value, id) candidates in exact sampling.topCandidates order (descending value, ties to
++// lower id; -0.0 == +0.0). On any NaN or >256 ties at the k-th value, sets fallback[row] = 1 so the host falls back
++// to the exact full-row scan. logits [rows, n] fp32 (row stride ld), out_vals [rows, k], out_ids [rows, k],
++// fallback [rows] u32; a row a block (1024 threads).
++extern "C" __global__ void __launch_bounds__(1024) tf_ds_top_candidates_kernel(const float* logits,
++                                                                               unsigned long long ld, int n, int k,
++                                                                               float* out_vals, long long* out_ids,
++                                                                               unsigned int* fallback) {
++    __shared__ unsigned int hist[256];
++    __shared__ unsigned int prefix_s, mask_s;
++    __shared__ int want_s, gt_count_s, eq_count_s, fb_s;
++    __shared__ float sv[64];
++    __shared__ int si[64];
++    __shared__ float eq_vals[256];
++    __shared__ int eq_ids[256];
++
++    const int r = blockIdx.x;
++    if (k <= 0 || k > 64 || k > n) {
++        if (threadIdx.x == 0) fallback[r] = 1u;
++        return;
++    }
++    const float* row = logits + (unsigned long long)r * ld;
++    if (threadIdx.x == 0) {
++        prefix_s = 0u;
++        mask_s = 0u;
++        want_s = k;
++        gt_count_s = 0;
++        eq_count_s = 0;
++        fb_s = 0;
++    }
++    __syncthreads();
++
++    for (int d = 3; d >= 0; --d) {
++        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist[b] = 0u;
++        __syncthreads();
++        const unsigned int prefix = prefix_s, mask = mask_s;
++        for (int i = threadIdx.x; i < n; i += blockDim.x) {
++            const float v = row[i];
++            if (d == 3 && v != v) {
++                atomicExch(&fb_s, 1);
++                continue;
++            }
++            const unsigned int u = tf_ds_f32_ord(v);
++            if ((u & mask) == prefix) atomicAdd(&hist[(u >> (8 * d)) & 0xffu], 1u);
++        }
++        __syncthreads();
++        if (d == 3 && fb_s != 0) {
++            if (threadIdx.x == 0) fallback[r] = 1u;
++            return;
++        }
++        if (threadIdx.x == 0) {
++            int want = want_s;
++            int b = 255;
++            for (; b > 0; --b) {
++                if ((int)hist[b] >= want) break;
++                want -= (int)hist[b];
++            }
++            want_s = want;
++            prefix_s = prefix | ((unsigned int)b << (8 * d));
++            mask_s = mask | (0xffu << (8 * d));
++        }
++        __syncthreads();
++    }
++
++    const unsigned int kth = prefix_s;
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        const float v = row[i];
++        const unsigned int u = tf_ds_f32_ord(v);
++        if (u > kth) {
++            const int at = atomicAdd(&gt_count_s, 1);
++            if (at < 64) {
++                sv[at] = v;
++                si[at] = i;
++            }
++        } else if (u == kth) {
++            const int at = atomicAdd(&eq_count_s, 1);
++            if (at < 256) {
++                eq_vals[at] = v;
++                eq_ids[at] = i;
++            } else {
++                atomicExch(&fb_s, 1);
++            }
++        }
++    }
++    __syncthreads();
++
++    if (fb_s != 0) {
++        if (threadIdx.x == 0) fallback[r] = 1u;
++        return;
++    }
++
++    if (threadIdx.x == 0) {
++        const int gt = gt_count_s;
++        const int eq = eq_count_s;
++        const int need = k - gt;
++        if (need > 0) {
++            for (int m = 0; m < need; ++m) {
++                int best = m;
++                for (int j = m + 1; j < eq; ++j) {
++                    if (eq_ids[j] < eq_ids[best]) best = j;
++                }
++                const int tmp_i = eq_ids[m];
++                const float tmp_v = eq_vals[m];
++                eq_ids[m] = eq_ids[best];
++                eq_vals[m] = eq_vals[best];
++                eq_ids[best] = tmp_i;
++                eq_vals[best] = tmp_v;
++                sv[gt + m] = eq_vals[m];
++                si[gt + m] = eq_ids[m];
++            }
++        }
++        for (int i = 1; i < k; ++i) {
++            const float vv = sv[i];
++            const int ii = si[i];
++            int j = i;
++            while (j > 0 && tf_ds_cand_before(vv, ii, sv[j - 1], si[j - 1])) {
++                sv[j] = sv[j - 1];
++                si[j] = si[j - 1];
++                --j;
++            }
++            sv[j] = vv;
++            si[j] = ii;
++        }
++        fallback[r] = 0u;
++    }
++    __syncthreads();
++
++    float* ov = out_vals + (unsigned long long)r * (unsigned long long)k;
++    long long* oi = out_ids + (unsigned long long)r * (unsigned long long)k;
++    for (int j = threadIdx.x; j < k; j += blockDim.x) {
++        ov[j] = sv[j];
++        oi[j] = (long long)si[j];
++    }
++}
++
+ // ---- the vision tower (vit.zig): DeepSeek's ViT and aligner as the served lane runs them on torch, each torch op its
+ // own rounding point (this file builds with --fmad=false, so a product and a sum stay two roundings).
+ 
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 40006aa..ba47f2c 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -1084,15 +1084,41 @@ pub const Lanes = struct {
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+         try m.verify(rows, self.built.absorb[0..windows.len]);
+         const t2 = m.now();
+-        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
++        // every row greedy: the device's argmax (R tokens back); otherwise GPU top-k candidates (copies R*count
++        // values+ids instead of R*vocab fp32 logits), falling back to full logits only on NaN or >256 ties at k-th.
+         var greedy = true;
++        var gpu_topk = true;
++        var max_cand: usize = 0;
+         for (windows) |w| {
+             if (w.stream.sampling) |sm| if (sm.temperature > 0) {
+                 greedy = false;
++                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
++                    gpu_topk = false;
++                } else {
++                    max_cand = @max(max_cand, @min(m.vocab, sm.top_k + sampling.margin));
++                }
+             };
+         }
+         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
++        var topc: ?Model.TopCandidates = null;
++        var logits: []const f32 = &.{};
++        if (!greedy) {
++            if (gpu_topk and max_cand > 0) {
++                const tc = try m.roundTopCandidates(rows.ids.len, max_cand);
++                var need_fb = false;
++                for (tc.fallback) |fb| if (fb != 0) {
++                    need_fb = true;
++                    break;
++                };
++                if (need_fb) {
++                    logits = try m.roundLogits(rows.ids.len);
++                } else {
++                    topc = tc;
++                }
++            } else {
++                logits = try m.roundLogits(rows.ids.len);
++            }
++        }
+         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
+         const t3 = m.now();
+         defer if (self.prof) |*p| {
+@@ -1108,7 +1134,26 @@ pub const Lanes = struct {
+         const V = m.vocab;
+         for (windows, out, 0..) |w, *o, k| {
+             const row0 = self.built.wins[k].row;
+-            for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++            for (0..w.rows()) |r| {
++                if (greedy) {
++                    o.sampled[r] = tokens[row0 + r];
++                } else if (topc) |tc| {
++                    const off = (row0 + r) * tc.count;
++                    if (w.stream.sampling) |sm| {
++                        if (sm.temperature <= 0) {
++                            o.sampled[r] = @intCast(tc.ids[off]);
++                        } else {
++                            const w_cnt = @min(tc.count, sm.top_k + sampling.margin);
++                            const t = try sampling.sampleCandidates(tc.vals[off..][0..w_cnt], tc.ids[off..][0..w_cnt], w.positions[r], .{ .seed = sm.seed, .temperature = sm.temperature, .top_k = sm.top_k, .top_p = sm.top_p, .min_p = sm.min_p });
++                            o.sampled[r] = @intCast(t);
++                        }
++                    } else {
++                        o.sampled[r] = @intCast(tc.ids[off]);
++                    }
++                } else {
++                    o.sampled[r] = try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                }
++            }
+             const l = self.streams.getPtr(w.stream).?;
+             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
+             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index aa68d3d..12646ea 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -133,6 +133,12 @@ pub const Model = struct {
+     logits: []f32, // round.max_rows rows of logits on the host
+     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
+     amax_host: [round.max_rows]u32 = undefined,
++    top_vals: u64, // f32 [round.max_rows * sampling.max_candidates]: GPU top candidates (roundTopCandidates)
++    top_ids: u64, // i64 [round.max_rows * sampling.max_candidates]
++    top_fb: u64, // u32 [round.max_rows]: 1 if row needs exact host fallback (NaN or >256 ties)
++    top_vals_host: [round.max_rows * 64]f32 = undefined,
++    top_ids_host: [round.max_rows * 64]i64 = undefined,
++    top_fb_host: [round.max_rows]u32 = undefined,
+     // the stream a fill is running: its slot and its view of the caches (its extent from base)
+     fill_slot: usize = 0,
+     // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
+@@ -368,6 +374,9 @@ pub const Model = struct {
+         m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
+         if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
+         m.amax = try m.arena.take(round.max_rows * 4);
++        m.top_vals = try m.arena.take(round.max_rows * 64 * 4);
++        m.top_ids = try m.arena.take(round.max_rows * 64 * 8);
++        m.top_fb = try m.arena.take(round.max_rows * 4);
+         if (o.graphs) m.graphs = round.Graphs.init(gpa, o.graph_cap);
+         if (o.side) try m.rd.useSide(&m.eng);
+         if (o.prefetch) try m.rd.usePrefetch(&m.eng);
+@@ -1349,6 +1358,19 @@ pub const Model = struct {
+         return m.amax_host[0..R];
+     }
+ 
++    pub const TopCandidates = struct { vals: []const f32, ids: []const i64, fallback: []const u32, count: usize };
++
++    /// Each row's top `count` (count <= 64) (value, id) candidates computed on the GPU and copied to the host.
++    pub fn roundTopCandidates(m: *Model, R: usize, count: usize) !TopCandidates {
++        const d = m.ctx.d;
++        try m.ops.topCandidatesRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, count, m.top_vals, m.top_ids, m.top_fb);
++        try m.stream.synchronize();
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.top_vals_host, m.top_vals, R * count * 4), "cuMemcpyDtoH");
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.top_ids_host, m.top_ids, R * count * 8), "cuMemcpyDtoH");
++        try d.check(d.api.cuMemcpyDtoH_v2(&m.top_fb_host, m.top_fb, R * 4), "cuMemcpyDtoH");
++        return .{ .vals = m.top_vals_host[0 .. R * count], .ids = m.top_ids_host[0 .. R * count], .fallback = m.top_fb_host[0..R], .count = count };
++    }
++
+     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+         const d = m.ctx.d;
+         try m.stream.synchronize();
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index a82baee..50c444f 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -36,6 +36,7 @@ pub const Ops = struct {
+     gather: cuda.Function,
+     copy16: cuda.Function,
+     argmax_rows: cuda.Function,
++    top_candidates_rows: cuda.Function,
+     gpu_clock: cuda.Function,
+ 
+     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
+@@ -67,6 +68,7 @@ pub const Ops = struct {
+             .gather = try mv.function("tf_gather_rows_kernel"),
+             .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
+             .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
++            .top_candidates_rows = try fm.function("tf_ds_top_candidates_kernel"),
+             .gpu_clock = try fm.function("tf_ds_clock_kernel"),
+         };
+     }
+@@ -292,6 +294,22 @@ pub const Ops = struct {
+         try go(o.argmax_rows, s, rows, 1024, &a);
+     }
+ 
++    /// Each row's top `k` (k <= 64) (value, id) candidates in exact sampling.topCandidates order; fallback[r] is 1 on
++    /// NaN or >256 ties at the k-th value.
++    pub fn topCandidatesRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, rows: usize, k: usize, out_vals: u64, out_ids: u64, fallback: u64) !void {
++        if (rows == 0 or n == 0) return;
++        if (k == 0 or k > 64 or k > n) return error.BadTopK;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(@as(u64, ld));
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(k)));
++        a.add(out_vals);
++        a.add(out_ids);
++        a.add(fallback);
++        try go(o.top_candidates_rows, s, rows, 1024, &a);
++    }
++
+     /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile).
+     pub fn gpuClock(o: *const Ops, s: cuda.Stream, buf: u64, tag: u32, reset: bool, cap: u32) !void {
+         var a: cuda.Args = .{};
+diff --git a/zig/src/families/dsv41/sampling.zig b/zig/src/families/dsv41/sampling.zig
+index 3a8c450..8b193d7 100644
+--- a/zig/src/families/dsv41/sampling.zig
++++ b/zig/src/families/dsv41/sampling.zig
+@@ -106,8 +106,15 @@ pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
+     var values: [max_candidates]f32 = undefined;
+     var ids: [max_candidates]i64 = undefined;
+     const width = topCandidates(row, count, &values, &ids);
+-    // choose_rows on the candidates (already in lexsort's order)
+-    const k = @max(1, @min(s.top_k, width));
++    return sampleCandidates(values[0..width], ids[0..width], position, s);
++}
++
++/// choose_rows on already-ordered top candidates (values, ids in topCandidates order).
++pub fn sampleCandidates(values: []const f32, ids: []const i64, position: u64, s: Sampling) !i64 {
++    if (s.temperature <= 0) return ids[0];
++    if (s.top_k == 0) return error.NotPortedYet;
++    if (values.len != ids.len or values.len == 0 or values.len > max_candidates) return error.TooManyCandidates;
++    const k = @max(1, @min(s.top_k, values.len));
+     const t = @max(s.temperature, 1e-6);
+     var scaled: [max_candidates]f64 = undefined;
+     var score: [max_candidates]f64 = undefined;
+@@ -168,3 +175,20 @@ test "top candidates by value, then id" {
+     try std.testing.expectEqualSlices(i64, &.{ 1, 3, 5, 2 }, &ids);
+     try std.testing.expectEqualSlices(f32, &.{ 5, 5, 5, 3 }, &v);
+ }
++
++test "sampleCandidates matches sampleRow identically" {
++    var prng = std.Random.DefaultPrng.init(0x5a17);
++    const rng = prng.random();
++    var row: [512]f32 = undefined;
++    for (&row) |*x| x.* = rng.float(f32) * 20.0 - 10.0;
++    row[17] = row[3];
++    row[99] = -0.0;
++    row[100] = 0.0;
++    const s: Sampling = .{ .seed = 42, .temperature = 1.0, .top_k = 20, .top_p = 0.95, .min_p = 0.01 };
++    var v: [max_candidates]f32 = undefined;
++    var ids: [max_candidates]i64 = undefined;
++    const w = topCandidates(&row, s.top_k + margin, &v, &ids);
++    for (0..32) |pos| {
++        try std.testing.expectEqual(try sampleRow(&row, pos, s), try sampleCandidates(v[0..w], ids[0..w], pos, s));
++    }
++}
+-- 
+2.50.1 (Apple Git-155)
+
