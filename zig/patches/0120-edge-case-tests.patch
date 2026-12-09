@@ -1,0 +1,974 @@
+# Edge-case tests for 0113-0119, and the symbol-table stride bug they found.
+# - 0113 SuffixLookup: an empty or too-short context and a non-positive draft predict nothing; a one-node chain
+#   predicts nothing; a tie takes the newest occurrence's continuation; max_scan past the chain is a full scan;
+#   a rebuild on a shorter or different context clears the index.
+# - 0114 NCCL: a version one below the floor refuses (and 0, negative, maxInt compare safely); TF_NCCL_LIB keeps a
+#   path as written, a blank value takes the default, a control byte refuses; printable and high bytes are kept.
+# - 0115 cache: a save or reserve exactly filling the budget evicts the state in the way, beside restores in flight.
+# - 0116 bf16: signed zero keeps its sign, a denormal flushes, round-half-to-even rounds both tie directions,
+#   +/-Inf and the largest finite value are right, at every site 0116 changed.
+# - 0117 tool names: an unoffered name is dropped only in the capped DSML dialect and passes as written otherwise;
+#   a colon-qualified name matches case-insensitively and is answered with the offered spelling.
+# - 0118 readers: a section header straddling the buffer end, a symbol-table extent and a symbol string offset that
+#   wrap, and a wrapping sh_entsize are refused; a zero-width trellis describes as 0 bytes; a vocabulary id
+#   maxInt(u32)-1 passes and u64 max refuses. elf.zig's next() advanced a symbol's offset with a plain add, so a
+#   crafted cubin panicked in Debug: it saturates now, as place() and the loop condition already did.
+# - 0119 server: a character split across rounds sends no delta and commits whole; a genuine U+FFFD survives; a
+#   partial think opener, a partial closer and an unclosed call block are held; a stop ending mid-character matches
+#   or drops and never replaces; max_tokens on a boundary ends clean and a cut tail drops; hold mode releases prose,
+#   role, then call; SSE framing is role first and [DONE] last; an empty call streams {} and arguments split
+#   mid-string arrive byte for byte.
+# zig build test on the pin + 0001..0119 + this patch: 33/33 steps, 922/922 tests.
+diff --git a/zig/src/core/affine_mm.zig b/zig/src/core/affine_mm.zig
+index a65b13d49..6e3a3f057 100644
+--- a/zig/src/core/affine_mm.zig
++++ b/zig/src/core/affine_mm.zig
+@@ -101,6 +101,15 @@ test "bf16 rounding keeps every NaN a NaN, the negative ones a plain + overflows
+     try std.testing.expectEqual(@as(u16, 0xff80), bf16(@bitCast(@as(u32, 0xff7f_ffff))));
+ }
+ 
++test "bf16 rounding: zero keeps its sign, denormals flush, ties go to even, -Inf passes through" {
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0000))));
++    try std.testing.expectEqual(@as(u16, 0x8000), bf16(@bitCast(@as(u32, 0x8000_0000)))); // -0 keeps its sign
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0001)))); // the smallest denormal rounds away
++    try std.testing.expectEqual(@as(u16, 0x3f80), bf16(@bitCast(@as(u32, 0x3f80_8000)))); // half, even: down
++    try std.testing.expectEqual(@as(u16, 0x3f82), bf16(@bitCast(@as(u32, 0x3f81_8000)))); // half, odd: up
++    try std.testing.expectEqual(@as(u16, 0xff80), bf16(@bitCast(@as(u32, 0xff80_0000)))); // -Inf passes through
++}
++
+ fn f32of(h: u16) f32 {
+     return @bitCast(@as(u32, h) << 16);
+ }
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+index df51c2ed7..4060663e3 100644
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -290,3 +290,68 @@ test "suffix lookup: the chain index proposes what the list index does, ask by a
+     try std.testing.expectEqualSlices(u32, &.{ 5, 6 }, capped_got);
+     try std.testing.expectEqualSlices(u32, &.{ 7, 8 }, full_got);
+ }
++
++test "suffix lookup proposes nothing on an empty or too-short context, or a non-positive draft" {
++    const gpa = std.testing.allocator;
++    var s = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer s.deinit();
++    const empty = [_]u32{};
++    try std.testing.expectEqual(@as(usize, 0), (try s.propose(&empty, 3)).len); // shorter than n + 1
++    const one = [_]u32{7};
++    try std.testing.expectEqual(@as(usize, 0), (try s.propose(&one, 3)).len);
++    const ctx = [_]u32{ 1, 2, 3, 4 };
++    try std.testing.expectEqual(@as(usize, 0), (try s.propose(&ctx, 0)).len); // a zero draft asks nothing
++    try std.testing.expectEqual(@as(usize, 0), (try s.propose(&ctx, -1)).len); // nor a negative one
++    try std.testing.expectEqual(@as(i64, 0), s.last_match);
++}
++
++test "suffix lookup on a one-node chain: the query n-gram seen only as the query itself proposes nothing" {
++    const gpa = std.testing.allocator;
++    var s = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer s.deinit();
++    const ctx = [_]u32{ 1, 2, 3, 4 }; // [3, 4] ends the chain: its only occurrence is the query itself
++    const got = try s.propose(&ctx, 3);
++    try std.testing.expectEqual(@as(usize, 0), got.len);
++    try std.testing.expectEqual(@as(i64, 0), s.last_match);
++}
++
++test "suffix lookup tie-break: equal matches propose the newest occurrence's continuation" {
++    const gpa = std.testing.allocator;
++    var s = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer s.deinit();
++    const ctx = [_]u32{ 9, 1, 2, 0, 7, 1, 2, 8, 1, 2 }; // [1, 2] ends at 2, 6 and 9; both older ones match two tokens
++    const got = try s.propose(&ctx, 1);
++    try std.testing.expectEqualSlices(u32, &.{ 8 }, got); // the continuation after position 6, not after 2
++    try std.testing.expectEqual(@as(i64, 2), s.last_match);
++}
++
++test "suffix lookup: a max_scan past the chain's length compares every occurrence, like the full scan" {
++    const gpa = std.testing.allocator;
++    var wide = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2, .max_scan = 99 });
++    defer wide.deinit();
++    var full = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer full.deinit();
++    const ctx = [_]u32{ 99, 5, 6, 1, 2, 7, 8, 1, 2, 5, 6, 1, 2 };
++    const wide_got = try wide.propose(&ctx, 2);
++    const full_got = try full.propose(&ctx, 2);
++    try std.testing.expectEqualSlices(u32, full_got, wide_got);
++    try std.testing.expectEqual(full.last_match, wide.last_match);
++    try std.testing.expectEqual(@as(i64, 4), wide.last_match); // the cap never binds: the older, longer occurrence wins
++}
++
++test "suffix lookup rebuilds the chain when a shorter or different context arrives" {
++    const gpa = std.testing.allocator;
++    var s = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer s.deinit();
++    var fresh = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer fresh.deinit();
++    const long = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
++    _ = try s.propose(&long, 2); // indexes 8 positions; the boundary key is [7, 8]
++    const short = [_]u32{ 5, 1, 2, 9, 1, 2 }; // shorter than the index: the chain is rebuilt from scratch
++    try std.testing.expectEqualSlices(u32, &.{ 9, 1 }, try s.propose(&short, 2));
++    try std.testing.expectEqual(@as(i64, 2), s.last_match);
++    try std.testing.expectEqualSlices(u32, try fresh.propose(&short, 2), try s.propose(&short, 2));
++    const same_len = [_]u32{ 1, 2, 3, 1, 2, 9, 1, 2 }; // the same length under a different boundary key: rebuilt too
++    try std.testing.expectEqualSlices(u32, &.{ 9, 1 }, try s.propose(&same_len, 2));
++    try std.testing.expectEqualSlices(u32, try fresh.propose(&same_len, 2), try s.propose(&same_len, 2));
++}
+diff --git a/zig/src/core/prompt_cache_test.zig b/zig/src/core/prompt_cache_test.zig
+index 113a16504..a7754dff4 100644
+--- a/zig/src/core/prompt_cache_test.zig
++++ b/zig/src/core/prompt_cache_test.zig
+@@ -589,3 +589,59 @@ test "a reserve the restores in flight leave no room for evicts nothing" {
+     _ = try s.begin(a, &long, 150, &.{}, &.{}, null); // now the mark's room is made by evicting the state in the way
+     try std.testing.expectEqual(@as(u64, 1), s.counts.evicted);
+ }
++
++test "a save that exactly fills the budget beside the restores in flight is kept, evicting the state in the way" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 330); // fake bytes: 100 + at
++    defer s.deinit();
++    const other = [_]u32{ 5, 5, 5, 5 };
++    _ = f.pass(&s, &other, try s.begin(a, &other, 3, &.{}, &.{}, null)); // 103 bytes
++    s.restoring_bytes = 200; // 200 + 130 is exactly the budget: the refusal is strict, so the save goes on
++    f.at = 30; // the fake family saves only at the pass's mark
++    var long: [200]u32 = undefined;
++    for (&long, 1..) |*t, i| t.* = @intCast(i);
++    try std.testing.expect(s.keep(&long, 30, null, &.{}));
++    try std.testing.expectEqual(@as(u64, 1), s.counts.evicted); // the 103-byte state stood in the way
++    try std.testing.expectEqual(@as(u64, 0), s.counts.refused);
++    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len); // the new state took its place
++}
++
++test "a save the family can serve from spare is kept even while the restores in flight hold the budget" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    var f: Fake = .{ .gpa = gpa };
++    f.spare_bytes = 120; // the pooled family serves a save at 30 from spare: 90 + 30
++    var s = Store.init(gpa, f.pooled(), .{ .min_prompt = 0 }, 330);
++    defer s.deinit();
++    s.restoring_bytes = 250; // 250 + 130 would be refused for a family without spare
++    f.at = 30; // the fake family saves only at the pass's mark
++    var long: [200]u32 = undefined;
++    for (&long, 1..) |*t, i| t.* = @intCast(i);
++    try std.testing.expect(s.keep(&long, 30, null, &.{}));
++    try std.testing.expectEqual(@as(u64, 0), s.counts.refused);
++    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
++    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
++}
++
++test "a reserve that exactly fills the budget beside the restores in flight evicts the state in the way" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 330); // fake bytes: 100 + at
++    defer s.deinit();
++    const other = [_]u32{ 5, 5, 5, 5 };
++    _ = f.pass(&s, &other, try s.begin(a, &other, 3, &.{}, &.{}, null)); // 103 bytes
++    s.restoring_bytes = 200; // 200 + 130 for the mark is exactly the budget: the reserve goes on
++    var long: [200]u32 = undefined;
++    for (&long, 1..) |*t, i| t.* = @intCast(i);
++    _ = try s.begin(a, &long, 30, &.{}, &.{}, null);
++    try std.testing.expectEqual(@as(u64, 1), s.counts.evicted); // the 103-byte state stood in the way
++    try std.testing.expectEqual(@as(usize, 0), s.entries.items.len); // begin itself keeps nothing
++}
+diff --git a/zig/src/core/tokenizer/model.zig b/zig/src/core/tokenizer/model.zig
+index 28c6777bb..6699efaec 100644
+--- a/zig/src/core/tokenizer/model.zig
++++ b/zig/src/core/tokenizer/model.zig
+@@ -303,3 +303,41 @@ test "a vocabulary id of maxInt(u32) is refused, so no dense table passes a u32"
+     var tokens: std.AutoHashMap(u32, []const u8) = .init(a);
+     try std.testing.expectError(error.InvalidTokenizer, load(a, a, &scanner, &vocab, &tokens));
+ }
++
++test "a vocabulary id of maxInt(u32) is the line: one below passes, zero passes, u64 max refuses" {
++    // one below the refused id: the dense table's last legal slot
++    {
++        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var scanner = std.json.Scanner.initCompleteInput(a, "{\"type\":\"BPE\",\"vocab\":{\"a\":4294967294}}");
++        defer scanner.deinit();
++        var vocab: Vocab = .init(a);
++        var tokens: std.AutoHashMap(u32, []const u8) = .init(a);
++        _ = try load(a, a, &scanner, &vocab, &tokens);
++        try std.testing.expectEqual(@as(?u32, 4294967294), vocab.get("a"));
++    }
++    // zero is a legal id
++    {
++        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var scanner = std.json.Scanner.initCompleteInput(a, "{\"type\":\"BPE\",\"vocab\":{\"a\":0}}");
++        defer scanner.deinit();
++        var vocab: Vocab = .init(a);
++        var tokens: std.AutoHashMap(u32, []const u8) = .init(a);
++        _ = try load(a, a, &scanner, &vocab, &tokens);
++        try std.testing.expectEqual(@as(?u32, 0), vocab.get("a"));
++    }
++    // the whole u64 range refuses on the same guard
++    {
++        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var scanner = std.json.Scanner.initCompleteInput(a, "{\"type\":\"BPE\",\"vocab\":{\"a\":18446744073709551615}}");
++        defer scanner.deinit();
++        var vocab: Vocab = .init(a);
++        var tokens: std.AutoHashMap(u32, []const u8) = .init(a);
++        try std.testing.expectError(error.InvalidTokenizer, load(a, a, &scanner, &vocab, &tokens));
++    }
++}
+diff --git a/zig/src/cuda/nccl.zig b/zig/src/cuda/nccl.zig
+index aba4ce59f..77de4b393 100644
+--- a/zig/src/cuda/nccl.zig
++++ b/zig/src/cuda/nccl.zig
+@@ -122,6 +122,13 @@ test "NCCL minimum: 2.30.7 passes" {
+     try requireVersion(23007);
+ }
+ 
++test "NCCL minimum: one below the floor refuses, zero, negative and maxInt follow the comparison" {
++    try std.testing.expectError(error.NcclVersion, requireVersion(22999)); // one below 2.30.0
++    try std.testing.expectError(error.NcclVersion, requireVersion(0));
++    try std.testing.expectError(error.NcclVersion, requireVersion(-1));
++    try requireVersion(std.math.maxInt(c_int));
++}
++
+ test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl.so.2, a control byte is refused" {
+     try std.testing.expectEqualStrings("/fixture/nccl/libnccl.so.2", try Library.pathFrom("/fixture/nccl/libnccl.so.2"));
+     try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom(null));
+@@ -129,3 +136,12 @@ test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl
+     try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom(" \t"));
+     try std.testing.expectError(error.BadSetting, Library.pathFrom("libnccl.so.2\n"));
+ }
++
++test "TF_NCCL_LIB: every control byte and DEL refuses, printable and high bytes are kept as written" {
++    try std.testing.expectError(error.BadSetting, Library.pathFrom("lib\x01nccl.so.2")); // a control below space, not trimmed away
++    try std.testing.expectError(error.BadSetting, Library.pathFrom("lib\x7fnccl.so.2")); // DEL refuses like a control byte
++    try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom("\r\n")); // a CRLF-only blank keeps the default
++    try std.testing.expectEqualStrings("lib nccl.so.2", try Library.pathFrom("lib nccl.so.2")); // space is printable: kept
++    try std.testing.expectEqualStrings("libnccl-\xc3\xa9.so", try Library.pathFrom("libnccl-\xc3\xa9.so")); // high bytes are kept
++    try std.testing.expectEqualStrings(" /x/nccl ", try Library.pathFrom(" /x/nccl ")); // a non-blank path is kept as written; trimming only decides blank
++}
+diff --git a/zig/src/families/dsv41/checkpoint.zig b/zig/src/families/dsv41/checkpoint.zig
+index 631133a3b..84d9d54b4 100644
+--- a/zig/src/families/dsv41/checkpoint.zig
++++ b/zig/src/families/dsv41/checkpoint.zig
+@@ -289,3 +289,37 @@ test "column, row and whole slices of a toy trellis and its scales" {
+     const h0: f16 = @bitCast(std.mem.readInt(u16, body[224..226], .little));
+     try std.testing.expectEqual(@as(f32, h0), @as(f32, @bitCast(std.mem.readInt(u32, wide[0..4], .little))));
+ }
++
++test "a zero-width trellis range describes as zero bytes, a one-tile range as its tiles" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{ .iterate = true });
++    defer tmp.cleanup();
++    // the same trellis [2, 4, 2] i16 fixture as the slice test above
++    var body: [16 * 2 + 32 * 2 + 64 * 2 + 4 * 2]u8 = undefined;
++    for (&body, 0..) |*x, i| x.* = @truncate(i);
++    const json = "{\"w.trellis\":{\"dtype\":\"I16\",\"shape\":[2,4,2],\"data_offsets\":[0,32]}," ++
++        "\"w.suh\":{\"dtype\":\"F16\",\"shape\":[32],\"data_offsets\":[32,96]}," ++
++        "\"w.svh\":{\"dtype\":\"F16\",\"shape\":[64],\"data_offsets\":[96,224]}," ++
++        "\"g.bias\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[224,232]}}";
++    var file: std.ArrayList(u8) = .empty;
++    defer file.deinit(a);
++    var len: [8]u8 = undefined;
++    std.mem.writeInt(u64, &len, json.len, .little);
++    try file.appendSlice(a, &len);
++    try file.appendSlice(a, json);
++    try file.appendSlice(a, &body);
++    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = file.items });
++    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
++    defer a.free(dir);
++    var sh = try Shards.open(a, io, dir);
++    defer sh.close(io);
++    // a zero-width range is a legal empty read: zero tiles, zero bytes, not a bad size
++    try std.testing.expectEqual(@as(usize, 0), (try describe(&sh, "w|(0, 0)|None|tr")).bytes);
++    try std.testing.expectEqual(@as(usize, 0), (try describe(&sh, "w|None|(16, 16)|tr")).bytes);
++    // one tile wide: shape [2, 1, 2] i16; one tile deep: shape [1, 4, 2] i16
++    try std.testing.expectEqual(@as(usize, 8), (try describe(&sh, "w|(0, 16)|None|tr")).bytes);
++    try std.testing.expectEqual(@as(usize, 16), (try describe(&sh, "w|None|(0, 16)|tr")).bytes);
++    // the whole trellis: 2 * 4 * 2 i16
++    try std.testing.expectEqual(@as(usize, 32), (try describe(&sh, "w|None|None|tr")).bytes);
++}
+diff --git a/zig/src/families/dsv41/elf.zig b/zig/src/families/dsv41/elf.zig
+index ca74f20f6..477fa1388 100644
+--- a/zig/src/families/dsv41/elf.zig
++++ b/zig/src/families/dsv41/elf.zig
+@@ -41,7 +41,7 @@ pub const Symbols = struct {
+     pub fn next(s: *Symbols) ?[]const u8 {
+         while (s.sym +| s.entsize <= s.end and s.sym +| 24 <= s.bytes.len) {
+             const e = s.bytes[s.sym..];
+-            s.sym += s.entsize;
++            s.sym +|= s.entsize; // the walk saturates like the condition and place() above: a huge entry size cannot overflow the cursor
+             if (e[4] & 0xf != 2) continue; // STT_FUNC
+             const at = s.strtab +| std.mem.readInt(u32, e[0..4], .little);
+             if (at >= s.bytes.len) return null;
+@@ -92,3 +92,60 @@ test "a section header whose offset would wrap is refused" {
+     std.mem.writeInt(u16, bytes[0x3c..][0..2], 1, .little);
+     try std.testing.expect(Symbols.init(&bytes) == null);
+ }
++
++test "a section header that straddles the buffer's end is refused" {
++    var bytes: [128]u8 = @splat(0);
++    @memcpy(bytes[0..4], "\x7fELF");
++    bytes[4] = 2;
++    bytes[5] = 1;
++    std.mem.writeInt(u64, bytes[0x28..][0..8], 100, .little); // the one header starts at 100, but 64 bytes do not follow
++    std.mem.writeInt(u16, bytes[0x3a..][0..2], 64, .little);
++    std.mem.writeInt(u16, bytes[0x3c..][0..2], 1, .little);
++    try std.testing.expect(Symbols.init(&bytes) == null);
++}
++
++test "a symbol table whose extent would wrap is refused" {
++    var b: [512]u8 = @splat(0);
++    @memcpy(b[0..4], "\x7fELF");
++    b[4] = 2;
++    b[5] = 1;
++    std.mem.writeInt(u64, b[0x28..][0..8], 64, .little);
++    std.mem.writeInt(u16, b[0x3a..][0..2], 64, .little);
++    std.mem.writeInt(u16, b[0x3c..][0..2], 2, .little);
++    std.mem.writeInt(u32, b[64 + 4 ..][0..4], 3, .little); // section 1: STRTAB
++    std.mem.writeInt(u64, b[64 + 24 ..][0..8], 0, .little);
++    std.mem.writeInt(u32, b[128 + 4 ..][0..4], 2, .little); // section 2: SYMTAB linked to 1
++    std.mem.writeInt(u64, b[128 + 24 ..][0..8], 8, .little); // offset 8
++    std.mem.writeInt(u64, b[128 + 32 ..][0..8], std.math.maxInt(u64), .little); // size maxInt: 8 + maxInt overflows
++    std.mem.writeInt(u32, b[128 + 40 ..][0..4], 1, .little);
++    std.mem.writeInt(u64, b[128 + 56 ..][0..8], 24, .little);
++    try std.testing.expect(Symbols.init(&b) == null);
++}
++
++test "a symbol whose string offset would wrap ends the walk instead of reading past the buffer" {
++    var b: [512]u8 = @splat(0);
++    std.mem.writeInt(u32, b[8..][0..4], 100, .little); // the FUNC at 8 points into the string table at 100
++    b[8 + 4] = 0x12;
++    var s = Symbols{ .bytes = &b, .sym = 8, .end = 32, .entsize = 24, .strtab = std.math.maxInt(u64) - 10 };
++    try std.testing.expectEqual(@as(?[]const u8, null), s.next()); // 100 saturates the cursor, which is past the buffer
++}
++
++test "a symbol table with a wrapping entry size is refused by the walk, not the parser" {
++    var b: [512]u8 = @splat(0);
++    @memcpy(b[0..4], "\x7fELF");
++    b[4] = 2;
++    b[5] = 1;
++    std.mem.writeInt(u64, b[0x28..][0..8], 64, .little);
++    std.mem.writeInt(u16, b[0x3a..][0..2], 64, .little);
++    std.mem.writeInt(u16, b[0x3c..][0..2], 2, .little);
++    std.mem.writeInt(u32, b[64 + 4 ..][0..4], 3, .little); // section 1: STRTAB
++    std.mem.writeInt(u64, b[64 + 24 ..][0..8], 0, .little);
++    std.mem.writeInt(u32, b[128 + 4 ..][0..4], 2, .little); // section 2: SYMTAB linked to 1
++    std.mem.writeInt(u64, b[128 + 24 ..][0..8], 8, .little);
++    std.mem.writeInt(u64, b[128 + 32 ..][0..8], std.math.maxInt(u64) - 8, .little); // extent maxInt, exactly
++    std.mem.writeInt(u32, b[128 + 40 ..][0..4], 1, .little);
++    std.mem.writeInt(u64, b[128 + 56 ..][0..8], std.math.maxInt(u64), .little); // entry size maxInt: the walk must saturate
++    b[8 + 4] = 0x46; // not STT_FUNC, so the cursor advances past the entry
++    var s = Symbols.init(&b).?; // the parser accepts: the extent and the entry size both fit
++    try std.testing.expectEqual(@as(?[]const u8, null), s.next()); // the walk saturates and ends, it cannot overflow
++}
+diff --git a/zig/src/families/dsv41/picture.zig b/zig/src/families/dsv41/picture.zig
+index 4d1771675..5d39fe7f8 100644
+--- a/zig/src/families/dsv41/picture.zig
++++ b/zig/src/families/dsv41/picture.zig
+@@ -552,6 +552,15 @@ test "picture bf16 keeps every NaN a NaN (a wrapping + turned negative NaNs into
+     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(1.0));
+ }
+ 
++test "picture bf16: zero keeps its sign, denormals flush, the upper tie goes up, infinities pass through" {
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0000))));
++    try std.testing.expectEqual(@as(u16, 0x8000), bf16(@bitCast(@as(u32, 0x8000_0000)))); // -0 keeps its sign
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0001)))); // the smallest denormal rounds away
++    try std.testing.expectEqual(@as(u16, 0x3f82), bf16(@bitCast(@as(u32, 0x3f81_8000)))); // half, odd: up
++    try std.testing.expectEqual(@as(u16, 0x7f80), bf16(@bitCast(@as(u32, 0x7f7f_ffff)))); // the largest finite rounds up to +Inf
++    try std.testing.expectEqual(@as(u16, 0xff80), bf16(@bitCast(@as(u32, 0xff80_0000)))); // -Inf passes through
++}
++
+ /// The ViT's input of a padded image: n_vit_h * n_vit_w patches of [3][patch][patch] bf16, each value
+ /// (v / 255 - 0.5) / 0.5 in f32 (the reference's numpy / torch float32 steps).
+ pub fn patchify(a: Allocator, img: Rgb, p: usize) ![]u16 {
+diff --git a/zig/src/families/flashnext/pack.zig b/zig/src/families/flashnext/pack.zig
+index cd7f36cfb..b049f3f42 100644
+--- a/zig/src/families/flashnext/pack.zig
++++ b/zig/src/families/flashnext/pack.zig
+@@ -151,6 +151,15 @@ test "packing keeps every NaN a NaN, the negative ones the plain rounding turned
+     try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16(@bitCast(@as(f32, 1.0))));
+ }
+ 
++test "packing's bf16: zero keeps its sign, denormals flush, ties go to even, -Inf passes through" {
++    try std.testing.expectEqual(@as(u16, 0x0000), f32ToBf16(0x0000_0000));
++    try std.testing.expectEqual(@as(u16, 0x8000), f32ToBf16(0x8000_0000)); // -0 keeps its sign
++    try std.testing.expectEqual(@as(u16, 0x0000), f32ToBf16(0x0000_0001)); // the smallest denormal rounds away
++    try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16(0x3f80_8000)); // half, even: down
++    try std.testing.expectEqual(@as(u16, 0x3f82), f32ToBf16(0x3f81_8000)); // half, odd: up
++    try std.testing.expectEqual(@as(u16, 0xff80), f32ToBf16(0xff80_0000)); // -Inf passes through
++}
++
+ /// A centered norm scale is the f32 round trip of decode's 1 + w, after the loader's -1 only when gamma is stored.
+ pub fn centeredScale(gpa: std.mem.Allocator, ck: *ckpt.Checkpoint, path: []const u8, around_one: bool) ![]u8 {
+     const t = try ck.get(path);
+diff --git a/zig/src/families/glm/attn_check.zig b/zig/src/families/glm/attn_check.zig
+index fbaad77e5..dd33c8c5d 100644
+--- a/zig/src/families/glm/attn_check.zig
++++ b/zig/src/families/glm/attn_check.zig
+@@ -25,6 +25,15 @@ test "the check's bf16 keeps every NaN a NaN, the negative ones a plain + overfl
+     try std.testing.expectEqual(@as(u16, 0x3f80), bf16(1.0));
+ }
+ 
++test "the check's bf16: zero keeps its sign, denormals flush, ties go to even, -Inf passes through" {
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0000))));
++    try std.testing.expectEqual(@as(u16, 0x8000), bf16(@bitCast(@as(u32, 0x8000_0000)))); // -0 keeps its sign
++    try std.testing.expectEqual(@as(u16, 0x0000), bf16(@bitCast(@as(u32, 0x0000_0001)))); // the smallest denormal rounds away
++    try std.testing.expectEqual(@as(u16, 0x3f80), bf16(@bitCast(@as(u32, 0x3f80_8000)))); // half, even: down
++    try std.testing.expectEqual(@as(u16, 0x3f82), bf16(@bitCast(@as(u32, 0x3f81_8000)))); // half, odd: up
++    try std.testing.expectEqual(@as(u16, 0xff80), bf16(@bitCast(@as(u32, 0xff80_0000)))); // -Inf passes through
++}
++
+ fn f32of(h: u16) f32 {
+     return @bitCast(@as(u32, h) << 16);
+ }
+diff --git a/zig/src/server/dsml_hold_test.zig b/zig/src/server/dsml_hold_test.zig
+index 97358a493..828106162 100644
+--- a/zig/src/server/dsml_hold_test.zig
++++ b/zig/src/server/dsml_hold_test.zig
+@@ -608,7 +608,7 @@ test "a call in another form after the DSML block goes out when the reply ends,
+ }
+ 
+ /// How `bytesAsk` runs a reply: its rounds, thinking off, cut by max_tokens at its end, its end token, a stop string.
+-const Bytes = struct { pattern: []const usize = &.{5}, stream: bool = true, cut: bool = false, eos: bool = false, stop: ?[]const u8 = null };
++const Bytes = struct { pattern: []const usize = &.{5}, stream: bool = true, cut: bool = false, eos: bool = false, stop: ?[]const u8 = null, max: ?usize = null };
+ 
+ /// `answer` (no thinking) through the chat route with the tools above, as `o` says.
+ fn bytesAsk(a: Allocator, answer: []const u8, o: Bytes) !Seen {
+@@ -627,7 +627,7 @@ fn bytesAsk(a: Allocator, answer: []const u8, o: Bytes) !Seen {
+     defer srv.deinit();
+     const stop = if (o.stop) |st| try std.fmt.allocPrint(a, ",\"stop\":[{s}]", .{try json.quote(a, st, .{})}) else "";
+     const body = try std.fmt.allocPrint(a, "{{\"model\":\"test-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],\"stream\":{s},\"max_tokens\":{d}{s},\"tools\":{s}}}", .{
+-        if (o.stream) "true" else "false", if (o.cut) answer.len else 4096, stop, tools_json,
++        if (o.stream) "true" else "false", if (o.cut) answer.len else (o.max orelse 4096), stop, tools_json,
+     });
+     var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+     var seen: Seen = .{ .a = a };
+@@ -1594,3 +1594,92 @@ test "hold mode streams what 0065 as first built streams, event for event, on ev
+         return error.TestExpectedEqual;
+     }
+ }
++
++test "max_tokens ends the reply at a character boundary, and a cut tail drops instead of replacing" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // the budget lands exactly on "é": the last byte completes the character, the reply ends whole at the length
++    {
++        const seen = try bytesAsk(a, "a\u{e9}", .{ .pattern = &.{ 1 }, .max = 3 });
++        const r = try Read.of(a, &seen);
++        try std.testing.expectEqualStrings("a\u{e9}", r.content.items);
++        try std.testing.expectEqualStrings("length", r.finish.?);
++        for (seen.events.items) |e| try std.testing.expect(std.mem.indexOf(u8, e, "\u{fffd}") == null);
++        const whole = wholeMessage(&try bytesAsk(a, "a\u{e9}", .{ .pattern = &.{ 1 }, .max = 3, .stream = false }));
++        try std.testing.expectEqualStrings("a\u{e9}", whole.content);
++        try std.testing.expectEqualStrings("length", whole.finish);
++    }
++    // the budget lands inside "é": the reply ends on the last whole character, the cut tail is dropped, not replaced
++    {
++        const seen = try bytesAsk(a, "a\u{e9}", .{ .pattern = &.{ 1 }, .max = 2 });
++        const r = try Read.of(a, &seen);
++        try std.testing.expectEqualStrings("a", r.content.items);
++        try std.testing.expectEqualStrings("length", r.finish.?);
++        for (seen.events.items) |e| try std.testing.expect(std.mem.indexOf(u8, e, "\u{fffd}") == null);
++        const whole = wholeMessage(&try bytesAsk(a, "a\u{e9}", .{ .pattern = &.{ 1 }, .max = 2, .stream = false }));
++        try std.testing.expectEqualStrings("a", whole.content);
++    }
++}
++
++test "a stop string that ends the reply mid-character matches or drops, never replaces" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // the reply ends with the whole stop: it is cut before it and reported as the matched stop
++    {
++        const seen = try bytesAsk(a, "a\u{2192}", .{ .pattern = &.{ 1 }, .stop = "\u{2192}" });
++        const r = try Read.of(a, &seen);
++        try std.testing.expectEqualStrings("a", r.content.items);
++        try std.testing.expectEqualStrings("stop", r.finish.?);
++        for (seen.events.items) |e| try std.testing.expect(std.mem.indexOf(u8, e, "\u{fffd}") == null);
++        const last = (try json.parse(a, seen.events.items[seen.events.items.len - 1])).ok;
++        try std.testing.expectEqualStrings("\u{2192}", last.get("stop_sequence").?.string);
++    }
++    // the reply ends inside the stop's first character: nothing matches, the cut tail is dropped, no replacement
++    {
++        const seen = try bytesAsk(a, "a\xE2\x86", .{ .pattern = &.{ 1 }, .stop = "\u{2192}" });
++        const r = try Read.of(a, &seen);
++        try std.testing.expectEqualStrings("a", r.content.items);
++        try std.testing.expectEqualStrings("stop", r.finish.?);
++        for (seen.events.items) |e| try std.testing.expect(std.mem.indexOf(u8, e, "\u{fffd}") == null);
++        const last = (try json.parse(a, seen.events.items[seen.events.items.len - 1])).ok;
++        try std.testing.expect(last.get("stop_sequence") == null);
++    }
++}
++
++test "hold mode releases the block at the reply's end: prose first, then the role and the call" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const answer = try std.fmt.allocPrint(a, "Checking.{s}{s}{s}", .{ b_open, bInvoke("Bash", bParam("command", "ls -la")), b_close });
++    const seen = try bytesAsk(a, answer, .{ .pattern = &.{ 1 } });
++    const r = try Read.of(a, &seen);
++    const whole = wholeMessage(&try bytesAsk(a, answer, .{ .pattern = &.{ 1 }, .stream = false }));
++    // the prose streams while the reply runs; the block stays hidden until the end, then the call arrives whole
++    try std.testing.expectEqualStrings("Checking.", r.content.items);
++    try std.testing.expectEqualStrings(whole.content, r.content.items);
++    try std.testing.expectEqualStrings("tool_calls", r.finish.?); // the call ends the reply
++    try std.testing.expectEqual(@as(usize, 1), r.calls.items.len);
++    try std.testing.expectEqualStrings("Bash", r.calls.items[0].name);
++    try std.testing.expectEqual(@as(usize, 1), r.calls.items[0].pieces);
++    try std.testing.expectEqualStrings(whole.calls[0].get("function").?.get("arguments").?.string, r.calls.items[0].arguments.items);
++    // no content delta after any call delta: the hold releases the block only at the reply's end
++    var first_content: ?usize = null;
++    var first_call: ?usize = null;
++    var content_after_call = false;
++    for (seen.events.items, 0..) |e, i| {
++        const v = (try json.parse(a, e)).ok;
++        const cs = v.get("choices") orelse continue;
++        const d = cs.array[0].get("delta") orelse continue;
++        if (d.get("content") != null) {
++            if (first_content == null) first_content = i;
++            if (first_call != null) content_after_call = true;
++        }
++        if (d.get("tool_calls") != null and first_call == null) first_call = i;
++    }
++    try std.testing.expect(first_content != null);
++    try std.testing.expect(first_call != null);
++    try std.testing.expect(first_content.? < first_call.?);
++    try std.testing.expect(!content_after_call);
++}
+diff --git a/zig/src/server/dsml_stream_test.zig b/zig/src/server/dsml_stream_test.zig
+index 1f5924d10..66a5ed9ef 100644
+--- a/zig/src/server/dsml_stream_test.zig
++++ b/zig/src/server/dsml_stream_test.zig
+@@ -2292,3 +2292,202 @@ test "orphan DSML closers with tools: the warning on chat and Responses, and eve
+         };
+     };
+ }
++
++/// The content deltas a chat stream sent, in order (a role, ping, call or usage chunk carries none).
++fn contentDeltas(a: Allocator, seen: *const Seen) ![][]const u8 {
++    var out: std.ArrayList([]const u8) = .empty;
++    for (seen.events.items) |e| {
++        const v = (try json.parse(a, e)).ok;
++        const choices = v.get("choices") orelse continue;
++        if (choices.array.len == 0) continue;
++        const delta = choices.array[0].get("delta") orelse continue;
++        if (delta.strField("content")) |said| try out.append(a, said);
++    }
++    return out.items;
++}
++
++/// `answer` through the chat route without tools, as `o` says.
++fn plainRun(a: Allocator, answer: []const u8, o: Bytes) !Seen {
++    const ids = try a.alloc(u32, answer.len);
++    for (answer, ids) |b, *id| id.* = b;
++    var text: ByteText = .{ .eos = o.eos };
++    var backend: ScriptEngine = .{ .ids = ids, .pattern = o.pattern, .cut = o.cut };
++    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
++        .served_name = "test-model",
++        .model_ids = &.{"test-model"},
++        .enable_thinking = false,
++        .use_drafts = false,
++        .tool_stream = o.mode,
++    }, null);
++    defer srv.deinit();
++    const body = try std.fmt.allocPrint(a, "{{\"model\":\"test-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],\"stream\":{s},\"max_tokens\":{d}}}", .{
++        if (o.stream) "true" else "false", if (o.cut) answer.len else 4096,
++    });
++    var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++    var seen: Seen = .{ .a = a };
++    openai.run(srv, a, seen.out(), .{ .conn = &conn }, true, (try json.parse(a, body)).ok);
++    return seen;
++}
++
++test "a character split across rounds sends no delta, and a genuine U+FFFD streams" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // "aé" one byte at a time: the round ending inside the character sends nothing, the joined content is exact
++    {
++        var seen = try bytesAsk(a, "a\u{e9}", .{ .pattern = &.{ 1 } });
++        try std.testing.expect(seen.done);
++        const deltas = try contentDeltas(a, &seen);
++        try std.testing.expectEqual(@as(usize, 2), deltas.len); // "a", then "é" whole
++        var joined: std.ArrayList(u8) = .empty;
++        for (deltas) |d| {
++            try std.testing.expect(std.unicode.utf8ValidateSlice(d));
++            try joined.appendSlice(a, d);
++        }
++        try std.testing.expectEqualStrings("a\u{e9}", joined.items);
++        const wo = Bytes{ .pattern = &.{ 1 }, .stream = false };
++        try std.testing.expectEqualStrings(wholeMessage(&try bytesAsk(a, "a\u{e9}", wo)).content, joined.items);
++    }
++    // two characters, each split across rounds in a row: still exact, and never a replacement character
++    {
++        var seen = try bytesAsk(a, "x\u{1f600}y", .{ .pattern = &.{ 1 } });
++        const deltas = try contentDeltas(a, &seen);
++        try std.testing.expectEqual(@as(usize, 3), deltas.len); // "x", "😀", "y"
++        var joined: std.ArrayList(u8) = .empty;
++        for (deltas) |d| {
++            try std.testing.expect(std.unicode.utf8ValidateSlice(d));
++            try joined.appendSlice(a, d);
++        }
++        try std.testing.expectEqualStrings("x\u{1f600}y", joined.items);
++        try std.testing.expect(std.mem.indexOf(u8, joined.items, "\u{fffd}") == null);
++    }
++    // a genuine U+FFFD in the reply: held one round (the text ends with it), then streamed — never dropped
++    {
++        var seen = try bytesAsk(a, "a\u{fffd}b", .{ .pattern = &.{ 1 } });
++        const deltas = try contentDeltas(a, &seen);
++        try std.testing.expectEqual(@as(usize, 2), deltas.len); // "a", then "﻿b"
++        var joined: std.ArrayList(u8) = .empty;
++        for (deltas) |d| try joined.appendSlice(a, d);
++        try std.testing.expectEqualStrings("a\u{fffd}b", joined.items);
++        const wo = Bytes{ .pattern = &.{ 1 }, .stream = false };
++        try std.testing.expectEqualStrings(wholeMessage(&try bytesAsk(a, "a\u{fffd}b", wo)).content, joined.items);
++    }
++}
++
++test "an empty reply ends as a stop with no content and no calls" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    {
++        const seen = try bytesAsk(a, "", .{ .pattern = &.{ 1 } });
++        try std.testing.expect(seen.done);
++        // with tools: no role chunk and no content — the finish chunk alone, with an empty delta
++        try std.testing.expectEqual(@as(usize, 1), seen.events.items.len);
++        const v = (try json.parse(a, seen.events.items[0])).ok;
++        const choice = v.get("choices").?.array[0];
++        try std.testing.expectEqualStrings("stop", choice.strField("finish_reason").?);
++        try std.testing.expectEqual(@as(usize, 0), choice.get("delta").?.object.count());
++    }
++    {
++        const wo = Bytes{ .pattern = &.{ 1 }, .stream = false };
++        const whole = wholeMessage(&try bytesAsk(a, "", wo));
++        try std.testing.expectEqualStrings("", whole.content);
++        try std.testing.expectEqualStrings("stop", whole.finish);
++        try std.testing.expectEqual(@as(usize, 0), whole.calls.len);
++    }
++    {
++        // without tools: the role chunk first, then the finish
++        const seen = try plainRun(a, "", .{ .pattern = &.{ 1 } });
++        try std.testing.expect(seen.done);
++        try std.testing.expectEqual(@as(usize, 2), seen.events.items.len);
++        const first = (try json.parse(a, seen.events.items[0])).ok;
++        try std.testing.expectEqualStrings("assistant", first.get("choices").?.array[0].get("delta").?.strField("role").?);
++        const last = (try json.parse(a, seen.events.items[1])).ok;
++        try std.testing.expectEqualStrings("stop", last.get("choices").?.array[0].strField("finish_reason").?);
++    }
++}
++
++test "the SSE framing: the role chunk first, content deltas, the finish chunk, [DONE]" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var seen = try plainRun(a, "Hello", .{ .pattern = &.{ 1 } });
++    try std.testing.expect(seen.done);
++    // the first event is the role chunk: the role and nothing else
++    const first = (try json.parse(a, seen.events.items[0])).ok;
++    const first_choice = first.get("choices").?.array[0];
++    try std.testing.expectEqualStrings("assistant", first_choice.get("delta").?.strField("role").?);
++    try std.testing.expect(first_choice.get("delta").?.get("content") == null);
++    // the field is there from the first chunk, as JSON null until the finish chunk
++    try std.testing.expect(first_choice.get("finish_reason").? == .null);
++    // the content deltas follow, in order, and join to the reply
++    const deltas = try contentDeltas(a, &seen);
++    var joined: std.ArrayList(u8) = .empty;
++    for (deltas) |d| try joined.appendSlice(a, d);
++    try std.testing.expectEqualStrings("Hello", joined.items);
++    // the last event carries the finish reason and an empty delta, and nothing follows it
++    const last = (try json.parse(a, seen.events.items[seen.events.items.len - 1])).ok;
++    const last_choice = last.get("choices").?.array[0];
++    try std.testing.expectEqualStrings("stop", last_choice.strField("finish_reason").?);
++    try std.testing.expectEqual(@as(usize, 0), last_choice.get("delta").?.object.count());
++}
++
++test "a call with no arguments streams as an empty JSON object" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const answer = try std.fmt.allocPrint(a, "Running.{s}{s}{s}", .{ b_open, bInvoke("Bash", ""), b_close });
++    // whole: the parse gives the call an empty object
++    const wo = Bytes{ .pattern = &.{ 1 }, .stream = false };
++    const whole = wholeMessage(&try bytesAsk(a, answer, wo));
++    try std.testing.expectEqual(@as(usize, 1), whole.calls.len);
++    try std.testing.expectEqualStrings("Bash", whole.calls[0].get("function").?.strField("name").?);
++    const whole_args = whole.calls[0].get("function").?.strField("arguments").?;
++    try std.testing.expectEqual(@as(usize, 0), (try json.parse(a, whole_args)).ok.object.count());
++    // live: the header's empty arguments, then the object; the joined arguments are the whole reply's
++    {
++        const r = try Read.of(a, &try bytesAsk(a, answer, .{ .pattern = &.{ 1 } }));
++        try std.testing.expectEqual(@as(usize, 1), r.calls.items.len);
++        try std.testing.expectEqualStrings("Bash", r.calls.items[0].name);
++        try std.testing.expectEqualStrings(whole_args, r.calls.items[0].arguments.items);
++        try std.testing.expectEqualStrings("Running.", r.content.items);
++    }
++    // hold: the whole call at the reply's end, its arguments in one piece
++    {
++        const r = try Read.of(a, &try bytesAsk(a, answer, .{ .pattern = &.{ 1 }, .mode = .hold }));
++        try std.testing.expectEqual(@as(usize, 1), r.calls.items.len);
++        try std.testing.expectEqualStrings(whole_args, r.calls.items[0].arguments.items);
++        try std.testing.expectEqualStrings("Running.", r.content.items);
++    }
++}
++
++test "arguments split mid-string stream byte for byte" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const answer = try std.fmt.allocPrint(a, "Running.{s}{s}{s}", .{
++        b_open,
++        bInvoke("Bash", bParam("command", "echo caf\u{e9} \u{1f600}")),
++        b_close,
++    });
++    // whole: the value's multi-byte string is in the arguments
++    const wo = Bytes{ .pattern = &.{ 1 }, .stream = false };
++    const whole = wholeMessage(&try bytesAsk(a, answer, wo));
++    try std.testing.expectEqual(@as(usize, 1), whole.calls.len);
++    const whole_args = whole.calls[0].get("function").?.strField("arguments").?;
++    try std.testing.expect((try json.parse(a, whole_args)) == .ok);
++    try std.testing.expect(std.mem.indexOf(u8, whole_args, "caf\u{e9} \u{1f600}") != null);
++    // live, one byte per round: every piece valid UTF-8, the joined arguments the whole reply's
++    {
++        const r = try Read.of(a, &try bytesAsk(a, answer, .{ .pattern = &.{ 1 } }));
++        try std.testing.expectEqual(@as(usize, 1), r.calls.items.len);
++        try std.testing.expectEqualStrings(whole_args, r.calls.items[0].arguments.items);
++        try std.testing.expectEqualStrings("Running.", r.content.items);
++    }
++    // hold: the same call at the reply's end
++    {
++        const r = try Read.of(a, &try bytesAsk(a, answer, .{ .pattern = &.{ 1 }, .mode = .hold }));
++        try std.testing.expectEqual(@as(usize, 1), r.calls.items.len);
++        try std.testing.expectEqualStrings(whole_args, r.calls.items[0].arguments.items);
++    }
++}
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index ac0e0e15c..f4b2c9817 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -592,3 +592,161 @@ test "DeepSeek-V4.1's calls take their two newlines: text streams without them,
+     const t = try splitThinking(a, "plan\n\n" ++ block, true, think_markers);
+     try std.testing.expectEqualStrings("plan", t.reasoning);
+ }
++
++/// A byte seam decoding as the text seam's contract keeps it: bytes as tokens, a character cut short at the end as
++/// U+FFFD (the same decode the byte seams of the server's tests use).
++const ByteSeam = struct {
++    fn decode(_: *const ByteSeam, a: Allocator, ids: []const u32) Allocator.Error![]u8 {
++        const out = try a.alloc(u8, ids.len);
++        for (ids, out) |id, *b| b.* = @intCast(id);
++        var back: usize = 0;
++        while (back < @min(4, out.len)) {
++            back += 1;
++            const lead = out[out.len - back];
++            if (lead & 0xc0 == 0x80) continue;
++            const n = std.unicode.utf8ByteSequenceLength(lead) catch break;
++            if (n > back) return std.mem.concat(a, u8, &.{ out[0 .. out.len - back], "\u{fffd}" });
++            break;
++        }
++        return out;
++    }
++};
++
++test "Incremental holds a character split across rounds and commits it whole" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var seam: ByteSeam = .{};
++    var inc: Incremental = .{};
++    // "a" is a whole character: it streams at once
++    try std.testing.expectEqualStrings("a", try inc.extend(a, &seam, ByteSeam.decode, &.{0x61}));
++    try std.testing.expect(!inc.pending());
++    // "é" arrives split: the round ending mid-character commits nothing, and the next rounds wait
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{0xC3});
++    try std.testing.expect(inc.pending());
++    try std.testing.expectEqualStrings("a", inc.text.items);
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{}); // an empty round stays pending
++    try std.testing.expect(inc.pending());
++    // the completing byte arrives: the whole character goes out at once
++    try std.testing.expectEqualStrings("a\u{e9}", try inc.extend(a, &seam, ByteSeam.decode, &.{0xA9}));
++    try std.testing.expect(!inc.pending());
++}
++
++test "a genuine U+FFFD in the reply survives, one round late and never dropped" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var seam: ByteSeam = .{};
++    var inc: Incremental = .{};
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{0x61}); // "a"
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{0xEF}); // U+FFFD begins: held
++    try std.testing.expect(inc.pending());
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{0xBF});
++    try std.testing.expect(inc.pending());
++    _ = try inc.extend(a, &seam, ByteSeam.decode, &.{0xBD}); // U+FFFD whole: the text ends with it, still held
++    try std.testing.expect(inc.pending());
++    try std.testing.expectEqualStrings("a", inc.text.items);
++    // the next character arrives: U+FFFD goes out with it — the decoder's own replacement character is not a cut tail
++    try std.testing.expectEqualStrings("a\u{fffd}b", try inc.extend(a, &seam, ByteSeam.decode, &.{0x62}));
++    try std.testing.expect(!inc.pending());
++}
++
++test "splitThinking holds a partial think opener, a partial closer, and a call whose block has not closed" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const m = think_markers;
++    const block = "<\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"t\">\n</\u{ff5c}DSML\u{ff5c} invoke>\n</\u{ff5c}DSML\u{ff5c} calls>";
++    const open_only = "<\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"t\">\n</\u{ff5c}DSML\u{ff5c} invoke>\n";
++    // a reply writing its own think opener: nothing streams while the tag may still be written
++    try std.testing.expectEqualStrings("", (try splitThinking(a, "<thi", false, m)).reasoning);
++    // a partial closer waits for the next character to decide
++    var t = try splitThinking(a, "pl</thin", false, m);
++    try std.testing.expectEqualStrings("pl", t.reasoning);
++    try std.testing.expectEqualStrings("", t.answer);
++    t = try splitThinking(a, "pl</think", false, m);
++    try std.testing.expectEqualStrings("pl", t.reasoning);
++    try std.testing.expectEqualStrings("", t.answer);
++    // plain text with no closer yet is all reasoning
++    t = try splitThinking(a, "pl Hi", false, m);
++    try std.testing.expectEqualStrings("pl Hi", t.reasoning);
++    try std.testing.expectEqualStrings("", t.answer);
++    // the whole closer splits the reply: the reasoning before it, the answer after it
++    t = try splitThinking(a, "pl\x3C/think>\nHi", false, m);
++    try std.testing.expectEqualStrings("pl", t.reasoning);
++    try std.testing.expectEqualStrings("Hi", t.answer);
++    // a call written before the block closes: the reasoning ends at the opener, the answer waits
++    t = try splitThinking(a, "pl\n\n" ++ block, false, m);
++    try std.testing.expectEqualStrings("pl", t.reasoning);
++    try std.testing.expectEqualStrings("", t.answer);
++    // the reply ends with the call's block still open: all of it is reasoning
++    t = try splitThinking(a, "pl\n\n" ++ open_only, true, m);
++    try std.testing.expectEqualStrings("pl\n\n" ++ open_only, t.reasoning);
++    try std.testing.expectEqualStrings("", t.answer);
++    // the same block closed at the end: the call is the answer
++    t = try splitThinking(a, "pl\n\n" ++ block, true, m);
++    try std.testing.expectEqualStrings("pl", t.reasoning);
++    try std.testing.expectEqualStrings("\n\n" ++ block, t.answer);
++}
++
++test "hideIntoResume decides a block's end once and goes on from the next round's text" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const block = "<\u{ff5c}DSML\u{ff5c} calls>\n<\u{ff5c}DSML\u{ff5c} invoke name=\"t\">\n</\u{ff5c}DSML\u{ff5c} invoke>\n</\u{ff5c}DSML\u{ff5c} calls>";
++    const reply = "I will check.\n\n" ++ block;
++    var h: Hide = .{};
++    var out: std.ArrayList(u8) = .empty;
++    var sent: std.ArrayList(u8) = .empty;
++    // every prefix of the growing reply: the prose streams, no markup (not even a partial opener), only ever grows
++    for (1..reply.len + 1) |n| {
++        const shown = try hideIntoResume(a, &out, reply[0..n], &h);
++        try std.testing.expect(std.mem.startsWith(u8, "I will check.", shown) and std.mem.startsWith(u8, shown, sent.items));
++        try std.testing.expect(std.mem.indexOf(u8, shown, "<") == null);
++        sent.clearRetainingCapacity();
++        try sent.appendSlice(a, shown);
++    }
++    try std.testing.expectEqualStrings("I will check.", sent.items);
++    // the same buffer grows with text after the block: the decided end is read once, the round goes on from it
++    var buf: [256]u8 = undefined;
++    @memcpy(buf[0..reply.len], reply);
++    const after = " Done.";
++    @memcpy(buf[reply.len..][0..after.len], after);
++    const grown = buf[0 .. reply.len + after.len];
++    try std.testing.expectEqualStrings("I will check. Done.", try hideIntoResume(a, &out, grown, &h));
++    // a different buffer starts the resume state over
++    try std.testing.expectEqualStrings("fresh text", try hideIntoResume(a, &out, "fresh text", &h));
++}
++
++test "streamingVisible passes a partial channel opener and hides a whole one's markup" {
++    // no marker: the text streams as written
++    try std.testing.expectEqualStrings("plain text", streamingVisible("plain text"));
++    // a partial opener ("<|channel|" without its ">") is not the marker yet: it streams
++    try std.testing.expectEqualStrings("x<|channel|", streamingVisible("x<|channel|"));
++    // the whole marker: only the final channel's content streams
++    try std.testing.expectEqualStrings("Hi", streamingVisible("<|channel|>final<|message|>Hi"));
++    // an end marker cuts the content
++    try std.testing.expectEqualStrings("Hi", streamingVisible("<|channel|>final<|message|>Hi<|return|>"));
++    // the analysis channel is reasoning, not content
++    const h = parseHarmony("<|channel|>analysis<|message|>Plan<|channel|>final<|message|>Hi");
++    try std.testing.expectEqualStrings("Hi", h.content);
++    try std.testing.expectEqualStrings("Plan", h.reasoning.?);
++    // the analysis channel alone: no content yet
++    const only = parseHarmony("<|channel|>analysis<|message|>Plan");
++    try std.testing.expectEqualStrings("", only.content);
++    try std.testing.expectEqualStrings("Plan", only.reasoning.?);
++}
++
++test "Stops holds a multibyte stop's partial tail and cuts a whole one" {
++    const arrow = Stops{ .strings = &.{"\u{2192}"} }; // U+2192, three bytes
++    try std.testing.expectEqualStrings("a", arrow.visible("a\xE2\x86", true)); // a partial stop held back
++    try std.testing.expectEqualStrings("a", arrow.visible("a\u{2192}b", false)); // a whole stop cut
++    try std.testing.expectEqualStrings("a", arrow.visible("a\u{2192}b", true));
++    try std.testing.expectEqualStrings("ab", arrow.visible("ab", true)); // nothing of the stop present
++    try std.testing.expectEqualStrings("\u{2192}", arrow.matched("a\u{2192}b").?);
++    try std.testing.expect(arrow.matched("ab") == null);
++    try std.testing.expectEqual(@as(usize, 9), arrow.tail()); // the longest stop's characters plus 8
++    const emoji = Stops{ .strings = &.{"\u{1f600}"} }; // U+1F600, four bytes
++    try std.testing.expectEqualStrings("x", emoji.visible("x\xF0\x9F", true));
++    try std.testing.expectEqualStrings("x", emoji.visible("x\u{1f600}", false));
++}
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index 369bb0daa..5e8824ae8 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -621,3 +621,50 @@ test "a call keeps its qualified name: two namespaces' same bare name stay disti
+     try std.testing.expectEqualStrings("beta.run", function.get("name").?.string); // the offered spelling, namespace kept
+     try std.testing.expect(function.get("arguments") != null);
+ }
++
++test "an unoffered name is dropped from a one-call reply and passed through as written when calls are unlimited" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"alpha.run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"beta.run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}]")).ok.array;
++    const D = "\u{ff5c}DSML\u{ff5c}";
++    const answer = "<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"gamma.run\">\n<" ++ D ++ " parameter name=\"x\" string=\"false\">7</" ++ D ++ " parameter>\n</" ++ D ++ " invoke>\n</" ++ D ++ " calls>";
++    const limited = try parse(a, answer, tools, 1); // a one-call reply: only alpha.run and beta.run are offered, so the call is dropped
++    try std.testing.expectEqual(@as(?[]Value, null), limited.calls);
++    const unlimited = try parse(a, answer, tools, null); // unlimited calls: the call stands, with the name as the model wrote it
++    const calls = unlimited.calls orelse return error.NoCalls;
++    try std.testing.expectEqual(@as(usize, 1), calls.len);
++    const function = calls[0].object.get("function").?.object;
++    try std.testing.expectEqualStrings("gamma.run", function.get("name").?.string);
++    try std.testing.expect(function.get("arguments") != null);
++}
++
++test "a qualified name with a colon matches case-insensitively and is answered with the offered spelling" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"alpha:run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}]")).ok.array;
++    const D = "\u{ff5c}DSML\u{ff5c}";
++    const answer = "<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"ALPHA:RUN\">\n<" ++ D ++ " parameter name=\"x\" string=\"false\">7</" ++ D ++ " parameter>\n</" ++ D ++ " invoke>\n</" ++ D ++ " calls>";
++    const parsed = try parse(a, answer, tools, null);
++    const calls = parsed.calls orelse return error.NoCalls;
++    try std.testing.expectEqual(@as(usize, 1), calls.len);
++    const function = calls[0].object.get("function").?.object;
++    try std.testing.expectEqualStrings("alpha:run", function.get("name").?.string); // the colon separator qualifies too
++    try std.testing.expect(function.get("arguments") != null);
++}
++
++test "two offered names differing only in case answer with the last offered spelling" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"RUN\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}]")).ok.array;
++    const D = "\u{ff5c}DSML\u{ff5c}";
++    const answer = "<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"RuN\">\n<" ++ D ++ " parameter name=\"x\" string=\"false\">7</" ++ D ++ " parameter>\n</" ++ D ++ " invoke>\n</" ++ D ++ " calls>";
++    const parsed = try parse(a, answer, tools, null);
++    const calls = parsed.calls orelse return error.NoCalls;
++    try std.testing.expectEqual(@as(usize, 1), calls.len);
++    const function = calls[0].object.get("function").?.object;
++    try std.testing.expectEqualStrings("RUN", function.get("name").?.string); // the lowercased key collides: the last spelling wins
++    try std.testing.expect(function.get("arguments") != null);
++}
