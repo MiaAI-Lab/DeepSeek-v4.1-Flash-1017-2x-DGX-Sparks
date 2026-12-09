@@ -1,0 +1,137 @@
+# sizes: a reader's arithmetic cannot wrap, and the native CLI places no rank outside its world
+# (port audit of ashhart's TensorFold 65b07ad38, "sizes read from a file are checked before their
+# arithmetic can wrap", and laudney's a2cd0f583, "refuse a rank or world past the family before
+# admission"). Only one of 65b07ad38's nine readers exists here: core/tokenizer/model.zig. Its
+# vocabulary id was cast to u32, which accepted maxInt(u32) — an id whose dense table length is
+# past a u32 — so the id is now refused with the rest (InvalidTokenizer). 65b07ad38 did not touch
+# this fork's own loaders, so they were audited here. checkpoint.zig describe() multiplied a
+# slice's shape taken from a key's range (and, for a plain tensor, from the safetensors header)
+# without a bound: a wrap made the byte count small, passed read()'s length check and then copied
+# the whole tensor into the short slice; the product now refuses with BadSize. elf.zig read a
+# cubin's section header offsets, index, stride and symbol extents straight from the file: a wrap
+# moved a header inside the buffer or ended a symbol table early; place() now bounds base + index
+# * stride before use and next() uses saturating adds, both answering null as a bad ELF already
+# does. a2cd0f583 has no counterpart: this fork's native CLI refuses --tp and --rank outright
+# ("not served by the native engine yet"), and the world it does read, TF_TP_WORLD, is refused at
+# native.zig:214 (only 2 and 4) before anything loads or links, so a rank outside its world
+# cannot reach admission, let alone a NCCL hang.
+# tests: a vocabulary id of maxInt(u32) refuses (its module had no test root, so this adds one
+# filtered step); a key range whose product wraps refuses BadSize; a section header at maxInt-32
+# refuses; the existing slice test still passes.
+--- a/zig/src/core/tokenizer/model.zig
++++ b/zig/src/core/tokenizer/model.zig
+@@ -207,7 +207,8 @@
+                     else => return error.InvalidTokenizer,
+                 };
+                 const value = (try nextCount(scanner)) orelse return error.InvalidTokenizer;
+-                const at: u32 = std.math.cast(u32, value) orelse return error.InvalidTokenizer;
++                // a vocabulary id of maxInt(u32) has a dense table past a u32, so it is refused with the rest
++                const at: u32 = if (value < std.math.maxInt(u32)) @intCast(value) else return error.InvalidTokenizer;
+                 try vocab.put(token, at);
+                 try tokens.put(at, token);
+             }
+@@ -291,3 +292,14 @@
+     }
+     return model;
+ }
++
++test "a vocabulary id of maxInt(u32) is refused, so no dense table passes a u32" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var scanner = std.json.Scanner.initCompleteInput(a, "{\"type\":\"BPE\",\"vocab\":{\"a\":4294967295}}");
++    defer scanner.deinit();
++    var vocab: Vocab = .init(a);
++    var tokens: std.AutoHashMap(u32, []const u8) = .init(a);
++    try std.testing.expectError(error.InvalidTokenizer, load(a, a, &scanner, &vocab, &tokens));
++}
+--- a/zig/src/families/dsv41/checkpoint.zig
++++ b/zig/src/families/dsv41/checkpoint.zig
+@@ -141,7 +141,7 @@
+         } else if (k.cols) |c| out.shape[0] = c[1] - c[0];
+     }
+     var n: usize = out.dtype.size();
+-    for (out.shape[0..out.rank]) |d| n *= d;
++    for (out.shape[0..out.rank]) |d| n = std.math.mul(usize, n, d) catch return error.BadSize; // a key's range or a header's shape cannot wrap
+     out.bytes = n;
+     return out;
+ }
+@@ -261,6 +261,8 @@
+     var sh = try Shards.open(a, io, dir);
+     defer sh.close(io);
+     // output columns 32..64 of the trellis: tiles 2 and 3 of each K row (bytes 8..16 and 24..32)
++    // a key's range cannot wrap the slice's byte count: the product is refused before the multiply
++    try std.testing.expectError(error.BadSize, describe(&sh, "w|(0, 18446744073709551615)|(0, 18446744073709551615)|tr"));
+     var cols: [16]u8 = undefined;
+     try std.testing.expectEqual(@as(usize, 16), (try describe(&sh, "w|(32, 64)|None|tr")).bytes);
+     try read(&sh, "w|(32, 64)|None|tr", &cols);
+--- a/zig/src/families/dsv41/elf.zig
++++ b/zig/src/families/dsv41/elf.zig
+@@ -16,28 +16,34 @@
+         const shentsize = std.mem.readInt(u16, bytes[0x3a..][0..2], .little);
+         const shnum = std.mem.readInt(u16, bytes[0x3c..][0..2], .little);
+         for (0..shnum) |i| {
+-            const h = shoff + i * shentsize;
+-            if (h + 64 > bytes.len) return null;
++            const h = place(shoff, i, shentsize, bytes.len) orelse return null;
+             const typ = std.mem.readInt(u32, bytes[h + 4 ..][0..4], .little);
+             if (typ != 2) continue; // SHT_SYMTAB
+             const off = std.mem.readInt(u64, bytes[h + 24 ..][0..8], .little);
+             const size = std.mem.readInt(u64, bytes[h + 32 ..][0..8], .little);
+             const link = std.mem.readInt(u32, bytes[h + 40 ..][0..4], .little);
+             const ent = std.mem.readInt(u64, bytes[h + 56 ..][0..8], .little);
+-            const sh = shoff + link * shentsize;
+-            if (sh + 64 > bytes.len or ent == 0) return null;
+-            return .{ .bytes = bytes, .sym = off, .end = off + size, .entsize = ent, .strtab = std.mem.readInt(u64, bytes[sh + 24 ..][0..8], .little) };
++            const sh = place(shoff, link, shentsize, bytes.len) orelse return null;
++            if (ent == 0) return null;
++            return .{ .bytes = bytes, .sym = off, .end = std.math.add(u64, off, size) catch return null, .entsize = ent, .strtab = std.mem.readInt(u64, bytes[sh + 24 ..][0..8], .little) };
+         }
+         return null;
+     }
+ 
++    /// A section header's offset: the header's own base, index and stride cannot wrap, and 64 bytes must follow.
++    fn place(base: u64, index: u64, stride: u64, len: usize) ?usize {
++        const at = std.math.add(u64, base, std.math.mul(u64, index, stride) catch return null) catch return null;
++        if (at > len or len - @as(usize, @intCast(at)) < 64) return null;
++        return @intCast(at);
++    }
++
+     /// The next function symbol's name.
+     pub fn next(s: *Symbols) ?[]const u8 {
+-        while (s.sym + s.entsize <= s.end and s.sym + 24 <= s.bytes.len) {
++        while (s.sym +| s.entsize <= s.end and s.sym +| 24 <= s.bytes.len) {
+             const e = s.bytes[s.sym..];
+             s.sym += s.entsize;
+             if (e[4] & 0xf != 2) continue; // STT_FUNC
+-            const at = s.strtab + std.mem.readInt(u32, e[0..4], .little);
++            const at = s.strtab +| std.mem.readInt(u32, e[0..4], .little);
+             if (at >= s.bytes.len) return null;
+             const z = std.mem.indexOfScalarPos(u8, s.bytes, at, 0) orelse return null;
+             return s.bytes[at..z];
+@@ -75,3 +81,14 @@
+     try std.testing.expectEqualStrings("kern_a", s.next().?);
+     try std.testing.expectEqual(@as(?[]const u8, null), s.next());
+ }
++
++test "a section header whose offset would wrap is refused" {
++    var bytes: [128]u8 = @splat(0);
++    @memcpy(bytes[0..4], "\x7fELF");
++    bytes[4] = 2; // ELFCLASS64
++    bytes[5] = 1; // ELFDATA2LSB
++    std.mem.writeInt(u64, bytes[0x28..][0..8], std.math.maxInt(u64) - 32, .little);
++    std.mem.writeInt(u16, bytes[0x3a..][0..2], 64, .little);
++    std.mem.writeInt(u16, bytes[0x3c..][0..2], 1, .little);
++    try std.testing.expect(Symbols.init(&bytes) == null);
++}
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -254,6 +254,8 @@
+     vocab_test.addImport("grammar", mods.grammar);
+     vocab_test.addImport("tokenizer", mods.tokenizer);
+     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vocab_test })).step);
++    // a vocabulary id of maxInt(u32) is refused before its dense table can pass a u32
++    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.tokenizer, .filters = &.{"a vocabulary id of maxInt(u32)"} })).step);
+     // the streaming UTF-8 boundary tests (a fork port of seanlinmt's stream_utf8): the server graph plus the real tokenizer
+     const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .debug, .link_libc = true });
+     const server_mod = b.createModule(.{
