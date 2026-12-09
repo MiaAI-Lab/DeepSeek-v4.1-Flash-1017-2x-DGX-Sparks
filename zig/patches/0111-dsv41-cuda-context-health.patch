@@ -1,0 +1,468 @@
+# dsv41/cuda: sticky CUDA context fault detection + serving readiness gate (port of upstream
+# ashhart/TensorFold 4676af66a, "fix(cuda): report sticky context faults through serving
+# readiness", refs #1116 and #1216)
+#
+# A sticky CUDA context fault (illegal address etc.) poisons the retained context for the whole
+# process, but this tree's driver check() only mapped the result code at the call site: the fault
+# was logged once and the engine kept serving on a context that could no longer execute work,
+# silently returning garbage. Patch 0109 documented exactly such an incident after a kernel OOB.
+# This port mirrors upstream's semantics - detect the sticky fault against the retained context,
+# gate serving readiness on it - adapted to this tree's layout (no cuda_readiness.zig layer, no
+# copy_source.zig; the readiness record is reached through LaneHost's health source instead).
+#
+# New zig/src/cuda/context_health.zig: a bounded table of retained contexts and each one's first
+# sticky fault (CUDA codes 214, 700, 702, 709, 710, 714-719). The driver publishes every failed
+# result against the calling thread's current context before logging or caller cleanup (check()
+# now routes through the new result()); a sticky code returns error.CudaContextLost and a later
+# successful query cannot clear it. Context.init registers the context (retain) and Context.deinit
+# releases it - only the last owner drops the record, so an engine close/reopen still passes the
+# driver's load checks. Graph.instantiate names capture-policy refusal 800 as
+# error.GraphNotPermitted (recoverable: callers can execute the same body eagerly) instead of a
+# bare failure. Upstream's copy-source thread-local becomes this module's threadlocal current
+# context (setCurrent/current), set by Context.init and Context.makeCurrent.
+#
+# Readiness: api.LaneHost gains a health source (api.HealthSource, read from HTTP threads without
+# touching the GPU); native/cuda.zig wires it to the retained context's record. api.Status gains
+# `healthy` (default true); /health answers 503 with status "unavailable" while the engine is
+# unhealthy (keys on or off), and queue admission refuses with error.Closed - a faulted engine
+# takes no more requests. dsv41's pair_fatal lists error.CudaContextLost as restart-worthy
+# (no drain: the context is poisoned for the pair).
+#
+# No new env knobs. Host tests: upstream's two custody tests verbatim (context isolation, bounded
+# custody) in context_health.zig, plus a native status/admission refusal test driving a fake
+# driver table (native/cuda.zig); named steps test-cuda-context-health-host and
+# test-cuda-fault-admission-host in zig/build/cuda.zig. Upstream's
+# graph_instantiate_failure_test and knownName-800 test are skipped (this tree has no graph-cache
+# consumer to exercise them); upstream's launch.zig/copy_source hunks have no counterpart here.
+#
+# Credits: upstream ashhart/TensorFold commit 4676af66a (the fork's patch conventions and header
+# style per zig/patches/README.md and 0109/0110).
+#
+# Applies on top of the pin fbbc97132cd004237d9887b8d3185896efaedc5c + the 98-patch fork series
+# (snapshot commit "base: pin+98 patches", 8bc2384b0). Verified: zig build test -j2 green on this
+# tree (full suite exit 0, both named fault steps and the 378-test dsv41 binary re-run standalone
+# after one parallel-run flake); the three new tests pass by name.
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 7c5b7b077..7ceafe89f 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -227,6 +227,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     const mods = family(b, host, .debug, cuda, draft_ids);
+     const eng = engines(b, host, .debug, cuda, mods.lanes, mods.nemotron, mods.core);
+     for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
++    // the named fault steps of upstream ashhart/TensorFold 4676af66a's cuda_fault_host.zig: the sticky-context tests alone
++    b.step("test-cuda-context-health-host", "Sticky CUDA context faults and health custody without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"CUDA context health:"} })).step);
++    b.step("test-cuda-fault-admission-host", "Sticky context health reaches native status and refuses admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = eng.engines, .filters = &.{"CUDA context health:"} })).step);
+     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
+     cli.addImport("cuda", cuda);
+     cli.addImport("core", mods.core);
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index dba6fee12..a6d917c5c 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -359,6 +359,14 @@ pub const MemorySource = struct {
+     read: *const fn (ctx: ?*anyopaque, reset_peak: bool) ?Memory,
+ };
+ 
++/// A backend's health record for sticky device faults (a CUDA context fault poisons the retained context until the
++/// process restarts); read from HTTP threads and the engine thread, so it must not touch the GPU. False refuses
++/// queue admission and answers /health 503.
++pub const HealthSource = struct {
++    ctx: *anyopaque,
++    read: *const fn (ctx: *anyopaque) bool,
++};
++
+ /// A request's place in the engine, as GET /lanes reports it. `waiting` covers the queue and parked restores;
+ /// `prefill` a prompt pass; `decode` a reply being generated; `finished` a request that ended (only in `recent`).
+ pub const Phase = enum { waiting, prefill, decode, finished };
+@@ -425,6 +433,9 @@ pub const StreamDetail = struct {
+ };
+ 
+ pub const Status = struct {
++    /// Whether the engine can still serve. A sticky CUDA context fault (illegal address etc.) makes it false until
++    /// the process restarts; /health then answers 503 "unavailable". True unless a health source says otherwise.
++    healthy: bool = true,
+     /// Requests in prefill or decode, and those waiting for a lane.
+     running: u32 = 0,
+     waiting: u32 = 0,
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 3cc8443fa..720095043 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -66,6 +66,7 @@ pub const LaneHost = struct {
+     cache: ?*pc.Store = null, // kept prompt states (engine thread only); the backend restores and saves them
+     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
+     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
++    health: ?api.HealthSource = null, // the backend's sticky-fault health (a CUDA context fault); false refuses admission and /health
+     // the request at the queue's front waits for room in the backend's pool (its prompt pass refused ContextFull while
+     // other streams ran): admitted again once fewer than this many streams are active, or at full_retry (a backend
+     // may refuse for a while to keep its kept states, waiting for one stream, and then place it)
+@@ -509,7 +510,7 @@ pub const LaneHost = struct {
+         // 11-09, each one a whole-engine restart.
+         const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+         job.* = .{ .host = h, .id = id, .request = request, .sink = sink, .slot = h.freeSlot(), .arrived = now, .phase = .waiting, .phase_at = now };
+-        if (h.closing or h.isBroken()) { // (a broken pair admits nothing more: the process restarts)
++        if (h.closing or h.isBroken() or (if (h.health) |source| !source.read(source.ctx) else false)) { // (a broken pair admits nothing more: the process restarts; a sticky CUDA context fault refuses admission too)
+             h.gpa.destroy(job);
+             return error.Closed;
+         }
+@@ -676,6 +677,7 @@ pub const LaneHost = struct {
+             .kept_groups_n = h.kept_tele_n,
+             .decode_round_tokens = h.round_tokens,
+             .decode_round_ns = h.round_ns,
++            .healthy = (if (h.health) |source| source.read(source.ctx) else true), // (a sticky fault: /health answers 503 until the process restarts)
+             .pair = h.pairStatus(now),
+         };
+     }
+diff --git a/zig/src/cuda/context.zig b/zig/src/cuda/context.zig
+index c9e15ab66..7083f1a7d 100644
+--- a/zig/src/cuda/context.zig
++++ b/zig/src/cuda/context.zig
+@@ -17,6 +17,8 @@ pub const Context = struct {
+         try d.check(d.api.cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+         errdefer _ = d.api.cuDevicePrimaryCtxRelease_v2(dev);
+         try d.check(d.api.cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
++        try @import("context_health.zig").retain(d, ctx); // (a sticky fault is kept against this context until the last owner releases it)
++        @import("context_health.zig").setCurrent(ctx);
+         return .{ .d = d, .device = dev, .handle = ctx };
+     }
+ 
+@@ -24,12 +26,19 @@ pub const Context = struct {
+     pub fn deinit(self: *Context) void {
+         _ = self.d.api.cuCtxSynchronize();
+         _ = self.d.api.cuDevicePrimaryCtxRelease_v2(self.device);
++        @import("context_health.zig").release(self.d, self.handle);
+         self.* = undefined;
+     }
+ 
+     /// Makes the context current on another thread before it calls the driver.
+     pub fn makeCurrent(self: *const Context) Error!void {
+         try self.d.check(self.d.api.cuCtxSetCurrent(self.handle), "cuCtxSetCurrent");
++        @import("context_health.zig").setCurrent(self.handle);
++    }
++
++    /// Readiness can be read from HTTP threads without making the context current.
++    pub fn healthy(self: *const Context) bool {
++        return @import("context_health.zig").healthy(self.d, self.handle);
+     }
+ 
+     pub fn synchronize(self: *const Context) Error!void {
+diff --git a/zig/src/cuda/context_health.zig b/zig/src/cuda/context_health.zig
+new file mode 100644
+index 000000000..022abcf94
+--- /dev/null
++++ b/zig/src/cuda/context_health.zig
+@@ -0,0 +1,109 @@
++//! Sticky device faults belong to the retained CUDA context, shared across its streams and host threads.
++const std = @import("std");
++const abi = @import("abi.zig");
++const Driver = @import("driver.zig").Driver;
++
++const Entry = struct { driver: usize = 0, context: abi.Context = null, refs: usize = 0, fault: abi.Result = 0 };
++var entries: [64]Entry = @splat(.{});
++var mutex: std.atomic.Mutex = .unlocked;
++
++/// The context the calling thread last made current: a driver result is observed against it, so an asynchronous
++/// fault lands on the context that ran the work. (Upstream reads this from copy_source.zig; this tree keeps it here.)
++threadlocal var current_ctx: abi.Context = null;
++
++pub fn setCurrent(context: abi.Context) void {
++    current_ctx = context;
++}
++
++pub fn current() abi.Context {
++    return current_ctx;
++}
++
++/// CUDA reports these asynchronous execution faults as requiring context destruction before further work.
++pub fn sticky(code: abi.Result) bool {
++    return switch (code) {
++        214, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719 => true,
++        else => false,
++    };
++}
++
++/// Register before the context escapes; a second retain cannot clear an existing fault.
++pub fn retain(d: *const Driver, context: abi.Context) !void {
++    while (!mutex.tryLock()) std.Thread.yield() catch {};
++    defer mutex.unlock();
++    for (&entries) |*e| if (e.refs > 0 and e.driver == @intFromPtr(d) and e.context == context) {
++        e.refs += 1;
++        return;
++    };
++    for (&entries) |*e| if (e.refs == 0) {
++        e.* = .{ .driver = @intFromPtr(d), .context = context, .refs = 1 };
++        return;
++    };
++    return error.OutOfMemory;
++}
++
++/// Only the last owner removes a context; an engine close/reopen must still pass the driver's load checks.
++pub fn release(d: *const Driver, context: abi.Context) void {
++    while (!mutex.tryLock()) std.Thread.yield() catch {};
++    defer mutex.unlock();
++    for (&entries) |*e| if (e.refs > 0 and e.driver == @intFromPtr(d) and e.context == context) {
++        e.refs -= 1;
++        if (e.refs == 0) e.* = .{};
++        return;
++    };
++}
++
++pub fn observe(d: *const Driver, context: abi.Context, code: abi.Result) void {
++    if (!sticky(code)) return;
++    while (!mutex.tryLock()) std.Thread.yield() catch {};
++    defer mutex.unlock();
++    for (&entries) |*e| if (e.refs > 0 and e.driver == @intFromPtr(d) and e.context == context) {
++        if (e.fault == 0) e.fault = code;
++        return;
++    };
++}
++
++/// Host-only readiness: no context binding, driver call or GPU wait on the HTTP thread.
++pub fn healthy(d: *const Driver, context: abi.Context) bool {
++    while (!mutex.tryLock()) std.Thread.yield() catch {};
++    defer mutex.unlock();
++    for (entries) |e| if (e.refs > 0 and e.driver == @intFromPtr(d) and e.context == context) return e.fault == 0;
++    return true;
++}
++
++test "CUDA context health: sticky faults survive success and another retain; other contexts and 800 stay healthy" {
++    var d: Driver = undefined;
++    const first: abi.Context = @ptrFromInt(0x3251);
++    const other: abi.Context = @ptrFromInt(0x3252);
++    try retain(&d, first);
++    defer release(&d, first);
++    try retain(&d, other);
++    defer release(&d, other);
++    const old = current();
++    defer setCurrent(old);
++    setCurrent(first);
++    try std.testing.expectError(error.CudaFailed, d.result(800));
++    try std.testing.expect(healthy(&d, first));
++    try std.testing.expectError(error.OutOfDeviceMemory, d.result(2));
++    try std.testing.expect(healthy(&d, first));
++    try std.testing.expectError(error.CudaContextLost, d.result(700));
++    try d.result(0);
++    try retain(&d, first);
++    try std.testing.expect(!healthy(&d, first));
++    release(&d, first);
++    try std.testing.expect(!healthy(&d, first));
++    try std.testing.expect(healthy(&d, other));
++    for ([_]abi.Result{ 214, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719 }) |code| try std.testing.expect(sticky(code));
++    for ([_]abi.Result{ 0, 1, 2, 600, 701, 800, 801 }) |code| try std.testing.expect(!sticky(code));
++}
++
++test "CUDA context health: exhausted custody refuses another context before it can escape" {
++    var d: Driver = undefined;
++    var held: usize = 0;
++    defer for (0..held) |i| release(&d, @ptrFromInt(0x10000 + i));
++    for (0..64) |i| {
++        try retain(&d, @ptrFromInt(0x10000 + i));
++        held += 1;
++    }
++    try std.testing.expectError(error.OutOfMemory, retain(&d, @ptrFromInt(0x20000)));
++}
+\ No newline at end of file
+diff --git a/zig/src/cuda/driver.zig b/zig/src/cuda/driver.zig
+index 79bc6ec81..2d9869dd4 100644
+--- a/zig/src/cuda/driver.zig
++++ b/zig/src/cuda/driver.zig
+@@ -3,7 +3,7 @@
+ const std = @import("std");
+ const abi = @import("abi.zig");
+ 
+-pub const Error = error{ DriverUnavailable, MissingSymbol, CudaFailed, OutOfDeviceMemory, NotReady, NotFound, Invalid };
++pub const Error = error{ DriverUnavailable, MissingSymbol, CudaFailed, OutOfDeviceMemory, NotReady, NotFound, Invalid, CudaContextLost, GraphNotPermitted, OutOfMemory };
+ 
+ pub const Driver = struct {
+     lib: std.DynLib,
+@@ -52,7 +52,20 @@ pub const Driver = struct {
+     pub fn check(self: *const Driver, res: abi.Result, what: []const u8) Error!void {
+         if (res == abi.success) return;
+         if (res == abi.error_not_ready) return error.NotReady;
++        _ = self.result(res) catch {}; // publish a sticky fault before logging or caller cleanup
+         std.log.err("{s}: {s} ({d}) {s}", .{ what, self.errorName(res), res, self.errorText(res) });
++        return errorOf(res);
++    }
++
++    /// Classifies a driver result and publishes sticky execution faults for the calling thread's context.
++    pub fn result(self: *const Driver, res: abi.Result) Error!void {
++        if (res == abi.success) return;
++        @import("context_health.zig").observe(self, @import("context_health.zig").current(), res);
++        return errorOf(res);
++    }
++
++    fn errorOf(res: abi.Result) Error {
++        if (@import("context_health.zig").sticky(res)) return error.CudaContextLost; // (a sticky fault belongs to the context, not the call: readiness gates on it)
+         return switch (res) {
+             2 => error.OutOfDeviceMemory,
+             abi.error_not_found => error.NotFound,
+diff --git a/zig/src/cuda/graph.zig b/zig/src/cuda/graph.zig
+index a5ad3e1bd..8972c0496 100644
+--- a/zig/src/cuda/graph.zig
++++ b/zig/src/cuda/graph.zig
+@@ -95,7 +95,10 @@ pub const Graph = struct {
+ 
+     pub fn instantiate(self: Graph) Error!Exec {
+         var e: abi.GraphExec = null;
+-        try self.d.check(self.d.api.cuGraphInstantiateWithFlags(&e, self.handle, 0), "cuGraphInstantiateWithFlags");
++        const res = self.d.api.cuGraphInstantiateWithFlags(&e, self.handle, 0);
++        // A capture-policy refusal is recoverable: callers can execute the same body eagerly.
++        if (res == 800) return error.GraphNotPermitted;
++        try self.d.check(res, "cuGraphInstantiateWithFlags");
+         return .{ .d = self.d, .handle = e };
+     }
+ };
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index dc1cf521b..56573695e 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -4,6 +4,7 @@ pub const abi = @import("abi.zig");
+ pub const Driver = @import("driver.zig").Driver;
+ pub const Error = @import("driver.zig").Error;
+ pub const Context = @import("context.zig").Context;
++pub const context_health = @import("context_health.zig");
+ pub const DeviceBuffer = @import("memory.zig").DeviceBuffer;
+ pub const HostBuffer = @import("memory.zig").HostBuffer;
+ pub const usage = @import("memory.zig").usage;
+@@ -26,6 +27,7 @@ pub const segments = @import("segments.zig");
+ 
+ test {
+     _ = @import("memory.zig");
++    _ = context_health;
+     _ = launch;
+     _ = abi;
+     _ = aot;
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index ea30d72e9..b194980eb 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -343,7 +343,8 @@ pub fn pairMode(env: *const fn ([:0]const u8) ?[]const u8) !PairMode {
+ /// a follower's StaleExtent/ShardDiverged reach rank 0 as its link going down; an aborted communicator; an RDMA ring
+ /// that saw a dead peer or was aborted, RingFailed; a decode round's ring order or row lists broken,
+ /// round.pair_ending: a sized send may be in flight with no receive, the peer spinning in its collect). None of them
+-/// drains: the next round's collective would wait on the peer.
++/// drains: the next round's collective would wait on the peer. A sticky CUDA context fault (error.CudaContextLost:
++/// an illegal address etc. poisoned the retained context) joins the list: no round can run on it, and the pair restarts.
+ pub const pair_fatal = [_]api.LaneHost.Fatal{
+     .{ .err = error.PairBroken, .drain = false },
+     .{ .err = error.TransferTimeout, .drain = false },
+@@ -356,6 +357,7 @@ pub const pair_fatal = [_]api.LaneHost.Fatal{
+     .{ .err = error.ShardRingOrder, .drain = false },
+     .{ .err = error.BadRingRows, .drain = false },
+     .{ .err = error.EngramRankFault, .drain = false },
++    .{ .err = error.CudaContextLost, .drain = false }, // (a sticky context fault poisons the pair's context: restart)
+ };
+ 
+ /// Loaded.pair: the hooks the server wires to its lane host (native/cuda.zig).
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 7db6ba7c8..ba247766e 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -138,6 +138,14 @@ fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
+     return .{ .active = u.device, .cache = 0, .peak = u.peak };
+ }
+ 
++/// Sticky CUDA context faults gate readiness from HTTP threads: the retained context's health record, no driver
++/// call and no context binding there (upstream ashhart/TensorFold 4676af66a).
++fn contextHealthy(ctx: *anyopaque) bool {
++    const h: *Host = @ptrCast(@alignCast(ctx));
++    if (h.gpu) |gpu| return gpu.ctx.healthy();
++    return true;
++}
++
+ /// A lone driver returns false at completion or true when yield hands it to the lane core.
+ const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool) anyerror!bool;
+ 
+@@ -215,6 +223,7 @@ const Host = struct {
+         h.core.cut_in = envInt("TF_FILL_CUT_IN") orelse 0;
+         h.host = api.LaneHost.init(h.gpa, io, &h.core, info);
+         h.host.memory = if (h.gpu != null) .{ .read = readMemory } else null;
++        h.host.health = if (h.gpu != null) .{ .ctx = h, .read = contextHealthy } else null; // (a sticky fault: status false, admission closed)
+         h.host.explain = explain;
+         if (h.cache) |*store| h.host.cache = store;
+         if (h.cache != null) if (h.ahead_grid) |g| {
+@@ -646,3 +655,60 @@ test "a cancel during a long prompt stops it, and the next request's reply is un
+     }
+     try std.testing.expectEqual(@as(usize, 40), restored.tokens.items.len);
+ }
++
++test "CUDA context health: sticky driver failure reaches native status and refuses admission" {
++    const a = std.testing.allocator;
++    const Fake = struct {
++        fn device(out: *cuda.abi.Device, _: c_int) callconv(.c) cuda.abi.Result {
++            out.* = 0;
++            return 0;
++        }
++        fn retain(out: *cuda.abi.Context, _: cuda.abi.Device) callconv(.c) cuda.abi.Result {
++            out.* = @ptrFromInt(0x3254);
++            return 0;
++        }
++        fn current(_: cuda.abi.Context) callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++        fn release(_: cuda.abi.Device) callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++        fn sync() callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++        fn event(_: *anyopaque, _: api.Id, _: *const api.Event) void {
++            @panic("faulted CUDA must refuse queue admission");
++        }
++    };
++    var gpu: Gpu = undefined;
++    gpu.driver.api.cuDeviceGet = Fake.device;
++    gpu.driver.api.cuDevicePrimaryCtxRetain = Fake.retain;
++    gpu.driver.api.cuCtxSetCurrent = Fake.current;
++    gpu.driver.api.cuDevicePrimaryCtxRelease_v2 = Fake.release;
++    gpu.driver.api.cuCtxSynchronize = Fake.sync;
++    const previous = cuda.context_health.current();
++    defer cuda.context_health.setCurrent(previous);
++    gpu.ctx = try cuda.Context.init(&gpu.driver, 0);
++    defer gpu.ctx.deinit();
++    var backend: lanes.fake.Fake = .{ .gpa = a };
++    defer backend.deinit();
++    var dummy: u8 = 0;
++    var h: Host = .{ .gpa = a, .gpu = &gpu, .family = &dummy, .release = undefined, .inner = backend.backend(), .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
++    try h.serve(std.testing.io, .{}, 2, .{ .lanes = 1 }, null);
++    defer {
++        h.host.stop();
++        h.core.deinit();
++        h.cfg.deinit(a);
++    }
++    const engine = h.host.engine();
++    var status: api.Status = .{};
++    engine.status(&status, &.{});
++    try std.testing.expect(status.healthy);
++    try std.testing.expectError(error.CudaContextLost, gpu.driver.result(700));
++    try gpu.driver.result(0); // a later successful query cannot repair the context
++    engine.status(&status, &.{});
++    try std.testing.expect(!status.healthy);
++    const request: api.Request = .{ .prompt = &.{1}, .max_tokens = 1 };
++    try std.testing.expectError(error.Closed, engine.submit(1, &request, .{ .ctx = &dummy, .event = Fake.event }));
++    try std.testing.expectEqual(@as(usize, 0), h.host.queued.items.len);
++}
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 00d3ea458..45e2c502c 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -11,14 +11,16 @@ const Allocator = std.mem.Allocator;
+ 
+ /// With keys on, health names nothing about the model. A rank pair whose round is past its stall bound, or that
+ /// broke, answers 503 with status "stalled" or "broken" (only a backend with a broken-pair policy reports one).
++/// A sticky CUDA context fault makes the engine unhealthy: /health answers 503 with status "unavailable" until
++/// the process restarts.
+ pub fn health(srv: *Server, conn: *Conn, a: Allocator) !void {
+     var status: api.Status = .{};
+     srv.engine.status(&status, &.{});
+-    const word = if (status.pair) |p| p.health() else "ok";
++    const word = if (!status.healthy) "unavailable" else if (status.pair) |p| p.health() else "ok";
+     const code: u16 = if (std.mem.eql(u8, word, "ok")) 200 else 503;
+     if (srv.keys) |k| if (k.enabled()) {
+         if (code == 200) return conn.sendJson(200, "{\"status\": \"ok\"}");
+-        return conn.sendJson(code, if (std.mem.eql(u8, word, "broken")) "{\"status\": \"broken\"}" else "{\"status\": \"stalled\"}");
++        return conn.sendJson(code, if (std.mem.eql(u8, word, "broken")) "{\"status\": \"broken\"}" else if (std.mem.eql(u8, word, "stalled")) "{\"status\": \"stalled\"}" else "{\"status\": \"unavailable\"}");
+     };
+     const o = try json.newObject(a);
+     try o.put(a, "status", .{ .string = word });
