@@ -1,0 +1,379 @@
+From ec130a4c024e83c35c57efbcb59facb5c5ab1067 Mon Sep 17 00:00:00 2001
+From: Teppei.F <37261985+T3pp31@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:21:02 +0900
+Subject: [PATCH] 0069: reuse KV-shard fetches across shared kv/index layers
+
+---
+ zig/src/families/dsv41/prompt.zig |  70 +++++++++++++++--
+ zig/src/families/dsv41/round.zig  | 124 +++++++++++++++++++++---------
+ 2 files changed, 150 insertions(+), 44 deletions(-)
+
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index d77e94b..e0d5af5 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -827,8 +827,21 @@ pub const Caches = struct {
+ };
+ 
+ /// What one forward carries from layer to layer (model.py _forward_k's `shared`): the latest kv-source layer, and the
+-/// latest indexer's selection (in the chunk's cidx, kk a row).
+-pub const Shared = struct { kv_layer: ?usize = null, kk: ?usize = null, pool: bool = false };
++/// latest indexer's selection (in the chunk's cidx, kk a row), plus KV-shard prompt fetch cache validity.
++pub const SfKind = enum(u8) { none, contiguous, union_whole };
++pub const Shared = struct {
++    kv_layer: ?usize = null,
++    kk: ?usize = null,
++    pool: bool = false,
++    idx_layer: ?usize = null,
++    sf_kind: SfKind = .none,
++    sf_src: usize = 0,
++    sf_idx_layer: usize = 0,
++    sf_end: usize = 0,
++    sf_n: usize = 0,
++    sf_kk: usize = 0,
++    sf_one_split: bool = false,
++};
+ 
+ /// The chunk's rows: token ids at positions start .., their streams h [n, hc, D] (every stream the token's embedding
+ /// row) and pre [n, hc] = (1, 0, 0, 0): embed_init, the bytes of forward()'s embedding rows expanded over the streams.
+@@ -972,10 +985,12 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+     var n_idx: usize = 0;
+     var padded = false;
+     var n_comp_end: usize = 0;
++    var kv_src: usize = 0;
+     if (lay.ratio != 0) {
+         const r: usize = lay.ratio;
+         if (lay.comp_wkv != null and !kv_done) try kvSourceUpdate(e, ch, cs, sh, li);
+         const src = sh.kv_layer orelse return error.NoKvSource;
++        kv_src = src;
+         n_comp_end = (start + n) / r;
+         // vis = (pos + 1) // ratio: the compressed entries row i may see (host-made: the same integers)
+         var vis_host: [4096]i64 = undefined;
+@@ -1015,7 +1030,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+         .one_split = one_split,
+     };
+     // TF_DS_KV_SHARD: the extent's compressed rows are on its owner only: the picked ones fetched to the other rank
+-    if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
++    if (cs.own != null and n_idx > 0) try shardAttend(e, ch, cs, sh, kv_src, attn, n_comp_end) else try tri_attn.sparseAttn(e.t, attn);
+     try tri_norm.ropeHeads(e.t, ch.o, rope.cos, rope.sin, ch.pos, rd, true, n, hl, hd);
+     // ring[pos[-keep:] % R] = kv[-keep:] (ring mode wrote them before the attention)
+     const keep: usize = if (ring_mode) 0 else @min(n, ring_rows);
+@@ -1067,7 +1082,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+ /// Needs GPU validation of the blocked launches against the whole-chunk one (docs/port/shard-attn.md).
+ /// Borrowed twins (the other part's free rows hold a copy of the filling prompt's latents, all or none, released
+ /// before the first round: Caches.twinned) skip this fetch entirely: their view is replicated, own null.
+-fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, a: tri_attn.Attn, n_comp_end: usize) !void {
++fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, kv_src: usize, a: tri_attn.Attn, n_comp_end: usize) !void {
+     const kv = e.kv orelse return error.NoKvShard;
+     const own = cs.own.?;
+     const c = e.c;
+@@ -1079,10 +1094,20 @@ fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, a: tri_attn.Attn
+     const peer = kv.sh.peer();
+     const CSpan = @import("comm.zig").Span;
+     const sf: tri_attn.Comp = .{ .fp4 = .{ .codes = ch.sf_codes, .scales = ch.sf_scales } };
+-    kv.stats.prompt_fetches += 1;
+-    kv.stats.prompt_picks += n * kk;
+     switch (shard.promptFetch(n_comp_end, n, kk, ch.sf_rows)) {
+         .contiguous => {
++            if (sh.sf_kind == .contiguous and sh.sf_src == kv_src and sh.sf_end == n_comp_end) {
++                if (own) {
++                    try tri_attn.sparseAttn(e.t, a);
++                } else {
++                    var b = a;
++                    b.comp = sf;
++                    try tri_attn.sparseAttn(e.t, b);
++                }
++                return;
++            }
++            kv.stats.prompt_fetches += 1;
++            kv.stats.prompt_picks += n * kk;
+             if (own) {
+                 const spans = [_]CSpan{ .{ .ptr = a.comp.fp4.codes, .bytes = n_comp_end * cb }, .{ .ptr = a.comp.fp4.scales, .bytes = n_comp_end * sb } };
+                 try e.comm.sendSpans(&spans, peer, e.s);
+@@ -1096,11 +1121,29 @@ fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, a: tri_attn.Attn
+             }
+             kv.stats.prompt_rows += n_comp_end;
+             kv.stats.prompt_bytes += n_comp_end * (cb + sb);
++            sh.sf_kind = .contiguous;
++            sh.sf_src = kv_src;
++            sh.sf_end = n_comp_end;
+         },
+         .@"union" => {
+             // (a.idx's row stride: padded to whole 16-column tiles exactly when attention() padded it)
+             const final = n > tri.decode_rows or a.one_split;
+             const kos = if (final) (kk + 15) / 16 * 16 else kk;
++            const il = sh.idx_layer orelse return error.NoIndexerSelection;
++            if (sh.sf_kind == .union_whole and sh.sf_src == kv_src and sh.sf_idx_layer == il and sh.sf_end == n_comp_end and sh.sf_n == n and sh.sf_kk == kk and sh.sf_one_split == final) {
++                if (own) {
++                    try tri_attn.sparseAttn(e.t, a);
++                } else {
++                    var b = a;
++                    b.comp = sf;
++                    b.idx = ch.sf_idx;
++                    b.n_idx = kk;
++                    try tri_attn.sparseAttn(e.t, b);
++                }
++                return;
++            }
++            kv.stats.prompt_fetches += 1;
++            kv.stats.prompt_picks += n * kk;
+             const total = try unionOf(e, ch, kv, 0, n, kk, n_comp_end);
+             const B = shard.unionBlockRows(total, n, kk, ch.sf_rows);
+             var r0: usize = 0;
+@@ -1132,6 +1175,17 @@ fn shardAttend(e: *const Engine, ch: *Chunk, cs: *const Caches, a: tri_attn.Attn
+                 kv.stats.prompt_bytes += count * (cb + sb);
+             }
+             if (own) try tri_attn.sparseAttn(e.t, a);
++            if (B == n) {
++                sh.sf_kind = .union_whole;
++                sh.sf_src = kv_src;
++                sh.sf_idx_layer = il;
++                sh.sf_end = n_comp_end;
++                sh.sf_n = n;
++                sh.sf_kk = kk;
++                sh.sf_one_split = final;
++            } else {
++                sh.sf_kind = .none;
++            }
+         },
+     }
+ }
+@@ -1183,12 +1237,14 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared,
+         try e.ops.scatterRows(e.s, ch.scc + (n - keep) * hd * 4, hd * 4, ch.raw_idx, cs.raw_score[li], hd * 4, hd * 4, keep);
+         if (full == 0) { // a one-row chunk (a prompt one past a chunk end): its row waits in the store, no new group
+             sh.kv_layer = li;
++            sh.sf_kind = .none;
+             return;
+         }
+         try e.exact.compress2(e.s, ch.kvc, ch.scc, ch.lat2, full, hd);
+         try e.exact.rmsNorm(e.s, ch.lat2, hd, lay.comp_norm, ch.lat, hd, full, hd, c.eps);
+     }
+     sh.kv_layer = li;
++    sh.sf_kind = .none;
+     // groups first // r .. and their positions group * r (the rotations _rot reads)
+     var g_host: [4096]i64 = undefined;
+     var p_host: [4096]i64 = undefined;
+@@ -1325,6 +1381,8 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
+     }
+     if (pooled and li == c.candidate_source) sh.pool = true;
+     sh.kk = kk;
++    sh.idx_layer = li;
++    if (sh.sf_kind == .union_whole) sh.sf_kind = .none;
+ }
+ 
+ /// topk_select's torch step, keys.topk(k).values: the top-k set of the unique int64 keys (ops.topkI64).
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 95c72d1..9e87707 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -232,6 +232,12 @@ pub const Round = struct {
+     // and whether its exchanges ride the RDMA ring (KvShard.use_ring and every exchange of R rows fits a slot)
+     smode: shard.Mode = .off,
+     sring: bool = false,
++    // KV-shard fetch/mask reuse across layers sharing the same kv_source and index_source (rd.fc/fs/fidx unchanged)
++    fetch_valid: bool = false,
++    fetch_ratio: u8 = 0,
++    fetch_kk: usize = 0,
++    mask_valid: bool = false,
++    mask_kk: usize = 0,
+     // on the ring (KvShard.use_ring, useShard): the round's row lists (shard_ring.Lists, i32, uploaded each ring
+     // round by shardRound), the most rows whose every exchange fits a slot in each mode (the model's sizes: every
+     // compressed layer's), and the check of each layer's ring order
+@@ -288,6 +294,11 @@ pub const Round = struct {
+         rd.peer_suh = &.{};
+         rd.smode = .off;
+         rd.sring = false;
++        rd.fetch_valid = false;
++        rd.fetch_ratio = 0;
++        rd.fetch_kk = 0;
++        rd.mask_valid = false;
++        rd.mask_kk = 0;
+         rd.rlist = 0;
+         rd.fit_fetch = 0;
+         rd.fit_owner = 0;
+@@ -939,6 +950,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             try tri_norm.ropeHeads(t, rd.lat, rope.cos, rope.sin, gpos, rd_dim, false, R, 1, hd);
+             const ltarget = if (e.kv != null) rd.sgl(if (ratio == 1) .ltarget1 else .ltarget2) else ctarget;
+             try tri_attn.fp4Store(t, rd.lat, hd, cs.comp_codes[li], cs.comp_scales[li], ltarget, R, hd, 16, true);
++            rd.fetch_valid = false;
+         }
+         const src = sh.kv_layer orelse return error.NoKvSource;
+         const vis = rd.g(if (ratio == 1) .vis1 else .vis2);
+@@ -948,6 +960,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             if (nb > 512) return notPorted(@src());
+             try e.ops.iotaVis(e.s, vis, rd.cidx, nb, R);
+             rd.kk = nb;
++            rd.fetch_valid = false;
++            rd.mask_valid = false;
+         } else if (lay.idx_wq_b != null) {
+             const ih = c.index_heads;
+             const id = c.index_head_dim;
+@@ -1004,6 +1018,8 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+                 }
+             } else return notPorted(@src()); // the scores' topk_indices path (a top-k of no power of two)
+             rd.kk = kk;
++            rd.fetch_valid = false;
++            rd.mask_valid = false;
+         }
+         comp = .{ .fp4 = .{ .codes = cs.comp_codes[src], .scales = cs.comp_scales[src] } };
+     }
+@@ -1081,41 +1097,48 @@ fn fetchDecode(e: *const Engine, rd: *Round, a: tri_attn.Attn, ratio: usize) !vo
+     const K = c.index_topk;
+     const kk = a.n_idx;
+     if (kk > K or rd.fc == 0) return error.NoKvShard;
+-    const cb = c.head_dim / 2;
+-    const sb = c.head_dim / 16;
+-    const final = R > tri.decode_rows;
+-    const kos = if (final) (kk + 15) / 16 * 16 else kk;
+-    const sl = shard.decodeSlots(e.kv.?.sh.rank, R, K, cb, sb);
+-    try shard_ops.fetch(&e.kv.?.k, e.s, .{
+-        .codes = a.comp.fp4.codes,
+-        .scales = a.comp.fp4.scales,
+-        .cb = cb,
+-        .sb = sb,
+-        .idx = a.idx,
+-        .ks = kk,
+-        .kk = kk,
+-        .rows = R,
+-        .sbase = rd.sgl(if (ratio == 1) .lbase1 else .lbase2),
+-        .own = rd.sgl(.own),
+-        .copy = true,
+-        .dcodes = rd.fc + sl.codes,
+-        .dscales = rd.fs + sl.scales,
+-        .dk = K,
+-        .out = rd.fidx,
+-        .kos = kos,
+-        .how = .relative,
+-    });
+-    try rd.mark(e, .sh_fetch);
+-    const kv = e.kv.?;
+-    if (rd.sring) {
+-        const x = shard_ring.fetchXfer(rd.fc, rd.fs, kv.sh.rank, R, K, kk, cb, sb);
+-        try rd.rcur.begin(.fetch);
+-        try rd.rcur.take(.stage_fetch);
+-        try shard_ops.ringSend(&kv.k, e.ring.?, e.s, x, rd.rlist + shard_ring.Lists.offset(.fetch, .send), R, true);
+-        try rd.rcur.take(.collect_fetch);
+-        try shard_ops.ringRecv(&kv.k, e.ring.?, e.s, x, rd.rlist + shard_ring.Lists.offset(.fetch, .recv), R, kv.sh.peer(), true);
+-    } else try e.comm.allGatherInPlace2(rd.fc, sl.slot_c, rd.fs, sl.slot_s, e.s);
+-    try rd.mark(e, .sh_rows);
++    const reuse = rd.fetch_valid and rd.fetch_ratio == ratio and rd.fetch_kk == kk;
++    if (!reuse) {
++        const cb = c.head_dim / 2;
++        const sb = c.head_dim / 16;
++        const final = R > tri.decode_rows;
++        const kos = if (final) (kk + 15) / 16 * 16 else kk;
++        const sl = shard.decodeSlots(e.kv.?.sh.rank, R, K, cb, sb);
++        try shard_ops.fetch(&e.kv.?.k, e.s, .{
++            .codes = a.comp.fp4.codes,
++            .scales = a.comp.fp4.scales,
++            .cb = cb,
++            .sb = sb,
++            .idx = a.idx,
++            .ks = kk,
++            .kk = kk,
++            .rows = R,
++            .sbase = rd.sgl(if (ratio == 1) .lbase1 else .lbase2),
++            .own = rd.sgl(.own),
++            .copy = true,
++            .dcodes = rd.fc + sl.codes,
++            .dscales = rd.fs + sl.scales,
++            .dk = K,
++            .out = rd.fidx,
++            .kos = kos,
++            .how = .relative,
++        });
++        try rd.mark(e, .sh_fetch);
++        const kv = e.kv.?;
++        if (rd.sring) {
++            const x = shard_ring.fetchXfer(rd.fc, rd.fs, kv.sh.rank, R, K, kk, cb, sb);
++            try rd.rcur.begin(.fetch);
++            try rd.rcur.take(.stage_fetch);
++            try shard_ops.ringSend(&kv.k, e.ring.?, e.s, x, rd.rlist + shard_ring.Lists.offset(.fetch, .send), R, true);
++            try rd.rcur.take(.collect_fetch);
++            try shard_ops.ringRecv(&kv.k, e.ring.?, e.s, x, rd.rlist + shard_ring.Lists.offset(.fetch, .recv), R, kv.sh.peer(), true);
++        } else try e.comm.allGatherInPlace2(rd.fc, sl.slot_c, rd.fs, sl.slot_s, e.s);
++        try rd.mark(e, .sh_rows);
++        rd.fetch_valid = true;
++        rd.fetch_ratio = @intCast(ratio);
++        rd.fetch_kk = kk;
++        rd.mask_valid = false;
++    }
+     var b = a;
+     b.comp = .{ .fp4 = .{ .codes = rd.fc, .scales = rd.fs } };
+     b.idx = rd.fidx;
+@@ -1175,7 +1198,12 @@ fn ownerDecode(e: *const Engine, rd: *Round, a: tri_attn.Attn, ratio: usize, li:
+     try e.comm.allGather(a.q, rd.qall, R * hl * hd, .bf16, e.s);
+     try rd.mark(e, .sh_q);
+     // the picks of the rows this rank holds, none for the others'
+-    try shard_ops.fetch(&kv.k, e.s, .{ .cb = hd / 2, .sb = hd / 16, .idx = a.idx, .ks = kk, .kk = kk, .rows = R, .own = own, .copy = false, .dk = 0, .out = rd.fidx, .kos = kk, .how = .mask });
++    if (!(rd.mask_valid and rd.mask_kk == kk)) {
++        try shard_ops.fetch(&kv.k, e.s, .{ .cb = hd / 2, .sb = hd / 16, .idx = a.idx, .ks = kk, .kk = kk, .rows = R, .own = own, .copy = false, .dk = 0, .out = rd.fidx, .kos = kk, .how = .mask });
++        rd.mask_valid = true;
++        rd.mask_kk = kk;
++        rd.fetch_valid = false;
++    }
+     try rd.mark(e, .sh_fetch);
+     var mine = a;
+     mine.idx = rd.fidx;
+@@ -1236,7 +1264,12 @@ fn ownerRing(e: *const Engine, rd: *Round, a: tri_attn.Attn, ratio: usize, li: u
+         try sendQueries(e, rd, a.q, false);
+         try rd.mark(e, .sh_q);
+     }
+-    try shard_ops.fetch(&kv.k, e.s, .{ .cb = hd / 2, .sb = hd / 16, .idx = a.idx, .ks = kk, .kk = kk, .rows = R, .own = rd.sgl(.own), .copy = false, .dk = 0, .out = rd.fidx, .kos = kk, .how = .mask });
++    if (!(rd.mask_valid and rd.mask_kk == kk)) {
++        try shard_ops.fetch(&kv.k, e.s, .{ .cb = hd / 2, .sb = hd / 16, .idx = a.idx, .ks = kk, .kk = kk, .rows = R, .own = rd.sgl(.own), .copy = false, .dk = 0, .out = rd.fidx, .kos = kk, .how = .mask });
++        rd.mask_valid = true;
++        rd.mask_kk = kk;
++        rd.fetch_valid = false;
++    }
+     try rd.mark(e, .sh_fetch);
+     var mine = a;
+     mine.idx = rd.fidx;
+@@ -1392,6 +1425,11 @@ const Carry = struct {
+     kk: usize = 0,
+     has_cand: bool = false,
+     has_cblk: bool = false,
++    fetch_valid: bool = false,
++    fetch_ratio: u8 = 0,
++    fetch_kk: usize = 0,
++    mask_valid: bool = false,
++    mask_kk: usize = 0,
+ };
+ 
+ /// The rounds' stretches as CUDA graphs (the served graph.py: one capture a rows and context bucket, the round cut
+@@ -1433,6 +1471,11 @@ pub const Graphs = struct {
+             rd.kk = cy.kk;
+             rd.has_cand = cy.has_cand;
+             rd.has_cblk = cy.has_cblk;
++            rd.fetch_valid = cy.fetch_valid;
++            rd.fetch_ratio = cy.fetch_ratio;
++            rd.fetch_kk = cy.fetch_kk;
++            rd.mask_valid = cy.mask_valid;
++            rd.mask_kk = cy.mask_kk;
+             return;
+         }
+         const start = cy.*;
+@@ -1491,6 +1534,11 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+     rd.has_cand = false;
+     rd.has_cblk = false;
+     rd.kk = 0;
++    rd.fetch_valid = false;
++    rd.fetch_ratio = 0;
++    rd.fetch_kk = 0;
++    rd.mask_valid = false;
++    rd.mask_kk = 0;
+     try setGlue(e, rd, rows);
+     rd.smode = .off;
+     rd.sring = false;
+@@ -1607,7 +1655,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+     try rd.joinPrefetch(e);
+     if (pending) |gp| try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+     try rd.mark(e, .post);
+-    cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk };
++    cy.* = .{ .h = h, .spare = spare, .pre = pre, .pre_f = pre_f, .ntap = ntap, .sh = sh, .kk = rd.kk, .has_cand = rd.has_cand, .has_cblk = rd.has_cblk, .fetch_valid = rd.fetch_valid, .fetch_ratio = rd.fetch_ratio, .fetch_kk = rd.fetch_kk, .mask_valid = rd.mask_valid, .mask_kk = rd.mask_kk };
+     if (end < w.layers.len) return;
+     // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
+     try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
+-- 
+2.50.1 (Apple Git-155)
+
