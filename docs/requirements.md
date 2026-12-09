@@ -40,6 +40,9 @@ The hardware, link, ssh, Docker, disk and NFS setup the recipe needs. The README
   `prepare.sh` then creates a read-only docker NFS volume on the worker (`NFS_VOLUME`, no sudo) and checks that the worker
   sees every file the ranks read. `NFS_PATH` is the exported path as the worker mounts it (default: the head's `HF_CACHE`;
   `/` for an NFSv4 export with `fsid=0`), `NFS_SERVER` the head's address (default: its address on the link).
+  Measured on the 2x GB10 pair (2026-12-08): the worker's over-NFS boot load took 27.4 s against the local head's 28.1 s,
+  and the mount recorded zero READ ops across verified steady-state decode — weights over NFS cost boot time at most,
+  never decode. Engram reads stay on local NVMe for the opposite reason: their lookups are per-round and small.
 
   **An existing NFS server (including a container).** Use the server already exporting the cache rather than starting
   a second one. Host and privileged container NFS servers can share kernel nfsd but run different `rpc.mountd` instances:
