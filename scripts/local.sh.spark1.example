@@ -50,6 +50,8 @@ LOOP_GUARD=1
 export TF_DS_MAIN_CPUS=5-9,15-19
 export TF_DS_RDMA_CPUS=3
 export TF_DS_T25_DRAFT_CAL=0.05
+# Patch 0077 calibrated round cost table (matches post-0077 fast-head + BF16 RDMA + Leviathan spec-sampling slope)
+export TF_DS_ROUND_MS="27.0,30.2,33.4,36.6,39.8,43.0,46.2,49.4,52.6,55.8,59.0,62.2,65.4,68.6,71.8,75.0"
 export TF_FILL_CHUNKS=1
 export TF_FILL_FIRST=1
 export TF_FILL_CUT_IN=8192
