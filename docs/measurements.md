@@ -27,6 +27,21 @@ What was checked on a pair of Sparks, and how it was measured. The headline deco
 - `tf-dsv41-rank-cache` plans the TP=2 split: run on a copy of the real headers (tensor bytes left out) of an earlier 43-shard
   2.9 bpw EXL3 checkpoint with the same tensor widths, it gives each rank 143,770 entries and 98.9 GiB, the ~98 GiB a
   Spark the weights need. (Not re-run on the 39-shard checkpoint.)
+- `DYNAMIC_YARN` (`zig/patches/0124`), on the pair with `tensorfold-dsv41:exl3-tp2-c16d81aba515` (10 December 2026, `TF_DS_LOOP` off,
+  no other traffic): with `DYNAMIC_YARN=0` the 39 `tools/exact.py` replies match the previous image's except `len_100000`, which also
+  differs between two runs of the same image. With `DYNAMIC_YARN=1` and `TF_DS_DYNAMIC_YARN_RESERVE=2097152` (every conversation on
+  factor 16) all 39 are identical to `DYNAMIC_YARN=0`, and `tools/bench.py` decode is 58.2 tok/s, 4 streams 119.0 tok/s (off: 57.3 and
+  116.7), so the extra glue costs nothing measurable. With the default reserve: all intra-run `tools/exact.py` checks pass (solo equals
+  concurrent, repeats and cached resumes agree, resumes hit the cache); needles 15/15 (8K, 32K, 100K, 200K, 400K tokens at depths 0.1,
+  0.5, 0.9; 400K took 158 s to the first token); prefill 8K/32K/128K 2,554/3,273/3,010 tok/s (off 2,564/3,294/3,061); `tools/yarn_eval.py`
+  123/130 against 121/130 off (multi-key retrieval 80/80 both, variable tracking 4/10 against 2/10, short answers 39/40 both). Decode
+  with the default reserve (56.3 tok/s) is not comparable: the replies differ, and with them how many drafted tokens are accepted.
+  At `CONTEXT=1048576` (same image, `TF_DS_LOOP` off): needles at 957,866 tokens are 3/3 both ways (depths 0.1, 0.5, 0.9; 364-480 s to
+  the first token either way; such a prompt takes factor 16 with the switch on too). `tools/yarn_grow.py`, a conversation that grows
+  from 439,415 tokens (factor 8 with the switch on) to 938,742 (factor 16), retrieves both needles both ways; its second turn resumes
+  438,272 cached tokens and takes 279.7 s off, but runs whole and takes 463.1 s on: crossing a factor boundary costs one prefill of the
+  conversation so far (183 s here; the first turn's own time). That is the most re-rotating kept keys to the new factor could save,
+  once per boundary crossed (~49K, ~115K, ~246K, ~508K prompt tokens with the default reserve).
 
 ## Measurements
 

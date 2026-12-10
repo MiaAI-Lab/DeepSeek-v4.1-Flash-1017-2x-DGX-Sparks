@@ -191,6 +191,10 @@ PREFILL_INTERLEAVE_MS="${PREFILL_INTERLEAVE_MS:-250}"
 # pass is that request's own cold pass up to there, so replies keep their bits. TF_DS_STEP_AHEAD, read by rank 0 only. 0: off.
 # It stays off while TF_FILL_CHUNKS is set (a pass that fills between rounds is not one that runs alone).
 STEP_AHEAD="${STEP_AHEAD:-0}"
+# zig/patches/0124: dynamic YaRN. 1: each conversation's compressed layers take the smallest power-of-two YaRN factor
+# that covers its prompt (+ TF_DS_DYNAMIC_YARN_RESERVE, 16384), up to the checkpoint's 16, for its whole life; kept
+# states and spill points are per factor. TF_DS_DYNAMIC_YARN on both ranks (they must agree). 0: off (bit-identical).
+DYNAMIC_YARN="${DYNAMIC_YARN:-0}"
 
 # ---------------------------------------------------------------- files
 HF_CACHE="${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"
