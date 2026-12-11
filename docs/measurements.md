@@ -42,6 +42,27 @@ What was checked on a pair of Sparks, and how it was measured. The headline deco
   438,272 cached tokens and takes 279.7 s off, but runs whole and takes 463.1 s on: crossing a factor boundary costs one prefill of the
   conversation so far (183 s here; the first turn's own time). That is the most re-rotating kept keys to the new factor could save,
   once per boundary crossed (~49K, ~115K, ~246K, ~508K prompt tokens with the default reserve).
+- The ports of [PR #152](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/152) (closed, unmerged,
+  wufeng3689-star) `0074`/`0075` as `zig/patches/0125`–`0128`, A/B'd on the pair with `tensorfold-dsv41:exl3-tp2-4cee7fc425d5`
+  (10 December 2026, `pr152-ports`) against main's `tensorfold-dsv41:exl3-tp2-c16d81aba515`, both in the production loop
+  configuration (`TF_DS_LOOP=2`, `TF_DS_LOOP_MODE=effort_think`, `TF_DS_LOOP_CD_REF=prev`, `TF_DS_LOOP_CD_OMEGA=0.15`, the
+  r5a-000300 adapters, `TF_DS_LORA_BF16=1`): `tools/exact.py` ran twice on main and three times on the ported image (five
+  records, all intra-run checks pass on all five); 32 of the 39 replies are identical across all five, and the seven that
+  differ also differ between runs of the same image — `conv_A2` (a 16-token tie) flips on both, `conv_C1`/`conv_C2` differ on
+  the ported image's third run with the same prompt and no cache involved (`conv_C2` embeds `conv_C1`'s reply), `len_30000`
+  flips on the ported image's second run, `len_100000` (the known flaky one above) on main's second run, `resume_2` shows
+  three variants on both images, and `len_50000` splits by image (`f11b` on main's two runs, `8173` on the ported image's
+  three) — but both images produce both variants of that tie pair across the len cases (`len_30000` yields `8173` on four
+  runs and `f11b` on one, `len_50000`'s `f11b` runs are main's), so it is the same run-dependent tie, not a patch effect. No
+  reply is attributable to the patches. `tools/bench.py` (thinking off, temperature 0): decode 1 stream 58.8 tok/s on main
+  against 56.6–59.8 on the ported image across four bench runs, 4 streams 115.8 against 116.1, TTFT ~0.19 s both — within
+  the tool's own few-percent noise; `0127`'s saved ~102 MiB of shared-weight reads per step on looped LoRA layers does not
+  move decode on this pair, and `0128` only reduces the number of decode graphs. An effort-switch probe (one conversation,
+  low then high and high then low, temperature 0, ~8K-token prose prompts, four directions) resumes 6,144 tokens on the
+  same-effort second turn on both images, with byte-identical replies, and gets 0 on the effort-switched turn on both
+  images: this fork's chat template renders "Reasoning Effort: N" inside the system message, so a switched turn's prompt
+  diverges from the kept prefix at the system block whatever the loop policy says — `0126`'s cross-policy gate (paired with
+  `0125`'s identity bytes) is a latent correctness fix here, not an observable win.
 
 ## Measurements
 

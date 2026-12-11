@@ -1,0 +1,205 @@
+From 30604b8879b63383c24ca86b6a17c9591b34309e Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:52:03 -0800
+Subject: [PATCH] dsv41: drop the shared-expert slot on LoRA layers instead of
+ re-reading it
+
+On a LoRA layer the shared expert's EXL3 weights are folded into the LoRA
+delta, but the decode path still zeroed only the slot's weights and let the
+grouped kernels read and compute that slot: about 102 MiB of shared weights
+per layer per step, multiplied by the loop's passes.
+
+tf_ds_drop_slot_kernel now sets the shared slot's pick to -1 and its weight
+to 0.0, and exl3_experts grows decodeOpt/decodeLaunchesOpt with a store_y
+flag (decode() keeps its places parameter and delegates with store_y=true):
+with store_y false, decode_prep, gate_up, down and the combine loop skip a
+slot whose pick is negative without loading sc.y. moe() (decode) and moeLoop
+(prefill, window path) drop the slot on looped LoRA layers; the non-window
+prefill and the 2D path keep zeroSlotWt. Bit-identical: a dropped slot has
+weight 0.0 and pick -1, which contributed zero to the combine either way.
+
+Ported from patch 0074 of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+PR #152 (closed, unmerged) by @wufeng3689-star, adapted: our decode() carries
+an extra `places` parameter upstream's decodeOpt does not, so the signatures
+are merged (decode -> decodeOpt(..., places, store_y)).
+---
+ zig/kernels/cuda/dsv41_ops.cu           | 11 +++++++++++
+ zig/src/families/dsv41/exl3_experts.zig | 20 +++++++++++++++++---
+ zig/src/families/dsv41/ops.zig          | 15 +++++++++++++++
+ zig/src/families/dsv41/prompt.zig       | 12 +++++++++---
+ zig/src/families/dsv41/round.zig        |  9 +++++++--
+ 5 files changed, 59 insertions(+), 8 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 998152f9b..3f4125b20 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -1169,3 +1169,14 @@ extern "C" __global__ void tf_ds_zero_slot_wt_kernel(float* __restrict__ wts, in
+         wts[(long long)r * slots + slot_idx] = 0.0f;
+     }
+ }
++
++// Drop one slot column (the shared expert slot) on LoRA layers: sets pick = -1 and wts = 0.0 so decode_prep and
++// grouped_cp_kernel (with store_y=0) completely skip loading and computing the shared expert's EXL3 weights.
++extern "C" __global__ void tf_ds_drop_slot_kernel(int* __restrict__ pick, float* __restrict__ wts,
++                                                  int rows, int slots, int slot_idx) {
++    for (int r = (int)(blockIdx.x * blockDim.x + threadIdx.x); r < rows; r += (int)(gridDim.x * blockDim.x)) {
++        const long long idx = (long long)r * slots + slot_idx;
++        pick[idx] = -1;
++        wts[idx] = 0.0f;
++    }
++}
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 646f82eb1..9fe73e739 100644
+--- a/zig/src/families/dsv41/exl3_experts.zig
++++ b/zig/src/families/dsv41/exl3_experts.zig
+@@ -403,7 +403,13 @@ pub const DecodeLaunch = struct {
+ /// before_down nothing waits before down. Three launches on `s`: decode_prep plain, gate / up and down as programmatic
+ /// dependents.
+ pub fn decode(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, places: ?usize) !void {
+-    var ls = try decodeLaunches(ex, sc, x, x_stride, pick, wts, out, r, limit, places);
++    return decodeOpt(k, s, ex, sc, x, x_stride, pick, wts, out, r, limit, places, true);
++}
++
++/// decode with configurable `store_y`: when false, slots whose `pick < 0` (dropped shared expert on LoRA layers)
++/// are skipped by decode_prep, gate_up, down, and the combine loop without loading `sc.y`.
++pub fn decodeOpt(k: *const Kernels, s: cuda.Stream, ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, places: ?usize, store_y: bool) !void {
++    var ls = try decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, places, store_y);
+     var fs: [3]cuda.Function = undefined;
+     for (&ls, &fs) |*l, *f| f.* = switch (l.kernel) {
+         .prep => k.decode_prep,
+@@ -423,6 +429,10 @@ pub fn isWindow(sc: DecodeScratch, r: usize) bool {
+ /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
+ /// places: a proven bound on the window's distinct expert ids (expert_prune.placeBound); the grids then stop there.
+ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, places: ?usize) ![3]DecodeLaunch {
++    return decodeLaunchesOpt(ex, sc, x, x_stride, pick, wts, out, r, limit, places, true);
++}
++
++pub fn decodeLaunchesOpt(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride: usize, pick: u64, wts: u64, out: u64, r: usize, limit: f32, places: ?usize, store_y: bool) ![3]DecodeLaunch {
+     const d: usize = ex.dims;
+     const i: usize = ex.width;
+     const e: usize = ex.count;
+@@ -448,7 +458,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride:
+     for ([_]u64{ sc.ids, sc.count, sc.members }) |v| prep.add(v);
+     i32a(&prep, r); // maxm: the member lists' stride
+     for ([_]u64{ wts, sc.y, 0, out }) |v| prep.add(v); // no add
+-    for ([_]usize{ d, 1 }) |v| i32a(&prep, v); // store_y: a slot that is not routed adds the y it finds
++    for ([_]usize{ d, if (store_y) 1 else 0 }) |v| i32a(&prep, v); // store_y: 0 skips unrouted slots (pick < 0) without reading sc.y
+     prep.add(sc.epoch);
+     const prep_warps = prep_threads / 32;
+     const blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+@@ -469,7 +479,7 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride:
+     var dn: cuda.Args = .{};
+     for ([_]u64{ sc.xd, sc.xd, ex.down_ptr, ex.down_ptr, ex.down_k2, ex.down_k2, sc.ids, sc.count, sc.members, sc.z }) |v| dn.add(v);
+     for ([_]usize{ i, d, p, 1, r, slots }) |v| i32a(&dn, v);
+-    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
++    dn.add(DecodeEpi{ .pick = pick, .E = @intCast(e), .svh_d = ex.svh_d, .y = sc.y, .wts = wts, .out = out, .store_y = @intFromBool(store_y), .cnt = sc.cnt_d, .ready = sc.ready, .ready_cnt = sc.ready_cnt, .epoch = sc.epoch, .discard = @intFromBool(4 * slots <= 32) });
+ 
+     return .{
+         .{ .kernel = .prep, .cfg = .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = prep_threads }, .shared = @intCast(2 * p * 4) }, .args = prep },
+@@ -527,6 +537,10 @@ test "a decode window under the scratch's rows, up to the kernel's member list"
+         // a place's member tiles: gate / up's z holds 2 * splits * tiles, down's tiles
+         try std.testing.expectEqual(@as(u32, @intCast(2 * 4 * ((r + 15) / 16))), ls[1].cfg.grid.z);
+         try std.testing.expectEqual(@as(u32, @intCast((r + 15) / 16)), ls[2].cfg.grid.z);
++        // store_y=false skips unrouted slots (pick < 0) without reading sc.y
++        const ls0 = try decodeLaunchesOpt(ex, sc, 0, 5120, 0, 0, 0, r, 10, null, false);
++        try std.testing.expectEqual(ls[0].cfg.grid.x, ls0[0].cfg.grid.x);
++        try std.testing.expectEqual(ls[2].cfg.grid.x, ls0[2].cfg.grid.x);
+     }
+     // 127 rows: eight member tiles, the most the scratch of 128 rows serves
+     sc.rows = 128;
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 222c4951c..80147fc29 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -66,6 +66,7 @@ pub const Ops = struct {
+     add_f32: cuda.Function,
+     swiglu_limit: cuda.Function,
+     zero_slot_wt: cuda.Function,
++    drop_slot: cuda.Function,
+     prune: ?expert_prune.Mode = null, // TF_DS_T13_EXPERT_PRUNE and _EXPERT_CAP, read at load
+     prune_fn: ?cuda.Function = null, // looked up only when the switch is on
+     keyed_noise: ?cuda.Function = null, // TF_DS_T26_KEYED_DRAFT, looked up only when on
+@@ -111,6 +112,7 @@ pub const Ops = struct {
+             .add_f32 = try fm.function("tf_ds_add_f32_kernel"),
+             .swiglu_limit = try fm.function("tf_ds_swiglu_limit_kernel"),
+             .zero_slot_wt = try fm.function("tf_ds_zero_slot_wt_kernel"),
++            .drop_slot = try fm.function("tf_ds_drop_slot_kernel"),
+             .prune = prune,
+             .prune_fn = if (prune != null) try fm.function("tf_ds_expert_prune_kernel") else null,
+             .keyed_noise = if (envOn(keyed_env)) try fm.function("tf_ds_keyed_noise_kernel") else null,
+@@ -514,6 +516,19 @@ pub const Ops = struct {
+         a.add(@as(c_int, @intCast(slot_idx)));
+         try go(o.zero_slot_wt, s, blocks(rows, 256), 256, &a);
+     }
++
++    /// Drop one slot column (the shared expert slot) on LoRA layers: pick = -1 and wts = 0.0, so the decode's
++    /// grouped kernels (store_y = 0) skip loading and computing that slot's weights entirely.
++    pub fn dropSlot(o: *const Ops, s: cuda.Stream, pick: u64, wts: u64, rows: usize, slots: usize, slot_idx: usize) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        a.add(pick);
++        a.add(wts);
++        a.add(@as(c_int, @intCast(rows)));
++        a.add(@as(c_int, @intCast(slots)));
++        a.add(@as(c_int, @intCast(slot_idx)));
++        try go(o.drop_slot, s, blocks(rows, 256), 256, &a);
++    }
+ };
+ 
+ test "launch geometry of the development launchers" {
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index ab16c36f3..30dabf386 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1502,11 +1502,17 @@ pub fn moeLoop(e: *const Engine, ch: *Chunk, li: usize, lora_on: bool) !void {
+         try tri_norm.route(e.t, ch.logits, 0, lay.gate_b, c.top_k, c.routed_scaling, shared_id, ch.pick, ch.wts, n, c.experts, sl);
+     }
+     try routeSpans(e, ch, lay, shared_id, sl, kc);
+-    if (lora_on) if (e.loop != null) try e.ops.zeroSlotWt(e.s, ch.wts, n, sl, c.top_k);
++    const win_path = e.two == null and prompt_rows.moeInWindow(n, e.window_rows);
++    const drop_shared = lora_on and e.loop != null and win_path;
++    if (drop_shared) {
++        try e.ops.dropSlot(e.s, ch.pick, ch.wts, n, sl, c.top_k);
++    } else if (lora_on and e.loop != null) {
++        try e.ops.zeroSlotWt(e.s, ch.wts, n, sl, c.top_k);
++    }
+     if (e.two) |t| return t.experts(e, ch, lay); // 2D: gate / up here, the intermediate's exchange, down here
+     // routed(): a chunk of fewer than EXACT_ROWS rows (Engine.window_rows) takes the decode window's fused path and scratch
+-    if (prompt_rows.moeInWindow(n, e.window_rows)) {
+-        try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, null);
++    if (win_path) {
++        try exl3_experts.decodeOpt(e.ex, e.s, lay.experts, ch.xsd, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit, null, !drop_shared);
+     } else {
+         try exl3_experts.prompt(e.ex, e.s, lay.experts, ch.xs, ch.x, d, ch.pick, ch.wts, ch.pm, n, c.swiglu_limit);
+     }
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 49c394036..2b0feb7fa 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1395,7 +1395,12 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool)
+     try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
+     if (rd.prune) |m| try e.ops.expertPrune(e.s, m, rd.pick, rd.mw, rd.pstat, R, c.top_k, sl);
+     try rd.mark(e, .m_rt);
+-    if (lora_on) if (e.loop != null) try e.ops.zeroSlotWt(e.s, rd.mw, R, sl, c.top_k);
++    const drop_shared = lora_on and e.loop != null and e.two == null;
++    if (drop_shared) {
++        try e.ops.dropSlot(e.s, rd.pick, rd.mw, R, sl, c.top_k);
++    } else if (lora_on and e.loop != null) {
++        try e.ops.zeroSlotWt(e.s, rd.mw, R, sl, c.top_k);
++    }
+     if (e.two) |tw| {
+         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
+         try exl3_experts2d.decodeGateUp(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
+@@ -1403,7 +1408,7 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize, lora_on: bool)
+         try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
+         try rd.mark(e, .m_x);
+         try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
+-    } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit, if (rd.place_bound) expert_prune.placeBound(rd.prune.?, R) else null);
++    } else try exl3_experts.decodeOpt(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit, if (rd.place_bound) expert_prune.placeBound(rd.prune.?, R) else null, !drop_shared);
+     if (lora_on) if (e.loop) |lp| try lp.applySharedExpert(e, ch, lay, li, rd.x, rd.pm, R, true);
+     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
+     // 4 MiB of its wkv), after the last layer the head
+-- 
+2.56.1
+

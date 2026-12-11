@@ -1,0 +1,43 @@
+From 10102446f4251490481f76344ef5c1cec9b2282f Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:52:10 -0800
+Subject: [PATCH] dsv41: graph dedup's mode_key counts only loops that actually
+ stretch
+
+The decode graphs are keyed per (smode, loop flag): one graph per mode for
+T=1 rows and one for T>=2 rows, because the loop stretches the core layers
+and the graph's layer sequence differs. Under LOOP_MODE=effort_think a
+stream's rd.loop_on is true for the whole turn whenever the policy wants the
+loop (thinking at high effort), including the layers outside the loop core
+[core_start, core_end) where the layer sequence is identical to T=1: those
+rows reused the T>=2 graph needlessly, and rows that did not stretch shared
+a graph key with rows that did.
+
+The key's loop bit now says whether this round's layers are inside the core
+(li <= core_start and core_end <= end), so outside the core the graphs dedup
+with T=1's regardless of the stream's policy. Bit-identical output: the two
+graphs ran the same layer sequence for these rows either way.
+
+Ported from patch 0075 of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+PR #152 (closed, unmerged) by @wufeng3689-star.
+---
+ zig/src/families/dsv41/round.zig | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 2b0feb7fa..641c57799 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -1678,7 +1678,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+         }
+         try rd.clock(e, Round.clock_wait);
+         if (graphs) |g| {
+-            const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(rd.loop_on)) << 7);
++            const stretch_loops = if (rd.loop_on) (if (e.loop) |lp| (li <= lp.core_start and lp.core_end <= end) else false) else false;
++            const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(stretch_loops)) << 7);
+             try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = mode_key }, e, rd, ch, cs, rings, &cy, li, end);
+         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+         try rd.clock(e, Round.clock_tail);
+-- 
+2.56.1
+
