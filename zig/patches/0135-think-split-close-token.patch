@@ -1,0 +1,474 @@
+From 8f49b3a4a7c0de83ab2afdf8aad56c9761e28f6a Mon Sep 17 00:00:00 2001
+From: ashhart <71890694+ashhart@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:27:35 -0800
+Subject: [PATCH] server: the reasoning split ends at the model's close token
+ (port of ashhart/TensorFold 23b943cb5 + cf6541ade, refs #21)
+
+Port of upstream ashhart/TensorFold 23b943cb5 ("server: the reasoning split ends at the
+model's close token", #1180) and its fix-up cf6541ade ("count decoder separators before the
+close token"), by ashhart, adapted to this tree's chat route.
+
+reply_text.splitThinking ended the reasoning at the first spelling of `</think>` in the
+decoded text, so a reply that quotes the tag while reasoning was split at the quote. The
+close marker is now found in the reply's tokens when it is one token (Server.close_id), and
+the split happens where that token's bytes begin, for the whole reply and the stream. A
+tokenizer without a close token keeps the text split.
+
+Co-authored-by: ashhart <71890694+ashhart@users.noreply.github.com>
+---
+ zig/build/cuda.zig                  |   2 +
+ zig/src/server/chat.zig             |   5 +-
+ zig/src/server/reply_text.zig       |  88 ++++++++--
+ zig/src/server/root.zig             |   1 +
+ zig/src/server/server.zig           |   2 +
+ zig/src/server/think_split_test.zig | 242 ++++++++++++++++++++++++++++
+ 6 files changed, 328 insertions(+), 12 deletions(-)
+ create mode 100644 zig/src/server/think_split_test.zig
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 7bfb697d4..f75bb803c 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -286,6 +286,8 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     // the whole server suite: the DSML stream/hold tests that the filtered root above leaves out
+     const server_all = b.addRunArtifact(b.addTest(.{ .root_module = server_mod }));
+     step.dependOn(&server_all.step);
++    // the reasoning split at the close token (a fork port of upstream ashhart/TensorFold 23b943cb5 + cf6541ade)
++    b.step("test-thinking-split-host", "Reasoning token boundaries and HTTP replies without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_mod, .filters = &.{ "think_split", "reply_text", "splits and holds", "splitThinking", "Incremental" } })).step);
+ }
+ 
+ /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index c6e053188..cff0a2179 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -475,7 +475,8 @@ const Generation = struct {
+         if (g.visible.pending()) return; // a character still split across tokens
+         var answer = text;
+         if (g.thinking) {
+-            const split = try reply_text.splitThinking(g.a, text, false, g.srv.markers);
++            const close = try g.visible.closeOf(g.a, decodeText, g.srv.text, g.srv.close_id);
++            const split = try reply_text.splitThinkingAt(g.a, text, false, g.srv.markers, close);
+             const piece = g.streamed_reasoning.after(split.reasoning, true);
+             if (piece.len > 0) {
+                 try g.streamed_reasoning.set(g.a, split.reasoning, piece);
+@@ -657,7 +658,7 @@ const Generation = struct {
+         var content: []const u8 = text;
+         var reasoning: ?[]const u8 = null;
+         if (g.thinking) {
+-            const split = try reply_text.splitThinking(a, text, true, g.srv.markers);
++            const split = try reply_text.splitThinkingTokens(a, decodeText, g.srv.text, text, true, g.srv.markers, content_tokens, g.srv.close_id);
+             const r = reply_text.pyStrip(split.reasoning);
+             reasoning = if (r.len > 0) r else null;
+             content = split.answer;
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index f4b2c9817..8701daaca 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -199,14 +199,56 @@ fn trimNewlines(s: []const u8) []const u8 {
+ 
+ pub const Split = struct { reasoning: []const u8, answer: []const u8 };
+ 
++/// Where a reply's reasoning ends: the model's own close token, or the text's first spelling of the marker.
++pub const Close = union(enum) {
++    /// The close marker is not one token in this tokenizer: the first spelling of it in the text ends the reasoning.
++    spelled,
++    /// The close token's bytes begin here: the reasoning ends there, and a marker the reply quotes stays text.
++    token: usize,
++    /// The close marker is one token and the reply has not written it yet: all of the text so far is reasoning.
++    pending,
++};
++
++/// Where the reply's reasoning ends, from its tokens: the close token's bytes, the text's spelling, or all of it. The
++/// offset decodes through the close token and takes that token's own bytes off, so separators a decoder writes before
++/// it count as text before it.
++pub fn closeWhere(a: Allocator, decode: anytype, ctx: anytype, tokens: []const u32, close_id: ?u32) !Close {
++    const id = close_id orelse return .spelled;
++    const at = std.mem.indexOfScalar(u32, tokens, id) orelse return .pending;
++    if (at == 0) return .{ .token = 0 };
++    const through = try decode(ctx, a, tokens[0 .. at + 1]);
++    defer a.free(through);
++    const marker = try decode(ctx, a, tokens[at .. at + 1]);
++    defer a.free(marker);
++    return .{ .token = through.len -| marker.len };
++}
++
+ /// (reasoning, answer) of a thinking reply; while it streams, a tail that could begin a marker is held back.
+ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers) Allocator.Error!Split {
++    return splitThinkingAt(a, full, finished, m, .spelled);
++}
++
++/// As ``splitThinkingAt``, the close found in the reply's tokens: the close token's own bytes end the reasoning.
++pub fn splitThinkingTokens(a: Allocator, decode: anytype, ctx: anytype, full: []const u8, finished: bool, m: Markers, tokens: []const u32, close_id: ?u32) !Split {
++    return splitThinkingAt(a, full, finished, m, try closeWhere(a, decode, ctx, tokens, close_id));
++}
++
++/// As ``splitThinking``, but where the reasoning ends is ``close``: with the model's close token, a marker the reply
++/// spells as text stays reasoning (a quote of it), and the split is where that token's bytes begin.
++pub fn splitThinkingAt(a: Allocator, full: []const u8, finished: bool, m: Markers, close: Close) Allocator.Error!Split {
+     var text = full;
++    var at: ?usize = switch (close) {
++        .spelled, .pending => null,
++        .token => |v| v,
++    };
+     if (m.open.len > 0 and !std.mem.startsWith(u8, text, m.open)) {
+         if (find(text, m.open)) |start| if (start > 0) {
+             var prefix = text[0..start];
+             prefix = prefix[0 .. prefix.len - partialTag(prefix, m.open)]; // a stray partial opener
+-            const inner = try splitThinking(a, text[start..], finished, m);
++            const inner = try splitThinkingAt(a, text[start..], finished, m, switch (close) {
++                .spelled, .pending => close,
++                .token => |v| .{ .token = if (v >= start) v - start else 0 },
++            });
+             return .{ .reasoning = inner.reasoning, .answer = try std.mem.concat(a, u8, &.{ prefix, inner.answer }) };
+         };
+         if (!finished) {
+@@ -216,23 +258,40 @@ pub fn splitThinking(a: Allocator, full: []const u8, finished: bool, m: Markers)
+         }
+         return .{ .reasoning = "", .answer = text };
+     }
++    var shift: usize = 0;
+     if (m.open.len > 0) {
+-        text = trimNewlines(text[m.open.len..]);
++        const rest = text[m.open.len..];
++        const trimmed = trimNewlines(rest);
++        shift = m.open.len + (rest.len - trimmed.len);
++        text = trimmed;
+     } else if (std.mem.startsWith(u8, text, think_open)) {
+-        text = trimNewlines(text[think_open.len..]);
++        const rest = text[think_open.len..];
++        const trimmed = trimNewlines(rest);
++        shift = think_open.len + (rest.len - trimmed.len);
++        text = trimmed;
+     } else if (!finished and std.mem.startsWith(u8, think_open, text)) {
+         return .{ .reasoning = "", .answer = "" }; // held while the reply may still be writing that opener
+     }
+-    if (find(text, m.close)) |end| return .{ .reasoning = text[0..end], .answer = trimNewlines(text[end + m.close.len ..]) };
++    if (at) |v| at = if (v >= shift) v - shift else null;
++    const end: ?usize = switch (close) {
++        .spelled => find(text, m.close),
++        .pending => null,
++        .token => at,
++    };
++    if (end) |at_end| {
++        if (at_end + m.close.len <= text.len and std.mem.startsWith(u8, text[at_end..], m.close))
++            return .{ .reasoning = text[0..at_end], .answer = trimNewlines(text[at_end + m.close.len ..]) };
++        // the close token's bytes are not where the text says (a stop string cut it off): the text is all reasoning
++    }
+     var call: ?usize = null;
+-    for (calls) |c| if (find(text, c[0])) |at| {
+-        if (call == null or at < call.?) call = at;
++    for (calls) |c| if (find(text, c[0])) |at_call| {
++        if (call == null or at_call < call.?) call = at_call;
+     };
+-    if (call) |at| {
++    if (call) |at_call| {
+         // a call written before the block closes: held while the block may still close, the answer if the reply ends
+-        if (!finished) return .{ .reasoning = text[0..at], .answer = "" };
+-        for (calls) |c| if (std.mem.startsWith(u8, text[at..], c[0]) and find(text[at..], c[1]) != null)
+-            return .{ .reasoning = text[0..at], .answer = text[at..] };
++        if (!finished) return .{ .reasoning = text[0..at_call], .answer = "" };
++        for (calls) |c| if (std.mem.startsWith(u8, text[at_call..], c[0]) and find(text[at_call..], c[1]) != null)
++            return .{ .reasoning = text[0..at_call], .answer = text[at_call..] };
+         return .{ .reasoning = text, .answer = "" };
+     }
+     var held: usize = 0;
+@@ -513,6 +572,15 @@ pub const Incremental = struct {
+     text: std.ArrayList(u8) = .empty,
+     prefix: usize = 0,
+     read: usize = 0,
++    close: ?Close = null, // where the reasoning ends, once the close token has arrived
++
++    /// Where the reply's reasoning ends: the close token's bytes once it has arrived, or the text's spelling of it.
++    pub fn closeOf(inc: *Incremental, a: Allocator, decode: anytype, ctx: anytype, close_id: ?u32) !Close {
++        if (inc.close) |c| return c;
++        const c = try closeWhere(a, decode, ctx, inc.tokens.items, close_id);
++        if (c != .pending) inc.close = c; // a pending close is not kept: the token may still arrive
++        return c;
++    }
+ 
+     pub fn extend(inc: *Incremental, a: Allocator, ctx: anytype, decode: anytype, more: []const u32) ![]const u8 {
+         try inc.tokens.appendSlice(a, more);
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index bc7ed5bb5..89ae2f692 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -45,6 +45,7 @@ test {
+     _ = @import("stream_preflight_test.zig");
+     _ = @import("responses_include_test.zig");
+     _ = @import("late_system_test.zig");
++    _ = @import("think_split_test.zig");
+     _ = @import("status_totals_test.zig");
+     _ = @import("shared_cuts_test.zig");
+     _ = @import("effort_values_test.zig");
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 0d0ddc8be..927892be1 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -76,6 +76,7 @@ pub const Server = struct {
+     late_system: []const u8 = "system",
+     needs_user_after_tool: bool = false,
+     markers: reply_text.Markers = reply_text.think_markers,
++    close_id: ?u32 = null, // the close marker's own token, when the marker is one token: the reasoning split ends there
+     chunks: chunk_plan.Plan = .{},
+     effort_levels: []const []const u8 = &.{},
+     /// The engine's numbers for its efforts (Info.efforts); empty: the template hears the names.
+@@ -114,6 +115,7 @@ pub const Server = struct {
+             break :blk null;
+         };
+         if (text.tokenId(reply_text.channel_markers.close) != null) srv.markers = reply_text.channel_markers;
++        srv.close_id = text.tokenId(srv.markers.close);
+         if (srv.info.efforts.len > 0) {
+             // a family whose template takes numbers: every name it gives one passes as asked, rendered as that number
+             const names = try a.alloc([]const u8, srv.info.efforts.len);
+diff --git a/zig/src/server/think_split_test.zig b/zig/src/server/think_split_test.zig
+new file mode 100644
+index 000000000..023bcde44
+--- /dev/null
++++ b/zig/src/server/think_split_test.zig
+@@ -0,0 +1,242 @@
++//! The reasoning split ends at the model's own close token: a `</think>` the reply quotes in pieces stays reasoning.
++//! (A fork port of upstream ashhart/TensorFold 23b943cb5 and cf6541ade's think_split_test, over this tree's HTTP route.)
++const std = @import("std");
++const api = @import("engine_api");
++const server = @import("root.zig");
++const json = server.json;
++const model_text = @import("model_text.zig");
++const harness = @import("late_system_test.zig");
++
++const think_end: u32 = 300; // the close marker as one token
++const eos: u32 = 301;
++const quote_open: u32 = 302; // the quoted tag, in the three pieces a reply writes it
++const quote_mid: u32 = 303;
++const quote_close: u32 = 304;
++const all_bytes = blk: {
++    var all: [256]u8 = undefined;
++    for (&all, 0..) |*b, i| b.* = i;
++    break :blk all;
++};
++
++/// Bytes as tokens, `</think>` as token 300 and an end token 301; every prompt renders as "prompt".
++const Text = struct {
++    real: ?*@import("tokenizer").Tokenizer = null,
++    close_token: bool = true, // false: the close marker is not a token, so the text's spelling is what closes
++
++    fn text(t: *@This()) model_text.Text {
++        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
++    }
++
++    /// The close marker is one token; the quoted tag is three, so the text spells the same and the tokens differ.
++    fn piece(id: u32) []const u8 {
++        if (id == think_end) return "</think>";
++        if (id == eos) return "";
++        if (id == quote_open) return "</";
++        if (id == quote_mid) return "think";
++        if (id == quote_close) return ">";
++        return all_bytes[id..][0..1];
++    }
++
++    fn encode(_: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
++        const ids = try a.alloc(u32, input.len);
++        for (input, ids) |byte, *id| id.* = byte;
++        return ids;
++    }
++
++    fn decode(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
++        const t: *Text = @ptrCast(@alignCast(ctx));
++        if (t.real) |tok| return tok.decode(a, ids, false) catch return error.OutOfMemory;
++        var out: std.ArrayList(u8) = .empty;
++        for (ids) |id| try out.appendSlice(a, piece(id));
++        return out.toOwnedSlice(a);
++    }
++
++    fn tokenId(ctx: *anyopaque, p: []const u8) ?u32 {
++        const t: *Text = @ptrCast(@alignCast(ctx));
++        if (t.real) |tok| return tok.specialTokenId(p);
++        if (!t.close_token) return null;
++        return if (std.mem.eql(u8, p, "</think>")) think_end else null;
++    }
++
++    fn tokenString(ctx: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
++        return decode(ctx, a, &.{id});
++    }
++
++    fn vocabSize(_: *anyopaque) u32 {
++        return 305;
++    }
++
++    fn eosIds(_: *anyopaque) []const u32 {
++        return &.{eos};
++    }
++
++    fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error![]u8 {
++        return a.dupe(u8, "prompt");
++    }
++
++    fn templateSource(_: *anyopaque) []const u8 {
++        return "";
++    }
++};
++
++/// Answers `reply` in fixed token chunks.
++const Script = struct {
++    reply: []const u32,
++    stride: ?usize = null,
++
++    fn engine(e: *@This()) api.Engine {
++        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++
++    fn info(_: *anyopaque) api.Info {
++        return .{ .context_window = 64 };
++    }
++
++    fn submit(ctx: *anyopaque, id: api.Id, _: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        const e: *Script = @ptrCast(@alignCast(ctx));
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        const width = e.stride orelse @max(e.reply.len / 2, 1);
++        var start: usize = 0;
++        while (start < e.reply.len) {
++            const end = @min(start + width, e.reply.len);
++            sink.event(sink.ctx, id, &.{ .tokens = e.reply[start..end] });
++            start = end;
++        }
++        const ended = e.reply.len > 0 and e.reply[e.reply.len - 1] == eos;
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = if (ended) .stop else .length } });
++    }
++
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++
++const Got = struct { reasoning: []u8, content: []u8 };
++
++fn freeGot(g: Got) void {
++    std.testing.allocator.free(g.reasoning);
++    std.testing.allocator.free(g.content);
++}
++
++/// Posts a chat request (thinking on) over the real route; a stream's deltas are joined, so both shapes compare alike.
++fn send(reply: []const u32, settings: Text, stream: bool, stride: ?usize) !Got {
++    const a = std.testing.allocator;
++    var text = settings;
++    var backend: Script = .{ .reply = reply, .stride = stride };
++    var srv = try server.Server.init(a, std.testing.io, backend.engine(), text.text(), .{
++        .served_name = "test-model",
++        .model_ids = &.{"test-model"},
++        .enable_thinking = true,
++        .use_drafts = false,
++    }, null);
++    defer srv.deinit();
++    const body = if (stream)
++        \\{"model":"test-model","messages":[{"role":"user","content":"x"}],"max_tokens":32,"stream":true}
++    else
++        \\{"model":"test-model","messages":[{"role":"user","content":"x"}],"max_tokens":32}
++    ;
++    const r = try harness.exchange(srv, "/v1/chat/completions", body);
++    defer a.free(r.body);
++    try std.testing.expectEqual(@as(u16, 200), r.status);
++    var reasoning: std.ArrayList(u8) = .empty;
++    errdefer reasoning.deinit(a);
++    var content: std.ArrayList(u8) = .empty;
++    errdefer content.deinit(a);
++    if (!stream) {
++        const parsed = try std.json.parseFromSlice(std.json.Value, a, r.body, .{});
++        defer parsed.deinit();
++        const m = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
++        if (m.get("reasoning_content")) |v| if (v == .string) try reasoning.appendSlice(a, v.string);
++        if (m.get("content")) |v| if (v == .string) try content.appendSlice(a, v.string);
++    } else {
++        var lines = std.mem.splitScalar(u8, r.body, '\n');
++        while (lines.next()) |raw_line| {
++            const line = std.mem.trimEnd(u8, raw_line, "\r");
++            if (!std.mem.startsWith(u8, line, "data: ")) continue;
++            const payload = line["data: ".len..];
++            if (std.mem.eql(u8, payload, "[DONE]")) continue;
++            const chunk = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
++            defer chunk.deinit();
++            const choices = chunk.value.object.get("choices") orelse continue;
++            if (choices != .array or choices.array.items.len == 0) continue;
++            const delta = choices.array.items[0].object.get("delta") orelse continue;
++            if (delta.object.get("reasoning_content")) |v| if (v == .string) try reasoning.appendSlice(a, v.string);
++            if (delta.object.get("content")) |v| if (v == .string) try content.appendSlice(a, v.string);
++        }
++    }
++    return .{ .reasoning = try reasoning.toOwnedSlice(a), .content = try content.toOwnedSlice(a) };
++}
++
++fn tokensOf(comptime s: []const u8) [s.len]u32 {
++    var out: [s.len]u32 = undefined;
++    for (s, &out) |c, *o| o.* = c;
++    return out;
++}
++
++/// The reasoning quotes the tag in three pieces, then the model closes with its own close token.
++const quoted = tokensOf("I will ") ++ [_]u32{ quote_open, quote_mid, quote_close } ++ tokensOf(" say it") ++
++    [_]u32{think_end} ++ tokensOf(" done") ++ [_]u32{eos};
++
++test "think_split: the reasoning ends at the close token, so a quoted tag stays reasoning" {
++    const got = try send(&quoted, .{}, false, null);
++    defer freeGot(got);
++    try std.testing.expectEqualStrings("I will </think> say it", got.reasoning);
++    try std.testing.expectEqualStrings(" done", got.content);
++}
++
++test "think_split: the stream's reasoning and content end at the close token too, at every chunk width" {
++    for ([_]?usize{ null, 1, 2, 3, 256 }) |stride| {
++        const got = try send(&quoted, .{}, true, stride);
++        defer freeGot(got);
++        try std.testing.expectEqualStrings("I will </think> say it", got.reasoning);
++        try std.testing.expectEqualStrings(" done", got.content);
++    }
++}
++
++test "think_split: a tokenizer without a close token keeps the text split" {
++    // the close marker is not one token here, so the text's first spelling of it ends the reasoning
++    const spelled = tokensOf("I will </think> say it done") ++ [_]u32{eos};
++    for ([_]bool{ false, true }) |stream| {
++        const got = try send(&spelled, .{ .close_token = false }, stream, null);
++        defer freeGot(got);
++        try std.testing.expectEqualStrings("I will", std.mem.trimEnd(u8, got.reasoning, " "));
++        try std.testing.expectEqualStrings(" say it done", got.content);
++    }
++}
++
++test "think_split: a reply whose close token never came is all reasoning, a quoted tag included" {
++    const unclosed = tokensOf("I will ") ++ [_]u32{ quote_open, quote_mid, quote_close } ++ tokensOf(" say it");
++    for ([_]bool{ false, true }) |stream| {
++        const got = try send(&unclosed, .{}, stream, null);
++        defer freeGot(got);
++        try std.testing.expectEqualStrings("I will </think> say it", got.reasoning);
++        try std.testing.expectEqualStrings("", got.content);
++    }
++}
++
++const wordpiece_json =
++    \\{"model":{"type":"WordPiece","vocab":{"Plan":0,"</think>":1,"Answer":2,"[UNK]":3,"</":4,"##think":5,"##>":6,"still":7},"unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false}}
++;
++const wordpiece_cases = [_]struct { ids: []const u32, reasoning: []const u8 }{
++    .{ .ids = &.{ 0, 1, 2, eos }, .reasoning = "Plan" },
++    .{ .ids = &.{ 0, 4, 5, 6, 7, 1, 2, eos }, .reasoning = "Plan </think> still" },
++};
++
++test "think_split: a decoder's separator before the close token stays out of the answer (WordPiece, whole and streamed)" {
++    var tok = try @import("tokenizer").parse(std.testing.allocator, wordpiece_json);
++    defer tok.deinit();
++    for (wordpiece_cases) |case| {
++        for ([_]?usize{ null, 1, 2, 256 }) |stride| for ([_]bool{ false, true }) |stream| {
++            const got = try send(case.ids, .{ .real = &tok }, stream, stride);
++            defer freeGot(got);
++            try std.testing.expectEqualStrings(case.reasoning, std.mem.trimEnd(u8, got.reasoning, " "));
++            try std.testing.expectEqualStrings(" Answer", got.content);
++        };
++    }
++}
+-- 
+2.56.1
+
