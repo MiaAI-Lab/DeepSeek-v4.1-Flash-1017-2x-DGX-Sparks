@@ -1,0 +1,166 @@
+From 8ace2e5556875f374ee52003d1e6a3fcf07a4154 Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:51:35 -0800
+Subject: [PATCH] server: a call's escaped argument text and the keys of
+ arguments and schemas stay text too (issue #21, 0137)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0028 masks every string of a request's messages and tools before the template renders, but two
+places still let a request's own text become a control token:
+
+- A call's arguments sent as JSON text (the OpenAI wire form) were masked as text, while the
+  template writes the values toolArguments parses out of it. A spelling the client's encoder
+  escaped - Python's json.dumps writes `｜` as \uff5c, Go's encoder `<`/`>` as \u003c/\u003e -
+  has no spelling in the text, so nothing was marked, and the parsed value reached the template
+  as `<｜User｜>`, `<｜end▁of▁sentence｜>`, `｜DSML｜`, `</think>` ... and encoded as the token.
+  Arguments that parse to an object are now masked as that object (exactly what toolArguments
+  would make of the text, with the marks in); others stay text and are masked as text.
+- Object keys were never masked: an argument's name (arguments sent as an object, or an escaped
+  name in the text) and a tool schema's property names are written by the template.
+
+Only a request holding such a spelling changes; any other request is not copied and renders and
+encodes byte for byte as before (the same arguments text, the same keys).
+
+Test: messages.zig "maskControls reaches a spelling escaped in a call's argument text, and the
+keys of arguments and schemas" (crashes at the escaped arguments without the fix);
+`zig build test-plain-request-host` runs it with 0028's tests.
+---
+ zig/build/cuda.zig          |  2 +
+ zig/src/server/messages.zig | 94 ++++++++++++++++++++++++++++++++++---
+ 2 files changed, 90 insertions(+), 6 deletions(-)
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index f51c2c9b1..dba158c35 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -289,6 +289,8 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     step.dependOn(&server_all.step);
+     // the reasoning split at the close token (a fork port of upstream ashhart/TensorFold 23b943cb5 + cf6541ade)
+     b.step("test-thinking-split-host", "Reasoning token boundaries and HTTP replies without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_mod, .filters = &.{ "think_split", "reply_text", "splits and holds", "splitThinking", "Incremental" } })).step);
++    // a request's own text stays text (0028 + 0137, issue #21): masking, the escaped call arguments and keys
++    b.step("test-plain-request-host", "A request's control-token spellings stay text, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_mod, .filters = &.{ "maskControls", "masked spelling" } })).step);
+ }
+ 
+ /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
+diff --git a/zig/src/server/messages.zig b/zig/src/server/messages.zig
+index 9c9e7b046..fd13c3604 100644
+--- a/zig/src/server/messages.zig
++++ b/zig/src/server/messages.zig
+@@ -29,17 +29,45 @@ fn maskInner(a: std.mem.Allocator, text: model_text.Text, v: Value) std.mem.Allo
+             return if (copy) |c| Value{ .array = c } else null;
+         },
+         .object => |o| {
+-            var copy: ?*json.Object = null;
+-            for (o.keys(), o.values()) |k, val| if (try maskInner(a, text, val)) |m| {
+-                if (copy == null) copy = try json.copyObject(a, o);
+-                try copy.?.put(a, k, m);
+-            };
+-            return if (copy) |c| Value{ .object = c } else null;
++            // keys too: the template writes an argument's name and a schema's property names (issue #21, 0137)
++            const keys = o.keys();
++            const vals = o.values();
++            var new_keys: ?[][]const u8 = null;
++            var new_vals: ?[]Value = null;
++            const call = o.contains("name"); // a call's function, {"name", "arguments"}
++            for (keys, vals, 0..) |k, val, i| {
++                if (try text.mask(a, k)) |m| {
++                    if (new_keys == null) new_keys = try a.dupe([]const u8, keys);
++                    new_keys.?[i] = m;
++                }
++                const m = if (call and val == .string and std.mem.eql(u8, k, "arguments")) try maskArguments(a, text, val.string) else try maskInner(a, text, val);
++                if (m) |x| {
++                    if (new_vals == null) new_vals = try a.dupe(Value, vals);
++                    new_vals.?[i] = x;
++                }
++            }
++            if (new_keys == null and new_vals == null) return null;
++            const out = try json.newObject(a);
++            for (new_keys orelse keys, new_vals orelse vals) |k, val| try out.put(a, k, val);
++            return Value{ .object = out };
+         },
+         else => return null,
+     }
+ }
+ 
++/// A call's arguments sent as JSON text. The template writes the values `toolArguments` parses out of it, so a spelling
++/// the client's encoder escaped (`\u003c` from Go's, `\uff5c` from Python's `json.dumps`) is only a control token's
++/// spelling once parsed: masking the text would miss it. Arguments that parse to an object are masked as that object
++/// (what `toolArguments` would make of the text, with the marks in); others stay text and are masked as text. Arguments
++/// without a spelling come back null, so the request keeps its text and renders byte for byte as before.
++fn maskArguments(a: std.mem.Allocator, text: model_text.Text, s: []const u8) std.mem.Allocator.Error!?Value {
++    switch (try json.parseText(a, s)) {
++        .ok => |v| if (v == .object) return try maskInner(a, text, v),
++        .err => {},
++    }
++    return if (try text.mask(a, s)) |m| Value{ .string = m } else null;
++}
++
+ const roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool" };
+ 
+ fn isRole(role: ?Value) bool {
+@@ -558,6 +586,60 @@ test "maskControls marks a client's control spellings in every string, and copie
+     try std.testing.expectEqualStrings("user", out.array[0].get("role").?.string);
+ }
+ 
++test "maskControls reaches a spelling escaped in a call's argument text, and the keys of arguments and schemas" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const Fake = struct { // marks "<x>" as the tokenizer would
++        fn mask(_: *anyopaque, al: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error!?[]u8 {
++            if (std.mem.indexOf(u8, s, "<x>") == null) return null;
++            return try std.mem.replaceOwned(u8, al, s, "<x>", "<|x>");
++        }
++    };
++    var dummy: u8 = 0;
++    const text: model_text.Text = .{ .ctx = &dummy, .vtable = &.{ .encode = undefined, .decode = undefined, .token_id = undefined, .token_string = undefined, .vocab_size = undefined, .eos_ids = undefined, .render = undefined, .template_source = undefined, .mask = Fake.mask } };
++    var cx: Cx = .{ .a = a };
++    // the arguments' text escapes the spelling (Go's encoder writes `<` as \u003c, Python's json.dumps `｜` as \uff5c);
++    // the template writes the parsed value, so that is where the mark has to be
++    const msgs = (try json.parseText(a,
++        \\[{"role": "user", "content": "hi"},
++        \\ {"role": "assistant", "content": "", "tool_calls": [
++        \\   {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"q\": \"\\u003cx\\u003e\", \"n\": 1}"}},
++        \\   {"id": "c2", "type": "function", "function": {"name": "g", "arguments": {"<x>": 1, "b": "<x>"}}},
++        \\   {"id": "c3", "type": "function", "function": {"name": "h", "arguments": "{\"q\": \"plain\"}"}},
++        \\   {"id": "c4", "type": "function", "function": {"name": "k", "arguments": "not json <x>"}}]}]
++    )).ok;
++    const out = (try maskControls(a, text, msgs)).?;
++    try std.testing.expect(out.array[0].object == msgs.array[0].object); // the clean message is shared
++    const calls = out.array[1].get("tool_calls").?.array;
++    const c1 = calls[0].get("function").?.get("arguments").?;
++    try std.testing.expectEqualStrings("<|x>", c1.get("q").?.string); // parsed, then marked
++    try std.testing.expectEqual(@as(i64, 1), c1.get("n").?.int64().?);
++    const c2 = calls[1].get("function").?.get("arguments").?;
++    try std.testing.expectEqualStrings("<|x>", c2.object.keys()[0]); // an argument's name is marked, in place
++    try std.testing.expectEqualStrings("b", c2.object.keys()[1]);
++    try std.testing.expectEqualStrings("<|x>", c2.get("b").?.string);
++    try std.testing.expect(calls[2].object == msgs.array[1].get("tool_calls").?.array[2].object); // clean text stays as sent
++    try std.testing.expectEqualStrings("not json <|x>", calls[3].get("function").?.get("arguments").?.string);
++    // what the template is given: the escaped spelling arrives marked
++    const seen = try toolArguments(&cx, out);
++    try std.testing.expectEqualStrings("<|x>", seen.array[1].get("tool_calls").?.array[0].get("function").?.get("arguments").?.get("q").?.string);
++    try std.testing.expectEqualStrings("{\"q\": \"\\u003cx\\u003e\", \"n\": 1}", msgs.array[1].get("tool_calls").?.array[0].get("function").?.get("arguments").?.string); // the request itself unchanged
++    // a schema's property names are what the template lists as the tool's parameters
++    const tools = (try json.parseText(a,
++        \\[{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}, "<x>": {"type": "string"}, "z": {}}}}}]
++    )).ok;
++    const props = (try maskControls(a, text, tools)).?.array[0].get("function").?.get("parameters").?.get("properties").?.object;
++    try std.testing.expectEqual(@as(usize, 3), props.count());
++    try std.testing.expectEqualStrings("a", props.keys()[0]);
++    try std.testing.expectEqualStrings("<|x>", props.keys()[1]);
++    try std.testing.expectEqualStrings("z", props.keys()[2]);
++    const clean_tools = (try json.parseText(a,
++        \\[{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]
++    )).ok;
++    try std.testing.expect((try maskControls(a, text, clean_tools)).?.array.ptr == clean_tools.array.ptr); // untouched
++}
++
+ test "an assistant turn's reasoning field reaches the template as reasoning_content, as vLLM reads it" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+-- 
+2.56.1
+
