@@ -12,9 +12,12 @@ Read from the engine with `zig/patches` applied (fork main, `TF_REF` `fbbc971`):
   *live* streams' extents (`lanes.zig` `fillOpen` → `placeKept`). Kept prompt states (the saved state of a finished
   turn, which the next turn of that conversation resumes from) do not reserve room against admission: while a placement
   still fits elsewhere, a kept state's rows and its old stream's extent (plus 32,768 rows to grow) are left alone so that
-  conversation can resume in place; when it does not fit, kept states give their room **oldest first**, the one the new
-  prompt resumes from last (rank 0 logs `dsv41: the kept state of N tokens at B goes stale: a placement needed its room
-  (oldest first)` for states of 65,536 tokens or more). The only kept state that holds its room is one whose rows lie inside a live stream's
+  conversation can resume in place; when it does not fit, kept states give their room **furthest past their due return
+  first** (`zig/patches/0132`, `TF_DS_EVICT_ORDER=due`: a conversation is due back by its last pass plus the longest idle
+  gap after which it came back before, so a finished subagent's state goes before an idle main conversation's; the oldest
+  of a tie; `TF_DS_EVICT_ORDER=oldest`: oldest first), the one the new prompt resumes from last (rank 0 logs `dsv41: the
+  kept state of N tokens at B goes stale: a placement needed its room (the victims' order)` for states of 65,536 tokens
+  or more). The only kept state that holds its room is one whose rows lie inside a live stream's
   extent: that stream holds it. A request that resumes from a state a live stream still holds waits up to 10 s
   (`held_wait_ns`) for that stream to end so it can resume in place, then copies or evicts instead. With `KV_SHARD=1`
   the same placement runs inside one owner part (`parts.zig`), which also evicts kept states, and can move a live
@@ -55,7 +58,7 @@ shortened prompt; the reply's `runtime.compaction` carries `messages_compacted`,
 note. A client that sends the compacted history back next turn keeps the note (the marker is found again). It is lossy,
 it costs a summarizing pass at every compaction, and it rewrites the prompt the prompt cache keys on (the first turn
 after a compaction reuses at most the lead's cached prefix). It shortens what one request places in the pool; it does not shrink or evict a kept
-state, so it is not a footprint bound for an idle conversation (the pool already evicts those oldest first, above).
+state, so it is not a footprint bound for an idle conversation (the pool already evicts those once past their due return, above).
 
 Measured on a 2x DGX Spark serving (`POOL=2097152`, drafts on, the pool of `0008`, #10): four concurrent cold prompts of 500,601 tokens each — 2,002,404 positions live at once, 96% of the pool — were all admitted and answered (a 1,273 s round). The head's `MemAvailable` sat at 6.2-6.3 GiB idle and bottomed around 3.3 GiB during the four parallel cold prefills (memguard's floor: 2.5 GiB): four parallel cold prefills of long prompts are the worst case for available memory, and staggering session starts a minute or two apart keeps the dip well above the floor. These numbers are with the head running headless — a desktop session on the head takes a GiB or two of the same headroom, and with one running the worst-case dip lands under memguard's floor (an earlier setup here, desktop on, could not hold even a 1,048,576-position pool and ran a halved window instead; the head went headless before the pool was raised at all).
 

@@ -1,0 +1,773 @@
+From 789b6b9a06d82d06f0c6d3568691cf3e3ad570cc Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:56:30 -0800
+Subject: [PATCH] dsv41: kept states give their room by due return, not oldest
+ first (TF_DS_EVICT_ORDER, #27)
+
+A placement that needed a kept state's room took the oldest one (lanes'
+placeKept, the shard planner's victim). An agent's main conversation sits
+idle while its subagents run, so its state was always the oldest and went
+first: after every batch of subagents the main conversation read its whole
+history again, while the finished subagents' states (never resumed again)
+stayed (issue #27).
+
+Each kept state now carries a priority, its conversation's due return: the
+time of its last pass plus the longest idle gap after which that
+conversation came back before (lanes.returnGap; the gap passes along a
+conversation's newest state only, so another conversation's state over a
+shared prefix passes on none). A placement takes the state furthest past
+its due return first, the oldest of a tie. A one-shot or a finished
+subagent (back within seconds, then never) goes before a main conversation
+that has come back after minutes, and that conversation still goes once it
+stays idle longer than it ever has.
+
+Two placements took a state out of that order and follow it now:
+- lanes.placeKept grew a source in place over its tail's states with no
+  regard to them (canGrowHere); it does so only when none of them would
+  outlast the next victim (outranksOver).
+- the shard planner copied a hit within its part even when the copy took a
+  state its resume in place, or a carry into another part, would leave; it
+  resumes in place (tailFirst) or carries with evictions (carryFirst) when
+  those take only states before the copy's last victim (Planner.by_prio).
+
+TF_DS_EVICT_ORDER=oldest restores the old order exactly (every priority 0,
+by_prio off). Tests: a direct placement test, a growth-in-place test, and a
+workload test on each path (a main conversation resumed after each of 8
+batches of 12 subagents): unsharded, oldest first loses the main state 7/7
+and reads 354 x 32K rows again, due loses it 1/7 (its first return, before
+its gap is known) and reads 7 x 32K; on the two-part shard planner, 7/7 and
+5,603,328 rows against 1/7 and 491,520.
+---
+ zig/src/families/dsv41/lanes.zig  | 266 ++++++++++++++++++++++++++++--
+ zig/src/families/dsv41/native.zig |   6 +
+ zig/src/families/dsv41/parts.zig  | 216 ++++++++++++++++++++++--
+ 3 files changed, 462 insertions(+), 26 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 6a6a77705..0f18c1740 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -439,6 +439,8 @@ const Lane = struct {
+     held: [draft.max_block]u32 = undefined,
+     confs: [draft.max_block]f32 = undefined,
+     nheld: usize = 0,
++    gap: u64 = 0, // 0132: its conversation's longest return gap (returnGap; the states it keeps inherit it)
++    tail: u64 = 0, // 0132: the newest state it kept (that state alone continues its conversation: Snap.tail)
+ };
+ 
+ extern "c" fn exp(x: f64) f64;
+@@ -462,8 +464,21 @@ pub const Snap = struct {
+     loop_on: bool = false, // whether this snapshot was produced with recurrent looping active (T>=2)
+     group: u64 = 0, // the conversation that kept it (the store's keep note, 0047; the pool counts its rows per group)
+     tier: u8 = 0, // TF_DS_DYNAMIC_YARN: the tier its rows were rotated with (dyn_yarn.zig; it resumes only that tier's prompts)
++    last: u64 = 0, // 0132 (rank 0's clock, ns): when its conversation last ran a pass (kept it, or resumed from it)
++    gap: u64 = 0, // 0132: the longest its conversation stayed idle before a later pass continued it (returnGap)
++    tail: bool = true, // 0132: the newest state its pass kept (only that one continues the conversation: a shared prefix's
++    // state of another conversation passes on no gap)
++    prio: u64 = 0, // 0132: its place in the victims' order (evict_order .due: last + gap; the lowest first)
+ };
+ 
++/// The victims' order when a placement needs a kept state's room (TF_DS_EVICT_ORDER, 0132). `due` (the default): the
++/// state whose conversation is furthest past its due return goes first, a conversation being due back by its last pass
++/// plus the longest idle gap after which it came back before (prio = last + gap). A one-shot or a finished subagent
++/// (never back after more than a short gap) goes before a main conversation that sits idle for minutes while they
++/// run, and that conversation still goes once it stays idle longer than it ever has; with no gap known it is the
++/// order before. `oldest`: oldest first (every prio 0: the order before 0132).
++pub const EvictOrder = enum { due, oldest };
++
+ /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
+ const note_rows = 32 * model.resume_rows;
+ 
+@@ -538,6 +553,7 @@ pub const Lanes = struct {
+     draft_cal: f64 = 0.0, // TF_DS_T25_DRAFT_CAL: the weight of a round in each stream's draft-survival calibration (0: off)
+     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
+     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
++    evict_order: EvictOrder = .due, // TF_DS_EVICT_ORDER (0132): the kept states' victims' order (rank 0's placements)
+     rows: redraw.Rows = .{}, // the logits rows a redraw may read (structured output)
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+@@ -737,7 +753,7 @@ pub const Lanes = struct {
+         const self = of(ctx);
+         for (self.snaps.items) |sn| if (sn.id == kept) {
+             if (!sn.stale) {
+-                noteStale(sn, "a placement needed its room (its part's oldest first)");
++                noteStale(sn, "a placement needed its room (its part's victims' order)");
+                 if (self.spill) |t| t.guardSnap(sn.id, 0);
+             }
+             sn.stale = true;
+@@ -758,8 +774,11 @@ pub const Lanes = struct {
+     /// The planner's pending flags from the spill tier, before a plan (parts.Kept.pending: rank 0's own writes that
+     /// still read a kept state's rows; a plan that stales or moves one stages it first).
+     fn kvPending(self: *Lanes) void {
+-        const t = self.spill orelse return;
+         const k = self.kv orelse return;
++        // 0132: each kept state's place in the victims' order (rank 0 plans; followers only apply its ops)
++        k.planner.by_prio = self.evict_order == .due;
++        for (self.snaps.items) |sn| k.planner.setPrio(sn.id, sn.prio);
++        const t = self.spill orelse return;
+         // (one store lock a batch, not one a kept state: this runs before every plan, beside the store's writer)
+         const batch = 64;
+         var ids: [batch]u64 = undefined;
+@@ -1194,6 +1213,8 @@ pub const Lanes = struct {
+         const parted: ?PlacedParts = if (kv) |k| try self.placeParts(k, s, size, slot, len) else null;
+         errdefer if (parted) |pp| kv.?.release(pp.id) catch |err| std.log.err("dsv41: a failed prompt pass kept its part's extent: {s}", .{@errorName(err)});
+         const want_loop = m.loop != null and s.wantsLoop();
++        // the kept state the cache found for this prompt, usable or not: its conversation's return gap (0132)
++        const prev: ?*Snap = if (s.reuse.saved) |p| @ptrCast(@alignCast(p)) else null;
+         var kept: ?*Snap = if (parted) |pp| pp.kept else null;
+         var moved = if (parted) |pp| pp.moved else false;
+         if (parted == null and !(want_loop and !m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+@@ -1239,7 +1260,8 @@ pub const Lanes = struct {
+         };
+         // the rows this stream writes are no other kept state's
+         if (parted == null) self.staleOver(if (kept != null and !moved) base + kept.?.at else base, base + size, kept);
+-        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0 });
++        const gap = self.returnGap(prev, kept, m.now());
++        try self.streams.put(gpa, s, .{ .slot = slot, .base = base, .end = base + size, .id = if (parted) |pp| pp.id else 0, .part = if (parted) |pp| pp.part else 0, .gen = if (parted) |pp| pp.gen else 0, .gap = gap });
+         self.used[slot] = true;
+         errdefer {
+             _ = self.streams.remove(s);
+@@ -1640,10 +1662,11 @@ pub const Lanes = struct {
+         return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.resume_rows == 0 and sn.at <= len -| self.m.cfg.window;
+     }
+ 
+-    /// The first extent that fits around the live streams and the kept states. Kept states give their room oldest
+-    /// first and `source` (the state this prompt resumes from, its rows copied here) last, as the Python lane's _place
+-    /// takes the oldest other kept prompt before the source; a state whose rows lie in a live stream's extent gives
+-    /// none (that stream holds the room) and stays. When a live stream holds `source`, the request first waits up to
++    /// The first extent that fits around the live streams and the kept states. Kept states give their room in the
++    /// victims' order (the lowest priority first, the oldest of a tie: evict_order, 0132) and `source`
++    /// (the state this prompt resumes from, its rows copied here) last, as the Python lane's _place takes
++    /// the oldest other kept prompt before the source; a state whose rows lie in a live stream's extent gives none
++    /// (that stream holds the room) and stays. When a live stream holds `source`, the request first waits up to
+     /// held_wait_ns for that stream to end (error.ContextFull: the host tries it again; it then resumes in place) if
+     /// the copy needs another state's room or would leave none for another request of its size: a copy that fills the
+     /// pool makes the next prompt evict a kept state (the 5 x 500K check with the duplicate admitted fourth). Kept
+@@ -1676,19 +1699,70 @@ pub const Lanes = struct {
+             // Prefer a copy while it fits (shared-prefix forks keep their later
+             // marks); under pressure grow here, retiring only the overwritten
+             // tail. Never overwrite a live stream or an in-flight restore.
+-            if (source) |sn| if (self.canGrowHere(live, size, sn)) {
++            // the victims' order (0132): the lowest priority first, the oldest of a tie (all 0: oldest first)
++            var pick: ?*Snap = null;
++            for (self.snaps.items) |sn| if (!sn.stale and !sn.loading and sn != source and !clashes(live, sn.base, sn.base + sn.at)) {
++                if (pick == null or sn.prio < pick.?.prio) pick = sn;
++            };
++            // (growing here retires the tail's states out of the victims' order: only when none of them would outlast
++            // the next victim, 0132; with every priority 0, always)
++            if (source) |sn| if (self.canGrowHere(live, size, sn) and (pick == null or !self.outranksOver(sn.base + sn.at, sn.base + size, sn, pick.?.prio))) {
+                 self.staleOver(sn.base + sn.at, sn.base + size, sn);
+                 return sn.base;
+             };
+-            const victim = for (self.snaps.items) |sn| {
+-                if (!sn.stale and !sn.loading and sn != source and !clashes(live, sn.base, sn.base + sn.at)) break sn;
+-            } else if (source) |sn| (if (!sn.stale and !clashes(live, sn.base, sn.base + sn.at)) sn else return error.ContextFull) else return error.ContextFull;
+-            noteStale(victim, "a placement needed its room (oldest first)");
++            const victim = pick orelse if (source) |sn| (if (!sn.stale and !clashes(live, sn.base, sn.base + sn.at)) sn else return error.ContextFull) else return error.ContextFull;
++            noteStale(victim, "a placement needed its room (the victims' order)");
+             if (self.spill) |t| t.guardSnap(victim.id, 0); // its unpublished write stages or cancels before the rows go
+             victim.stale = true;
+         }
+     }
+ 
++    /// A kept state's place in the victims' order (0132): its due return (`last` + `gap`), or 0 with .oldest.
++    fn prioOf(self: *const Lanes, last: u64, gap: u64) u64 {
++        return switch (self.evict_order) {
++            .due => last +| gap,
++            .oldest => 0,
++        };
++    }
++
++    /// A prompt pass at `now` continues the conversation of `prev` (the kept state the cache found for it, even with
++    /// its rows gone, so a conversation that lost its rows still keeps its gap; only a pass's newest state counts, so
++    /// another conversation's state over a shared prefix passes on none): that conversation's longest return gap,
++    /// this one included (0132). The state it resumes from (`kept`) is due again from now.
++    fn returnGap(self: *Lanes, prev: ?*Snap, kept: ?*Snap, now: u64) u64 {
++        var gap: u64 = 0;
++        if (prev) |p| if (std.mem.indexOfScalar(*Snap, self.snaps.items, p) != null and p.tail) {
++            gap = @max(p.gap, now -| p.last);
++        };
++        if (kept) |sn| {
++            sn.last = now;
++            sn.gap = @max(sn.gap, gap);
++            sn.prio = self.prioOf(sn.last, sn.gap);
++        }
++        return gap;
++    }
++
++    /// Stream `l` kept `sn` at `now` (0132): its newest state (the one before it no longer continues the conversation),
++    /// with its conversation's gap.
++    fn noteKept(self: *Lanes, l: *Lane, sn: *Snap, now: u64) void {
++        if (l.tail != 0) for (self.snaps.items) |o| if (o.id == l.tail) {
++            o.tail = false;
++            break;
++        };
++        l.tail = sn.id;
++        sn.tail = true;
++        sn.last = now;
++        sn.gap = l.gap;
++        sn.prio = self.prioOf(now, l.gap);
++    }
++
++    /// Whether a kept state other than `except` with rows in [lo, hi) comes after priority `prio` in the victims' order
++    /// (0132: a growth there would take it out of turn).
++    fn outranksOver(self: *const Lanes, lo: usize, hi: usize, except: *const Snap, prio: u64) bool {
++        for (self.snaps.items) |sn| if (sn != except and !sn.stale and sn.prio > prio and sn.base < hi and lo < sn.base + sn.at) return true;
++        return false;
++    }
++
+     fn canGrowHere(self: *const Lanes, live: []const [2]usize, size: usize, source: *const Snap) bool {
+         if (source.stale or source.loading or source.base + size > self.m.pool_cap or clashes(live, source.base, source.base + size)) return false;
+         for (self.snaps.items) |sn| if (!sn.stale and sn.loading and sn.base < source.base + size and source.base < sn.base + sn.at) return false;
+@@ -1750,6 +1824,7 @@ pub const Lanes = struct {
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
++        self.noteKept(l, sn, self.m.now());
+         if (try self.begin(.snap_save)) {
+             try self.wire.int(self.gpa, u64, sn.id);
+             try self.wire.int(self.gpa, u32, @intCast(l.slot));
+@@ -1794,7 +1869,7 @@ pub const Lanes = struct {
+         return .{ .ctx = self, .frame = spillFrame, .links = self.m.followers() };
+     }
+ 
+-    /// A restore's destination: an extent placed like a stream's (kept states give their room oldest first, guarded),
++    /// A restore's destination: an extent placed like a stream's (kept states give their room in the victims' order, guarded),
+     /// a fresh Snap holding it back (loading: not usable until every rank installed it) and its buffer. `room`: the
+     /// waiting prompt's length; when an extent of it and a growth margin fits without taking any kept state's room,
+     /// the Snap's extent (`end`) holds that much, so the resume runs in place (no copyExtent of the restored rows).
+@@ -1815,6 +1890,8 @@ pub const Lanes = struct {
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+         sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true, .tier = self.m.yarn.tierFor(room) };
++        sn.last = self.m.now(); // (0132: a restored state is due from now; its conversation's gap starts again)
++        sn.prio = self.prioOf(sn.last, 0);
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -1838,6 +1915,8 @@ pub const Lanes = struct {
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+         sn.* = .{ .id = id, .at = at, .base = r.base, .end = r.base + r.size, .part = part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true, .tier = self.m.yarn.tierFor(room) };
++        sn.last = self.m.now(); // (0132: a restored state is due from now; its conversation's gap starts again)
++        sn.prio = self.prioOf(sn.last, 0);
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -2657,6 +2736,167 @@ test "retained histories preserve their replay and output reservations (PR #10:
+     try std.testing.expect(!ln.snaps.items[0].stale); // its rows lie in the live stream: that stream holds the room
+ }
+ 
++test "0132: a placement takes a finished subagent's state before an idle main conversation's; oldest first takes the main one (issue #27)" {
++    const gpa = std.testing.allocator;
++    const U = 8 * model.chunk_rows;
++    const s_ns: u64 = std.time.ns_per_s;
++    for ([_]EvictOrder{ .oldest, .due }) |order| {
++        var m: Model = undefined;
++        m.pool_cap = 8 * U;
++        var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .evict_order = order };
++        defer ln.snaps.deinit(gpa);
++        // the main conversation came back after 10 minutes once; its state was kept at t = 0. Three subagents ran
++        // after it, each turn back within seconds; the last finished at 300 s.
++        var main: Snap = .{ .id = 1, .at = 2 * U, .base = 0, .end = 2 * U, .buf = undefined, .last = 0, .gap = 600 * s_ns };
++        var subs: [3]Snap = undefined;
++        for (&subs, 0..) |*sn, i| sn.* = .{ .id = 2 + i, .at = 2 * U, .base = (2 + 2 * i) * U, .end = (4 + 2 * i) * U, .buf = undefined, .last = (100 + 100 * i) * s_ns, .gap = 3 * s_ns };
++        for ([_]*Snap{ &main, &subs[0], &subs[1], &subs[2] }) |sn| {
++            sn.prio = ln.prioOf(sn.last, sn.gap);
++            try ln.snaps.append(gpa, sn);
++        }
++        // a new subagent at 400 s needs a state's room
++        const base = try ln.placeKept(&.{}, 2 * U, null);
++        switch (order) {
++            .oldest => { // the bug: the main conversation is the oldest, so it goes
++                try std.testing.expect(main.stale and base == 0);
++                for (subs) |sn| try std.testing.expect(!sn.stale);
++            },
++            .due => { // the first subagent is furthest past its due return; the main conversation is not due until 600 s
++                try std.testing.expect(!main.stale and subs[0].stale and !subs[1].stale and !subs[2].stale);
++                try std.testing.expectEqual(2 * U, base);
++            },
++        }
++    }
++}
++
++/// 0132's workload check: a main conversation that a person resumes after each batch of subagents (each subagent a
++/// handful of turns seconds apart, then never back), the prompt passes driven as fillOpen places them unsharded
++/// (placeKept, staleOver, returnGap, noteKept) and the cache keeping each conversation's newest state. Counts the
++/// main conversation's turns that found their state stale (a full re-read) and the subagents'.
++const EvictCounts = struct { main_lost: usize = 0, main_turns: usize = 0, sub_lost: usize = 0, sub_turns: usize = 0, reread: usize = 0 };
++
++fn evictWorkload(order: EvictOrder) !EvictCounts {
++    const gpa = std.testing.allocator;
++    const U = 8 * model.chunk_rows;
++    const s_ns: u64 = std.time.ns_per_s;
++    var m: Model = undefined;
++    m.pool_cap = 64 * U;
++    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .evict_order = order };
++    defer {
++        for (ln.snaps.items) |sn| gpa.destroy(sn);
++        ln.snaps.deinit(gpa);
++    }
++    const Conv = struct { state: ?*Snap = null, size: usize, grow: usize, turns: usize };
++    var out: EvictCounts = .{};
++    var prng = std.Random.DefaultPrng.init(27);
++    const rnd = prng.random();
++    var now: u64 = 0;
++    const turn = struct {
++        fn run(l: *Lanes, c: *Conv, t: u64) !bool {
++            const prev = c.state;
++            var kept: ?*Snap = if (prev) |p| (if (p.stale) null else p) else null;
++            const size = c.size;
++            const moved = if (kept) |sn| sn.base + size > l.m.pool_cap or l.keptOver(sn.base + sn.at, sn.base + size, sn) else true;
++            const base = if (kept != null and !moved) kept.?.base else try l.placeKept(&.{}, size, kept);
++            const in_place = if (kept) |sn| base == sn.base else false;
++            if (kept) |sn| if (sn.stale) {
++                kept = null;
++            };
++            l.staleOver(if (kept != null and in_place) base + kept.?.at else base, base + size, kept);
++            var lane: Lane = .{ .slot = 0, .base = base, .end = base + size, .gap = l.returnGap(prev, kept, t) };
++            const sn = try l.gpa.create(Snap);
++            sn.* = .{ .id = l.next_snap, .at = size, .base = base, .end = base + size, .buf = undefined };
++            l.next_snap += 1;
++            try l.snaps.append(l.gpa, sn);
++            l.noteKept(&lane, sn, t);
++            // the cache keeps the conversation's newest state (its older one dropped: snapDropFn)
++            if (prev) |p| {
++                _ = l.snaps.orderedRemove(std.mem.indexOfScalar(*Snap, l.snaps.items, p).?);
++                l.gpa.destroy(p);
++            }
++            c.state = sn;
++            c.size = @min(c.size + c.grow, 16 * U);
++            return prev != null and kept == null;
++        }
++    }.run;
++    var main: Conv = .{ .size = 6 * U, .grow = U, .turns = 0 };
++    var subs: [12]Conv = undefined;
++    for (0..8) |batch| {
++        now += 30 * s_ns; // the person reads and types
++        const lost = try turn(&ln, &main, now);
++        if (batch > 0) {
++            out.main_turns += 1;
++            out.main_lost += @intFromBool(lost);
++            if (lost) out.reread += main.size - U; // (its rows before this turn's growth)
++        }
++        for (&subs) |*c| c.* = .{ .size = (2 + rnd.uintLessThan(usize, 2)) * U, .grow = U, .turns = 5 + rnd.uintLessThan(usize, 6) };
++        // three subagents at a time, round robin, a turn every 5 s
++        var next: usize = 0;
++        var active: [3]?*Conv = .{ null, null, null };
++        while (true) {
++            var any = false;
++            for (&active) |*a| {
++                if (a.* == null and next < subs.len) {
++                    a.* = &subs[next];
++                    next += 1;
++                }
++                const c = a.* orelse continue;
++                any = true;
++                now += 5 * s_ns;
++                const had = c.state != null;
++                const l2 = try turn(&ln, c, now);
++                if (had) {
++                    out.sub_turns += 1;
++                    out.sub_lost += @intFromBool(l2);
++                    if (l2) out.reread += c.size - U;
++                }
++                c.turns -= 1;
++                if (c.turns == 0) a.* = null;
++            }
++            if (!any) break;
++        }
++    }
++    return out;
++}
++
++test "0132: an idle main conversation keeps its state through batches of subagents (issue #27's workload)" {
++    const old = try evictWorkload(.oldest);
++    const due = try evictWorkload(.due);
++    const U = 8 * model.chunk_rows;
++    std.debug.print("0132 workload: oldest first: main lost {d}/{d}, subagents lost {d}/{d}, {d} x 32K rows read again; due: main lost {d}/{d}, subagents lost {d}/{d}, {d} x 32K rows\n", .{ old.main_lost, old.main_turns, old.sub_lost, old.sub_turns, old.reread / U, due.main_lost, due.main_turns, due.sub_lost, due.sub_turns, due.reread / U });
++    // the bug: oldest first, the main conversation loses its state to the subagents after every batch
++    try std.testing.expectEqual(old.main_turns, old.main_lost);
++    // due: only its first return, before its gap is known
++    try std.testing.expect(due.main_lost <= 1);
++    try std.testing.expect(due.sub_lost <= old.sub_lost);
++    try std.testing.expect(due.reread < old.reread);
++}
++
++test "0132: a source grows in place over a state only when that state would go first anyway" {
++    const gpa = std.testing.allocator;
++    const U = 8 * model.chunk_rows;
++    for ([_]EvictOrder{ .oldest, .due }) |order| {
++        var m: Model = undefined;
++        m.pool_cap = 8 * U;
++        var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null, .evict_order = order };
++        defer ln.snaps.deinit(gpa);
++        // a subagent's state at 0 needs 4U, past the main conversation's state at 2U (due back at 1000);
++        // a finished subagent's at 4U was due back at 10
++        var src: Snap = .{ .id = 3, .at = 2 * U, .base = 0, .end = 2 * U, .buf = undefined, .last = 50, .gap = 5 };
++        var main: Snap = .{ .id = 1, .at = 2 * U, .base = 2 * U, .end = 4 * U, .buf = undefined, .last = 400, .gap = 600 };
++        var done: Snap = .{ .id = 2, .at = 4 * U, .base = 4 * U, .end = 8 * U, .buf = undefined, .last = 5, .gap = 5 };
++        for ([_]*Snap{ &main, &done, &src }) |sn| {
++            sn.prio = ln.prioOf(sn.last, sn.gap);
++            try ln.snaps.append(gpa, sn);
++        }
++        const base = try ln.placeKept(&.{}, 4 * U, &src);
++        switch (order) {
++            .oldest => try std.testing.expect(base == 0 and main.stale and !done.stale), // grows over the main one
++            .due => try std.testing.expect(base == 4 * U and !main.stale and done.stale and !src.stale),
++        }
++    }
++}
++
+ test "a restored prefix over half the pool grows in place instead of evicting itself" {
+     const gpa = std.testing.allocator;
+     var m: Model = undefined;
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index e3f5e9f7e..d68050c26 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -46,6 +46,10 @@
+ //!                                               predicted drafts (unset or 0: off; core/lanes/windows.zig)
+ //!   TF_DS_T25_CAL_LOG                           print every n-th calibrated verify of a stream to stderr (unset or 0: off)
+ //!   TF_DS_NO_COPIES=1                           a drafted stream proposes no suffix-lookup copy windows
++//!   TF_DS_EVICT_ORDER=due|oldest                which kept prompt state gives its room first (0132): due (default)
++//!                                               the one furthest past its conversation's due return (its last pass
++//!                                               plus the longest idle gap it came back after); oldest: oldest first
++//!                                               (the order before 0132)
+ //!   TF_DS_POOL=P, TF_DS_WINDOW=W                (0008, pool.zig) the pool's positions, every stream's extents
+ //!                                               together (unset: the context), and the window a request may use
+ //!                                               (rank 0: the context; a follower without it takes rank 0's);
+@@ -288,6 +292,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.lanes.draft_cal = if (getenv("TF_DS_T25_DRAFT_CAL")) |v| lanes_mod.parseCalWeight(v) catch return error.BadDraftCal else 0.0;
+     st.lanes.cal_log = if (getenv("TF_DS_T25_CAL_LOG")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadCalLog else 0;
+     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
++    if (getenv("TF_DS_EVICT_ORDER")) |v| st.lanes.evict_order = std.meta.stringToEnum(lanes_mod.EvictOrder, std.mem.trim(u8, v, " ")) orelse return error.BadEvictOrder;
+     if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
+     if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
+@@ -714,6 +719,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.DynamicYarnNeedsYarn => "TF_DS_DYNAMIC_YARN=1 needs a checkpoint whose compressed layers use YaRN (rope_scaling factor > 1)",
+         error.DynamicYarnNeedsTp2 => "TF_DS_DYNAMIC_YARN=1 runs on the TP2 lane (TF_TP_WORLD=2), not the four-node 2D split",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
++        error.BadEvictOrder => "TF_DS_EVICT_ORDER: due (the default) or oldest",
+         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+         error.BadPlainRows => "TF_DS_PLAIN_ROWS: the rows a mixed pack's plain linear runs over, 0 (the round's own) or a count up to TF_DS_ROUND_ROWS",
+diff --git a/zig/src/families/dsv41/parts.zig b/zig/src/families/dsv41/parts.zig
+index b3d9617d1..48dbd79da 100644
+--- a/zig/src/families/dsv41/parts.zig
++++ b/zig/src/families/dsv41/parts.zig
+@@ -103,6 +103,7 @@ pub const Kept = struct {
+     gen: u64,
+     stale: bool = false,
+     pending: bool = false, // rank 0 (setPending): spill writes still read its rows
++    prio: u64 = 0, // rank 0 (setPrio, 0132): its place in the victims' order, the lowest first and the oldest of a tie
+ };
+ 
+ pub const Twin = struct { stream: u64, part: u8, base: usize, size: usize, gen: u64 };
+@@ -410,7 +411,9 @@ pub const Planner = struct {
+     cfg: Config,
+     part_rows: usize,
+     lives: std.ArrayList(Live) = .empty,
+-    kept: std.ArrayList(Kept) = .empty, // oldest first (lanes.snaps' order: the victims' order)
++    kept: std.ArrayList(Kept) = .empty, // oldest first (lanes.snaps' order: the victims' order among equal prio)
++    by_prio: bool = false, // rank 0 (0132, lanes' evict_order .due): a hit whose copy would take a state out of the victims' order resumes in place
++
+     twins: std.ArrayList(Twin) = .empty,
+     holds: std.ArrayList(Hold) = .empty,
+     flights: std.ArrayList(Flight) = .empty,
+@@ -683,20 +686,27 @@ pub const Planner = struct {
+         return chunk_rows * (self.liveIn(q) + 1);
+     }
+ 
+-    /// The oldest kept state of part p that may give its room: not stale, not `protect`, not in a live stream's extent,
++    /// The kept state of part p that gives its room first: the lowest `prio` (rank 0's order, lanes' keep order: 0132),
++    /// the oldest of a tie (all 0: oldest first, as before); not stale, not `protect`, not in a live stream's extent,
+     /// not read by an in-flight copy or carry.
+     fn victim(self: *const Planner, p: u8, stale: []const bool, protect: ?usize) ?usize {
++        var best: ?usize = null;
+         for (self.kept.items, 0..) |k, i| {
+             if (k.stale or stale[i] or i == protect) continue;
+             if (!self.mut(.evict_any_part) and k.part != p) continue;
+             if (self.clashLive(k.base, k.base + k.at, null)) continue;
+             if (self.reading(k.id)) continue;
+-            return i;
++            if (best == null or k.prio < self.kept.items[best.?].prio) best = i;
+         }
+-        return null;
++        return best;
++    }
++
++    /// A victim's place in the victims' order (evictCost's cost: the last victim's, plus one; 0 when none is needed).
++    fn victimKey(self: *const Planner, v: usize) u128 {
++        return (@as(u128, self.kept.items[v].prio) << 64) | (@as(u128, v) + 1);
+     }
+ 
+-    /// lanes.placeKept in part p, simulated: victims oldest first, `source` last; with `patient` and the source held by
++    /// lanes.placeKept in part p, simulated: victims in the victims' order (victim), `source` last; with `patient` and the source held by
+     /// a live stream, nothing evicted and the copy must leave room for another of its size (else wait).
+     fn simPlaceKept(self: *const Planner, gpa: Allocator, p: u8, size: usize, source: ?usize, patient: bool, stale: []bool, victims: *std.ArrayList(usize)) !Sim {
+         const is_held = if (source) |si| blk: {
+@@ -736,14 +746,14 @@ pub const Planner = struct {
+         return placeIn(rows.items, size, self.lo(p), self.hi(p)) != null;
+     }
+ 
+-    /// Evicting the oldest kept states of part q until `size` fits there: the base, the victims (appended) and the cost
+-    /// (the newest victim's place in the kept order, plus one; 0 when none is needed). Null when even all leave too little.
++    /// Evicting part q's kept states in the victims' order until `size` fits there: the base, the victims (appended) and
++    /// the cost (the last victim's place in that order: victimKey; 0 when none is needed). Null when even all leave too little.
+     /// `gone`: as if that live stream had moved away (planRelocate's test for a restore).
+-    fn evictCost(self: *const Planner, gpa: Allocator, q: u8, size: usize, protect: ?usize, stale: []const bool, victims: *std.ArrayList(usize), gone: ?u64) !?struct { base: usize, cost: usize } {
++    fn evictCost(self: *const Planner, gpa: Allocator, q: u8, size: usize, protect: ?usize, stale: []const bool, victims: *std.ArrayList(usize), gone: ?u64) !?struct { base: usize, cost: u128 } {
+         const local = try gpa.dupe(bool, stale);
+         defer gpa.free(local);
+         const mark = victims.items.len;
+-        var cost: usize = 0;
++        var cost: u128 = 0;
+         while (true) {
+             if (try self.placeSoftIn(gpa, q, size, .{ .twins_free = true, .gone = gone }, local)) |b| return .{ .base = b, .cost = cost };
+             const v = self.victim(q, local, protect) orelse {
+@@ -752,13 +762,14 @@ pub const Planner = struct {
+             };
+             local[v] = true;
+             try victims.append(gpa, v);
+-            cost = v + 1;
++            cost = self.victimKey(v);
+         }
+     }
+ 
+-    /// The part where making `size` rows evicts only the oldest kept states (GLM _cheaper_half), `skip` aside.
++    /// The part where making `size` rows evicts only the first kept states in the victims' order (GLM _cheaper_half),
++    /// `skip` aside.
+     fn cheapest(self: *const Planner, gpa: Allocator, size: usize, skip: ?u8, protect: ?usize, stale: []const bool, victims: *std.ArrayList(usize)) !?Target {
+-        var best: ?struct { t: Target, cost: usize, v: []usize } = null;
++        var best: ?struct { t: Target, cost: u128, v: []usize } = null;
+         defer if (best) |b| gpa.free(b.v);
+         var scratch: std.ArrayList(usize) = .empty;
+         defer scratch.deinit(gpa);
+@@ -946,7 +957,7 @@ pub const Planner = struct {
+                     try self.freeTarget(gpa, p, req.size, !self.mut(.pressure_no_headroom), none),
+                 .rescued => (try self.freeTarget(gpa, p, req.size, true, none)) orelse try self.cheapest(gpa, req.size, p, si, none, &tv),
+             };
+-            const tg = t orelse {
++            const tg = t orelse (if (self.by_prio and (why == .pressure or why == .others)) try self.carryFirst(gpa, req.size, p, si, none, &tv, self.lastKey(victims.items)) else null) orelse {
+                 plan.refuse(.no_target);
+                 break :carry;
+             };
+@@ -963,6 +974,16 @@ pub const Planner = struct {
+             plan.status = .full;
+             return .wait;
+         }
++        if (by_kept and self.by_prio and r.base != null and self.tailFirst(sn.base + sn.at, end, si, victims.items)) {
++            // 0132: its copy takes a state its resume in place would leave (one later in the victims' order than every
++            // state over its tail): the tail's states give their room instead, as victims do
++            @memset(stale, false); // (the simulated victims of the copy are not this plan's)
++            victims.clearRetainingCapacity();
++            try self.emitPlaced(gpa, e, req, victims, stale, .{ .part = p, .base = sn.base, .stale_from = sn.base + sn.at, .except = si, .twins_free = true, .transfer = .{ .@"resume" = .{ .kept = sn.id, .gen = sn.gen, .stream = req.stream } } });
++            plan.mode = .in_place;
++            plan.source = sn.id;
++            return .placed;
++        }
+         if (r.base) |b| {
+             if (!r.source_lost) return self.hitCopy(gpa, e, req, si, r, victims, stale);
+             if (!self.sharded()) {
+@@ -1013,6 +1034,37 @@ pub const Planner = struct {
+         return .wait;
+     }
+ 
++    /// Whether resuming hit `si` in place over [a, b) takes only states before the copy's last victim in the victims'
++    /// order (0132; `victims`: the copy's, simulated): none of them a live stream's, a pin's or an in-flight read's
++    /// (planHit's live_over covers those).
++    fn tailFirst(self: *const Planner, a: usize, b: usize, si: usize, victims: []const usize) bool {
++        const last = self.lastKey(victims);
++        if (last == 0) return false;
++        for (self.kept.items, 0..) |k, i| {
++            if (i == si or k.stale or (k.base == self.kept.items[si].base and k.at <= self.kept.items[si].at)) continue;
++            if (k.base < b and a < k.base + k.at and self.victimKey(i) >= last) return false;
++        }
++        return true;
++    }
++
++    /// The victims' last place in the victims' order (victimKey; 0: none).
++    fn lastKey(self: *const Planner, victims: []const usize) u128 {
++        var last: u128 = 0;
++        for (victims) |v| last = @max(last, self.victimKey(v));
++        return last;
++    }
++
++    /// 0132: a carry target in another part whose evictions all come before `before` in the victims' order (the
++    /// copy's last victim: the hit's copy would take a state that outlasts them), or null.
++    fn carryFirst(self: *const Planner, gpa: Allocator, size: usize, p: u8, si: usize, stale: []const bool, tv: *std.ArrayList(usize), before: u128) !?Target {
++        if (before == 0) return null;
++        const mark = tv.items.len;
++        const t = try self.cheapest(gpa, size, p, si, stale, tv) orelse return null;
++        if (self.lastKey(tv.items[mark..]) < before) return t;
++        tv.shrinkRetainingCapacity(mark);
++        return null;
++    }
++
+     fn hitCopy(self: *const Planner, gpa: Allocator, e: *Emit, req: Request, si: usize, r: Sim, victims: *std.ArrayList(usize), stale: []bool) !HitOutcome {
+         const sn = self.kept.items[si];
+         const b = r.base.?;
+@@ -1362,6 +1414,11 @@ pub const Planner = struct {
+         if (self.keptIndex(id)) |i| self.kept.items[i].pending = on;
+     }
+ 
++    /// Rank 0 (0132): kept state `id`'s place in the victims' order (lanes' Snap.prio, synced before each plan).
++    pub fn setPrio(self: *Planner, id: u64, prio: u64) void {
++        if (self.keptIndex(id)) |i| self.kept.items[i].prio = prio;
++    }
++
+     // -- applying (every rank) ----------------------------------------------------------------------------------------
+ 
+     /// Rank 0: a plan's ops applied, then its refusals counted, each reason once a request (a request that waits and
+@@ -1989,6 +2046,34 @@ fn secParts(t: *T) !void {
+         t.check("3 one pool: oldest first", staledAre(&p, &.{1}) and p.base == 0);
+         t.check("3 one pool: no twins", count(&p, .twin) == 0);
+     }
++    {
++        // 3b. 0132: the victims' order is rank 0's prio first (lanes' due returns), the oldest of a tie
++        var f = try Fx.init(t, 1, 128 * C);
++        defer f.deinit();
++        try f.kept(1, 0, 64 * C, 64 * C);
++        try f.kept(2, 64 * C, 32 * C, 96 * C);
++        try f.kept(3, 96 * C, 32 * C, 128 * C);
++        f.pl.setPrio(1, 5);
++        f.pl.setPrio(3, 1);
++        var p = try f.plan(rq(1, 16 * C, null));
++        defer p.deinit(t.gpa);
++        t.check("3b prio: a resumed old state outlives a newer unresumed one", p.status == .placed and staledAre(&p, &.{2}) and p.base >= 64 * C and p.base + 16 * C <= 96 * C);
++    }
++    {
++        // 3c. 0132: two parts, the part whose needed victims come first in the victims' order (1's prio protects part 0)
++        var f = try Fx.init(t, 2, P);
++        defer f.deinit();
++        try f.kept(1, 0, 20 * C, 20 * C);
++        try f.kept(2, P, 20 * C, P + 20 * C);
++        try f.kept(3, 20 * C, 20 * C, 40 * C);
++        try f.kept(4, P + 20 * C, 30 * C, P + 50 * C);
++        try f.kept(5, 40 * C, 24 * C, 64 * C);
++        try f.kept(6, P + 50 * C, 14 * C, P + 64 * C);
++        f.pl.setPrio(1, 3);
++        var p = try f.plan(rq(1, 30 * C, null));
++        defer p.deinit(t.gpa);
++        t.check("3c prio: the part whose victims are unresumed (part 1)", p.status == .placed and p.part == 1 and staledAre(&p, &.{ 2, 4 }));
++    }
+     {
+         // 4. a new stream to the part with fewer live streams, then the one with more free rows
+         var f = try Fx.init(t, 2, P);
+@@ -3685,6 +3770,111 @@ fn killer(m: Mutant) []const u8 {
+     };
+ }
+ 
++/// 0132's workload on the sharded planner (production's KV_SHARD=1, two parts): a main conversation a person resumes
++/// after each batch of subagents, each subagent a few turns seconds apart, then never back; one pass at a time, each
++/// keeping its conversation's newest state (keepOp, the older one dropped). `due`: each kept state's prio as lanes sets
++/// it (its conversation's last pass plus the longest gap it came back after, lanes.returnGap); otherwise every prio 0
++/// (oldest first). Counts the main conversation's returns that found no state to resume (its prompt from 0), and the
++/// rows read again.
++fn dueWorkload(due: bool) !struct { main_lost: usize, main_turns: usize, sub_lost: usize, reread: usize } {
++    const gpa = std.testing.allocator;
++    var t: T = .{ .gpa = gpa, .m = .none, .verbose = true };
++    const U = 16 * C;
++    var f = try Fx.init(&t, 2, 32 * U);
++    defer f.deinit();
++    const Conv = struct { id: ?u64 = null, size: usize, last: u64 = 0, gap: u64 = 0 };
++    const Run = struct {
++        f: *Fx,
++        due: bool,
++        next_stream: u64 = 1,
++        next_id: u64 = 1,
++        prios: std.AutoHashMapUnmanaged(u64, u64) = .empty,
++        reread: usize = 0,
++
++        fn turn(r: *@This(), c: *Conv, now: u64) !bool {
++            const pl = &r.f.pl;
++            var it = r.prios.iterator();
++            while (it.next()) |e| pl.setPrio(e.key_ptr.*, if (r.due) e.value_ptr.* else 0);
++            const usable: ?u64 = if (c.id) |k| (if (pl.keptAt(k)) |kk| (if (kk.stale) null else k) else null) else null;
++            const stream = r.next_stream;
++            r.next_stream += 1;
++            var plan = try r.f.plan(rq(stream, c.size, usable));
++            defer plan.deinit(r.f.gpa);
++            try std.testing.expectEqual(Status.placed, plan.status);
++            try r.f.apply(&plan);
++            if (pl.flightIndex(stream) != null) _ = try pl.finish(stream, true);
++            const lost = c.id != null and (usable == null or plan.dropped or plan.source != usable);
++            if (lost) r.reread += if (c.id) |k| (if (pl.keptAt(k)) |kk| kk.at else c.size - U) else 0;
++            // its conversation's gap (lanes.returnGap) and the newest state's prio (lanes.noteKept)
++            if (c.id != null) c.gap = @max(c.gap, now - c.last);
++            c.last = now;
++            const id = r.next_id;
++            r.next_id += 1;
++            const keep = try pl.keepOp(id, stream, c.size);
++            try pl.applyOps(r.f.gpa, &.{keep});
++            try r.f.release(stream);
++            if (c.id) |k| if (pl.keptIndex(k) != null) {
++                const d = try pl.dropOp(k);
++                try pl.applyOps(r.f.gpa, &.{d});
++                _ = r.prios.remove(k);
++            };
++            try r.prios.put(r.f.gpa, id, now + c.gap);
++            c.id = id;
++            c.size = @min(c.size + U, 16 * U);
++            return lost;
++        }
++    };
++    f.pl.by_prio = due;
++    var r: Run = .{ .f = &f, .due = due };
++    defer r.prios.deinit(gpa);
++    var prng = std.Random.DefaultPrng.init(27);
++    const rnd = prng.random();
++    const s_ns: u64 = std.time.ns_per_s;
++    var now: u64 = 0;
++    var main: Conv = .{ .size = 6 * U };
++    var main_lost: usize = 0;
++    var main_turns: usize = 0;
++    var sub_lost: usize = 0;
++    for (0..8) |batch| {
++        now += 30 * s_ns;
++        const lost = try r.turn(&main, now);
++        if (batch > 0) {
++            main_turns += 1;
++            main_lost += @intFromBool(lost);
++        }
++        var subs: [12]Conv = undefined;
++        var turns: [12]usize = undefined;
++        for (&subs, &turns) |*c, *n| {
++            c.* = .{ .size = (2 + rnd.uintLessThan(usize, 2)) * U };
++            n.* = 5 + rnd.uintLessThan(usize, 6);
++        }
++        // three at a time, round robin, a turn every 5 s
++        var lo: usize = 0;
++        while (lo < subs.len) {
++            var any = false;
++            for (lo..@min(lo + 3, subs.len)) |i| if (turns[i] > 0) {
++                any = true;
++                now += 5 * s_ns;
++                sub_lost += @intFromBool(try r.turn(&subs[i], now));
++                turns[i] -= 1;
++            };
++            if (!any) lo += 3;
++        }
++        for (subs) |c| if (c.id) |k| if (f.pl.keptIndex(k) == null) unreachable;
++    }
++    try std.testing.expectEqual(@as(usize, 0), t.fail);
++    return .{ .main_lost = main_lost, .main_turns = main_turns, .sub_lost = sub_lost, .reread = r.reread };
++}
++
++test "0132: on the sharded planner an idle main conversation keeps its state through batches of subagents (issue #27)" {
++    const old = try dueWorkload(false);
++    const due = try dueWorkload(true);
++    std.debug.print("0132 sharded workload: oldest first: main lost {d}/{d}, subagents lost {d}, {d} rows read again; due: main lost {d}/{d}, subagents lost {d}, {d} rows\n", .{ old.main_lost, old.main_turns, old.sub_lost, old.reread, due.main_lost, due.main_turns, due.sub_lost, due.reread });
++    try std.testing.expectEqual(old.main_turns, old.main_lost); // the bug
++    try std.testing.expect(due.main_lost <= 1);
++    try std.testing.expect(due.reread < old.reread);
++}
++
+ test "every mutant is killed by its own check (GLM tools/kv_shard_mutants.sh)" {
+     var survived: usize = 0;
+     for (std.enums.values(Mutant)) |m| {
+-- 
+2.56.1
+
