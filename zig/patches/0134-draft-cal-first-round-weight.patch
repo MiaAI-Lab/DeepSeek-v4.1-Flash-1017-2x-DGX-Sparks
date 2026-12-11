@@ -1,0 +1,230 @@
+From 7288cd7e54a91f000af8c54a730a851abea8b93d Mon Sep 17 00:00:00 2001
+From: Giorgio De Trane <177550148+Gdetrane@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:30:41 -0800
+Subject: [PATCH] lanes: TF_DS_T25_DRAFT_CAL folds a stream's first verify in
+ at the weight
+
+With TF_DS_T25_DRAFT_CAL=w (patch 0050) a cold stream seeded its averages
+from its first calibrated verify at full weight, ignoring w: one opening
+verify that kept 0 drafts set cal to the 0.2 floor at w = 0.05 and
+w = 0.001 alike. At the floor a shared round of 2-4 such streams grants
+none of them a head draft (windows.allocate scales depth i by calScale()^i,
+which at 0.2 is below the shared-round break-even), and without a grant no
+verify reaches observeCal again, so drafting stopped for the rest of the
+reply: on a GB10 pair 4 prose streams behind a "Request ID" line verified
+4 drafts and accepted 0 per 1,600-token wave and aggregate decode fell from
+156.2 to 114.1 tok/s (-26.9 %), while 1 stream climbed back.
+
+The first round now folds into the chances' own prediction at weight w,
+exactly as every later round folds into the running average:
+
+    cal_kept = (1 - w) * expected + w * realised;   cal_sum = expected
+
+so the cold stream's cal starts from the uncalibrated prior (1.0) and one
+missed verify moves it by w (0.455 granted, 0 kept, w = 0.05 -> ~0.95).
+w = 1 still trusts the last round alone. Unset (w = 0) never calls
+observeCal and is unchanged.
+
+Tests: a cold stream after one missed opening verify (w 0.05, 0.001, 1);
+2-4 such streams in one shared allocation are each granted drafts; a
+shared round of streams all at the floor is granted nothing (the
+mechanism); and an engine replay on the fake target (Engine.step, the head
+missing only the reply's first drafted token, chances 0.455 at the opening
+and 0.9 after, every emitted token checked against the one-token decode)
+where w = 0.05 now drafts and accepts as calibration off does at 1-4
+streams. Before the fix that replay read 315/312 at 1 stream but 4/0, 6/0
+and 4/0 drafted/accepted at 2, 3 and 4 streams (off: 640/636, 960/954,
+1196/1192). The fake target's `wrong` hook picks which head guesses miss
+(null keeps its old rule). The cold-start test's expectations follow the
+new seed (0.9 expected, 0 kept, w 0.5 -> 0.5, then 1 kept -> 0.725 / 0.9).
+
+Fix A of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks#146 by
+Giorgio De Trane (@Gdetrane), who diagnosed the stall and measured this
+fix on device (prose x4 from 141.29 to 192.86 tok/s at w = 0.05; x1
+unchanged). Tests by Mark Bakhit (@Archmonger).
+---
+ zig/src/core/lanes/calibration_test.zig | 106 +++++++++++++++++++++++-
+ zig/src/core/lanes/fake.zig             |   4 +-
+ zig/src/core/lanes/stream.zig           |   5 +-
+ 3 files changed, 109 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/core/lanes/calibration_test.zig b/zig/src/core/lanes/calibration_test.zig
+index 4599d9855..fd7ce5560 100644
+--- a/zig/src/core/lanes/calibration_test.zig
++++ b/zig/src/core/lanes/calibration_test.zig
+@@ -36,8 +36,8 @@ fn grants(weight: f64, cals: []const f64, granted: []u32, predicted: []f64) !voi
+     var token: u8 = 0;
+     var engine = Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vtable }, .{ .ptr = &token, .vtable = &.{ .start = startNow, .elapsed_ms = elapsed } });
+     defer engine.deinit();
+-    var streams: [2]Stream = undefined;
+-    var plans: [2]win.Plan = undefined;
++    var streams: [4]Stream = undefined;
++    var plans: [4]win.Plan = undefined;
+     for (cals, 0..) |cal, i| {
+         streams[i] = try Stream.init(gpa, .{ .id = "s", .prompt = &.{ 1, 2, 3 }, .max_new = 8 });
+         streams[i].cal = cal;
+@@ -93,6 +93,41 @@ test "a shared round gives each stream its own calibration" {
+     try std.testing.expectEqual(@as(u32, 0), g[1]);
+ }
+ 
++/// A cold stream's cal after its first calibrated verify: one granted draft at raw chance 0.455, none kept (#146: the
++/// opening of a prose reply behind a "Request ID" line).
++fn afterOpeningMiss(weight: f64) f64 {
++    var s = Stream.init(gpa, .{ .id = "s", .prompt = &.{1}, .max_new = 8 }) catch unreachable;
++    defer s.deinit(gpa);
++    s.predict(&.{0.455});
++    s.observeCal(weight, 0.0);
++    return s.cal;
++}
++
++test "one missed opening verify moves a cold stream's cal by the weight, not to the floor" {
++    try std.testing.expect(afterOpeningMiss(0.05) > 0.9);
++    try std.testing.expect(afterOpeningMiss(0.001) > 0.99);
++    // weight 1 trusts the last round alone: the miss still takes the stream to the floor
++    try std.testing.expectEqual(@as(f64, 0.2), afterOpeningMiss(1.0));
++}
++
++test "streams whose opening verify missed keep drafting in a shared round" {
++    for ([_]usize{ 2, 3, 4 }) |n| {
++        var cals: [4]f64 = undefined;
++        for (cals[0..n]) |*c| c.* = afterOpeningMiss(0.05);
++        var g: [4]u32 = undefined;
++        var p: [4]f64 = undefined;
++        try grants(0.05, cals[0..n], g[0..n], p[0..n]);
++        for (g[0..n]) |granted| try std.testing.expect(granted > 0);
++    }
++}
++
++test "a shared round of streams all at the floor grants them nothing" {
++    var g: [4]u32 = undefined;
++    var p: [4]f64 = undefined;
++    try grants(0.05, &.{ 0.2, 0.2, 0.2, 0.2 }, &g, &p);
++    for (g) |granted| try std.testing.expectEqual(@as(u32, 0), granted);
++}
++
+ test "the survival solves the chances landed for the kept drafts" {
+     const p = [_]f64{ 0.97, 0.94, 0.91, 0.88 };
+     const c = Stream.survival(&p, 2.55);
+@@ -109,12 +144,13 @@ test "the average moves by the weight toward the round's kept and expected draft
+     defer s.deinit(gpa);
+     s.observeCal(0.5, 3.0);
+     try std.testing.expectEqual(@as(f64, 1.0), s.cal);
++    // the first round folds into the chances' own prediction: 0.9 expected, 0 kept, at weight 0.5 -> 0.45 of 0.9
+     s.predict(&.{0.9});
+     s.observeCal(0.5, 0.0);
+-    try std.testing.expectEqual(@as(f64, 0.2), s.cal);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), s.cal, 1e-6);
+     s.predict(&.{0.9});
+     s.observeCal(0.5, 1.0);
+-    try std.testing.expectApproxEqAbs(@as(f64, 0.5 / 0.9), s.cal, 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.725 / 0.9), s.cal, 1e-6);
+     s.cal = 0.0;
+     try std.testing.expectEqual(@as(f64, 0.2), s.calScale());
+ }
+@@ -195,3 +231,65 @@ test "the weight must lie in 0..1" {
+     var ok = try Config.init(gpa, .{ .draft_cal = 1.0 }, 16, 15);
+     ok.deinit(gpa);
+ }
++
++const replay_prompt = [_]u32{ 1, 2, 3 };
++
++/// The head's guess for the reply's first drafted token misses; every later guess lands.
++fn openingMisses(position: u64, _: usize) bool {
++    return position <= replay_prompt.len + 1;
++}
++
++/// The head's chances: unsure at the reply's opening (0.455, as the issue's logged prose openings), sure after (0.9).
++fn headChances(_: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
++    const q: f64 = if (s.emitted().len <= 1) 0.455 else 0.9;
++    var reach: f64 = 1.0;
++    for (out) |*p| {
++        reach *= q;
++        p.* = reach;
++    }
++    return true;
++}
++
++const Replay = struct { drafted: u64, accepted: u64 };
++
++/// `n` streams of `max_new` tokens each, admitted together and stepped until done on the fake target with node
++/// probabilities and calibration weight `weight`; checks every reply against the one-token decode.
++fn replay(n: usize, weight: f64, max_new: u32) !Replay {
++    var costs: [16]Cost = undefined;
++    for (&costs, 1..) |*c, w| c.* = .{ .width = @intCast(w), .ms = 5.0 + 0.8 * @as(f64, @floatFromInt(w)) };
++    var cfg = try Config.init(gpa, .{ .exact_width = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .speculate_early = false, .drafts = 4, .window_costs = &costs, .mtp_step_ms = 0.5, .hidden_rows = true, .batch_rows = 32, .max_streams = 8, .draft_streams = true, .draft_probabilities = true, .draft_cal = weight }, 16, 15);
++    defer cfg.deinit(gpa);
++    var target: fake.Fake = .{ .gpa = gpa, .wrong = openingMisses };
++    defer target.deinit();
++    var vtable = target.backend().vtable.*;
++    vtable.probabilities = headChances;
++    var clock: fake.FixedClock = .{};
++    var engine = Engine.init(gpa, &cfg, .{ .ptr = &target, .vtable = &vtable }, clock.clock());
++    defer engine.deinit();
++    var streams: [4]Stream = undefined;
++    for (streams[0..n]) |*s| s.* = try Stream.init(gpa, .{ .id = "s", .prompt = &replay_prompt, .max_new = max_new });
++    defer for (streams[0..n]) |*s| s.deinit(gpa);
++    for (streams[0..n]) |*s| try engine.addStream(s);
++    while (engine.activeCount() > 0) try engine.step();
++    for (streams[0..n]) |*s| {
++        var history: std.ArrayList(u32) = .empty;
++        defer history.deinit(gpa);
++        try history.appendSlice(gpa, &replay_prompt);
++        for (s.emitted()) |t| {
++            try std.testing.expectEqual(fake.next(history.items, null, history.items.len), t);
++            try history.append(gpa, t);
++        }
++        try std.testing.expectEqual(@as(usize, max_new), s.emitted().len);
++    }
++    return .{ .drafted = engine.drafted, .accepted = engine.accepted };
++}
++
++test "streams whose openings miss keep drafting through a shared reply (#146)" {
++    for ([_]usize{ 1, 2, 3, 4 }) |n| {
++        const off = try replay(n, 0.0, 400);
++        const on = try replay(n, 0.05, 400);
++        // before the fix: 1 stream recovered, 2-4 streams stalled at 4/0, 6/0, 4/0 drafted/accepted (off: 640/636 ...)
++        try std.testing.expect(off.accepted > 250 * n);
++        try std.testing.expect(on.accepted * 10 >= off.accepted * 9);
++    }
++}
+diff --git a/zig/src/core/lanes/fake.zig b/zig/src/core/lanes/fake.zig
+index 77d6f3cc1..4b6bef908 100644
+--- a/zig/src/core/lanes/fake.zig
++++ b/zig/src/core/lanes/fake.zig
+@@ -121,6 +121,7 @@ pub const Fake = struct {
+     scored: ?Scored = null, // draws rank every token, and the backend redraws rows (structured output)
+     windows: std.ArrayList(*Stream) = .empty, // the last verify's streams in window order
+     redraws: usize = 0,
++    wrong: ?*const fn (position: u64, level: usize) bool = null, // which head guesses miss (null: one now and then)
+ 
+     pub fn deinit(x: *Fake) void {
+         var it = x.lanes.valueIterator();
+@@ -342,7 +343,8 @@ pub const Fake = struct {
+             for (0..r.depth) |j| {
+                 const at = r.position + j;
+                 var t = x.targetNext(guess.items, r.stream.sampling, at);
+-                if ((at *% 2654435761 + j) % 5 == 0) t = (t + 1) % vocab; // a wrong guess now and then
++                const miss = if (x.wrong) |wrong| wrong(at, j) else (at *% 2654435761 + j) % 5 == 0; // a wrong guess now and then
++                if (miss) t = (t + 1) % vocab;
+                 try l.held.append(x.gpa, t);
+                 try guess.append(x.gpa, t);
+             }
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index c2e3a6b82..888c197a5 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -441,7 +441,10 @@ pub const Stream = struct {
+             s.cal_kept = (1.0 - w) * s.cal_kept + w * realised;
+             s.cal_sum = (1.0 - w) * s.cal_sum + w * expected;
+         } else {
+-            s.cal_kept = realised;
++            // the first round folds into the chances' own prediction at weight `w`, as every later round does: one
++            // missed opening verify must not take a cold stream to the floor, where a shared round grants it no
++            // drafts and so no verify that could lift it again (#146)
++            s.cal_kept = (1.0 - w) * expected + w * realised;
+             s.cal_sum = expected;
+         }
+         s.cal_c = survival(s.cal_raw[0..n], s.cal_kept / s.cal_sum * expected);
+-- 
+2.56.1
+
