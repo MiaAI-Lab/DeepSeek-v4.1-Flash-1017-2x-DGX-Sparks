@@ -5,6 +5,7 @@
 #   3. the defaults below
 # The loading of local.sh and .env is the GLM-5.3-Flash recipe's (MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold).
 _cfg_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+[[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || export PATH="$HOME/.local/bin:$PATH"
 if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   declare -A _cfg_env=()
   while IFS= read -r _n; do _cfg_env[$_n]=${!_n}; done < <(compgen -e)
@@ -181,6 +182,11 @@ DATA_SUB="tensorfold-dsv41/${MODEL_REVISION:0:8}"
 [[ "$ABLIT" != 1 ]] || DATA_SUB+="-ablit-${ABLIT_REVISION:0:8}"
 DATA_DIR="$HF_CACHE/$DATA_SUB"
 KIT_SUB="tensorfold-dsv41/kit-${KIT_REF:0:8}"
+# Opt-in recurrent-depth loop adapters (Jason Titus's R5-A@300 and v4.1@60 checkpoints; ~140 MB each, staged under
+# HF_CACHE only when LOOP_PRESET!=stock / TF_DS_LOOP>=2 so rank 1 reads them over the existing read-only NFS volume).
+LOOP_ADAPTER_ID="${LOOP_ADAPTER_ID:-sliderforthewin/Looped-DeepSeek-V4.1-Flash}"
+LOOP_ADAPTER_REVISION="${LOOP_ADAPTER_REVISION:-d5e365f06811171207f852a415678db3db4d2b28}"
+LOOP_ADAPTERS_SUB="${LOOP_ADAPTERS_SUB:-dsv41-loop-adapters}"
 # The worker reads this Spark's HF_CACHE over NFS (the recipe's only mode: one copy of the 196 GiB checkpoint, here): a
 # read-only docker volume NFS_VOLUME on the worker that prepare.sh creates (no sudo there). This Spark must export
 # NFS_PATH (default: HF_CACHE; "/" for an NFSv4 export with fsid=0) to the worker's address on its link. NFS_SERVER: the
@@ -246,6 +252,7 @@ MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 # KV_SHARD_DECODE; it builds on POOL above): defaults, checks and their mapping to the engine's flags and variables in
 # scripts/port.sh (docs/PORT-RECIPE.md).
 source "$_cfg_root/scripts/port.sh"
+source "$_cfg_root/scripts/loop.sh"
 
 # Colours only on a terminal.
 _c() { [[ -t "$1" ]] && printf '\033[%sm' "$2" || true; }
@@ -295,6 +302,7 @@ prepared_state() {
      "w=$(worker_host 1)" "wengram=$WORKER_ENGRAM_DIR" "wcache=$WORKER_CACHE_DIR" "ablit=$ABLIT"
      "overlay=$( [[ "$ABLIT" == 1 ]] && echo "$ABLIT_ID@$ABLIT_REVISION+stock-dtypes" || echo none)"
      "hf=$HF_CACHE" "nfs_path=$NFS_PATH" "nfs_volume=$NFS_VOLUME" "template=$tpl")
+  ! loop_on || f+=("loop_adapters=$LOOP_ADAPTER_ID@$LOOP_ADAPTER_REVISION")
   for i in 2 3; do [[ -z "$(worker_host "$i")" ]] || f+=("w$i=$(worker_host "$i")"); done
   for i in 1 2 3; do f+=("nfs$i=$(wval NFS_SERVER "$i")"); done
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)   # (a subshell: the caller's locale is left as it was)

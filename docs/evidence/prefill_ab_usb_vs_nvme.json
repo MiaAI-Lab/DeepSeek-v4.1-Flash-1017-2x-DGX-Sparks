@@ -1,0 +1,22 @@
+{
+  "experiment": "rank1_engram_storage_ab",
+  "date": "2026-12-05",
+  "image": "tensorfold-dsv41:exl3-tp2-loop-12324535b1cd",
+  "preset": "r5a",
+  "context": 1048576,
+  "storage_4k_odirect_latency": {
+    "rank1_usb_nvme_enclosure": {"us_per_4k": 293.6, "iops": 3406},
+    "rank1_internal_pcie_nvme": {"us_per_4k": 76.7, "iops": 13039, "ratio": 3.83}
+  },
+  "before_usb_nvme_engram": {
+    "pt_7693": {"median_prefill_tps": 1057.1, "runs": [{"pf_s": 7.238, "pf_tps": 1062.9, "ttft_s": 7.253}, {"pf_s": 7.318, "pf_tps": 1051.2, "ttft_s": 7.327}]},
+    "pt_15373": {"median_prefill_tps": 1043.9, "runs": [{"pf_s": 14.717, "pf_tps": 1044.6, "ttft_s": 14.747}, {"pf_s": 14.736, "pf_tps": 1043.2, "ttft_s": 14.764}]},
+    "pt_30733": {"median_prefill_tps": 1025.4, "runs": [{"pf_s": 29.958, "pf_tps": 1025.9, "ttft_s": 30.003}, {"pf_s": 29.986, "pf_tps": 1024.9, "ttft_s": 30.032}]}
+  },
+  "after_internal_nvme_engram": {
+    "pt_7693": {"median_prefill_tps": 2116.1, "speedup": 2.00, "runs": [{"pf_s": 3.759, "pf_tps": 2046.6, "ttft_s": 3.774}, {"pf_s": 3.520, "pf_tps": 2185.5, "ttft_s": 3.529}]},
+    "pt_15373": {"median_prefill_tps": 2249.3, "speedup": 2.15, "runs": [{"pf_s": 6.819, "pf_tps": 2254.5, "ttft_s": 6.848}, {"pf_s": 6.850, "pf_tps": 2244.1, "ttft_s": 6.867}]},
+    "pt_30733": {"median_prefill_tps": 2280.8, "speedup": 2.22, "runs": [{"pf_s": 13.474, "pf_tps": 2280.9, "ttft_s": 13.519}, {"pf_s": 13.475, "pf_tps": 2280.7, "ttft_s": 13.521}]},
+    "effort_high_T2_pt_11309": {"prefill_tps": 2108.7, "pf_s": 5.36, "decode_tps": 51.8}
+  }
+}

@@ -455,8 +455,9 @@ class PreparedState(ScriptTest):
         self.assertIn("chat_template", out)
 
     def test_marker_does_not_depend_on_the_locale(self):
+        utf8_loc = "C.UTF-8" if "C.utf8" in subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout else "en_US.UTF-8"
         a = self.state({"HF_CACHE": "/data/\u00e5", "LC_ALL": "C"})
-        b = self.state({"HF_CACHE": "/data/\u00e5", "LC_ALL": "en_US.UTF-8"})
+        b = self.state({"HF_CACHE": "/data/\u00e5", "LC_ALL": utf8_loc})
         self.assertEqual(a, b)
 
     def test_writing_the_marker(self):
@@ -488,7 +489,7 @@ class PreparedState(ScriptTest):
         self.assertEqual(marker.read_text(), "model=valid-before\n")
 
     def test_existing_fields_still_change_marker(self):
-        for var, value in [("ABLIT", "1"), ("WORKER_ENGRAM_DIR", "/other/engram"), ("WORKER_CACHE_DIR", "/other/cache"), ("WORKER2", "w9")]:
+        for var, value in [("ABLIT", "1"), ("WORKER_ENGRAM_DIR", "/other/engram"), ("WORKER_CACHE_DIR", "/other/cache"), ("WORKER2", "w9"), ("LOOP_PRESET", "r5a")]:
             with self.subTest(var=var):
                 self.assertChanges({var: value})
 
