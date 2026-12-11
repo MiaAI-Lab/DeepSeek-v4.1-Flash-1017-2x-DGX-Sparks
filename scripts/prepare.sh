@@ -147,6 +147,30 @@ if [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1017 ]]; then
   done
 fi
 log "Engram: $ESNAP ($(du -shL "$ESNAP" | cut -f1))"
+
+# ---------------------------------------------------------------- 3b. opt-in recurrent-depth loop adapters (R5-A@300 and v4.1@60)
+if loop_on; then
+  LOOP_ADAPTERS_DIR="$HF_CACHE/$LOOP_ADAPTERS_SUB"
+  mkdir -p "$LOOP_ADAPTERS_DIR"
+  for ckpt in r5a-000300 v41-000060; do
+    if [[ -s "$LOOP_ADAPTERS_DIR/$ckpt/loop.json" && -s "$LOOP_ADAPTERS_DIR/$ckpt/entry.safetensors" ]]; then
+      log "Loop adapter $ckpt: ready ($LOOP_ADAPTERS_DIR/$ckpt)"
+    else
+      log "Downloading loop adapter $ckpt from $LOOP_ADAPTER_ID @ ${LOOP_ADAPTER_REVISION:0:8} (~140 MB)"
+      hf download "$LOOP_ADAPTER_ID" --revision "$LOOP_ADAPTER_REVISION" --cache-dir "$HF_CACHE/hub" \
+        --include "checkpoints/$ckpt/*" >/dev/null ||
+        die "could not download loop adapter $ckpt from $LOOP_ADAPTER_ID"
+      asnap="$HF_CACHE/hub/models--${LOOP_ADAPTER_ID//\//--}/snapshots/$LOOP_ADAPTER_REVISION/checkpoints/$ckpt"
+      [[ -s "$asnap/loop.json" && -s "$asnap/entry.safetensors" ]] || die "loop adapter snapshot incomplete: $asnap"
+      rm -rf "$LOOP_ADAPTERS_DIR/$ckpt.new" && mkdir -p "$LOOP_ADAPTERS_DIR/$ckpt.new"
+      cp -rL --no-preserve=mode "$asnap/." "$LOOP_ADAPTERS_DIR/$ckpt.new/"
+      chmod -R u=rwX,go=rX "$LOOP_ADAPTERS_DIR/$ckpt.new"
+      rm -rf "$LOOP_ADAPTERS_DIR/$ckpt" && mv "$LOOP_ADAPTERS_DIR/$ckpt.new" "$LOOP_ADAPTERS_DIR/$ckpt"
+      log "Loop adapter $ckpt: staged in $LOOP_ADAPTERS_DIR/$ckpt"
+    fi
+  done
+fi
+
 # a container's view of HF_CACHE (the snapshot's files are links into ../../blobs)
 in_hf() { docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$HF_CACHE:/hf" "$@"; }
 
@@ -259,14 +283,19 @@ log "Served folder: $VIEW (the checkpoint linked, the recipe's chat template)"
 
 # ---------------------------------------------------------------- 6. the worker's NFS volume
 manifest() {  # the files a rank reads, with their sizes, as paths under HF_CACHE
-  (cd "$HF_CACHE" && find -L "hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)" \
-     "hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)" "$DATA_SUB" "$KIT_SUB/kit" \
-     -path '*/.git' -prune -o -type f -printf '%p %s\n' | LC_ALL=C sort)
+  local paths=("hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)"
+               "hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)" "$DATA_SUB" "$KIT_SUB/kit")
+  ! loop_on || paths+=("$LOOP_ADAPTERS_SUB")
+  (cd "$HF_CACHE" && find -L "${paths[@]}" -path '*/.git' -prune -o -type f -printf '%p %s\n' | LC_ALL=C sort)
 }
 want=$(manifest)
 ensure_nfs_volume 1
 worker_files_check 1
-have=$(worker 1 "docker run --rm --network none -v '$NFS_VOLUME:/hf:ro' -w /hf --entrypoint find '$IMAGE' -L 'hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)' 'hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)' '$DATA_SUB' '$KIT_SUB/kit' -path '*/.git' -prune -o -type f -printf '%p %s\n'" 2>/dev/null | LC_ALL=C sort || true)
+_nfs_paths=("hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)"
+            "hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)" "$DATA_SUB" "$KIT_SUB/kit")
+! loop_on || _nfs_paths+=("$LOOP_ADAPTERS_SUB")
+_nfs_q=$(printf '%q ' "${_nfs_paths[@]}")
+have=$(worker 1 "docker run --rm --network none -v '$NFS_VOLUME:/hf:ro' -w /hf --entrypoint find '$IMAGE' -L ${_nfs_q}-path '*/.git' -prune -o -type f -printf '%p %s\n'" 2>/dev/null | LC_ALL=C sort || true)
 [[ "$have" == "$want" ]] || { diff <(printf '%s\n' "$want") <(printf '%s\n' "$have") | head -10 >&2
   die "$(worker_host 1) does not see every file over NFS ($NFS_VOLUME)"; }
 log "Worker ($(worker_host 1)) reads the checkpoint, the kit and rank 0's files over NFS"

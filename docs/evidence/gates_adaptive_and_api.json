@@ -1,0 +1,413 @@
+{
+  "gate_a1_adaptive_1M": {
+    "gate": "A1",
+    "health_after": {
+      "status": "ok",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "model_ids": [
+        "DeepSeek-V4.1-Flash-1017"
+      ],
+      "max_batch_size": 4,
+      "warming": false,
+      "prompt_tokens_total": 17024,
+      "cached_tokens_total": 0,
+      "generation_tokens_total": 19918,
+      "memory": {
+        "active": 113395407140,
+        "cache": 0,
+        "peak": 113395407140
+      },
+      "live": {
+        "connections": 0,
+        "waiting": 0,
+        "decode_tokens_per_second": 0.0,
+        "prefill_tokens_per_second": 0.0
+      },
+      "pair": {
+        "service_refused": 0,
+        "pair_failed": 0,
+        "busy_ms": 0,
+        "stall_ms": 120000,
+        "stalled": false,
+        "broken": false
+      }
+    },
+    "a1_1_fast_no_think_median_tok_s": 70.81,
+    "a1_1_fast_no_think_runs": [
+      {
+        "tok": 256,
+        "wall_s": 7.075,
+        "tok_s": 36.18
+      },
+      {
+        "tok": 256,
+        "wall_s": 4.022,
+        "tok_s": 63.64
+      },
+      {
+        "tok": 256,
+        "wall_s": 3.535,
+        "tok_s": 72.41
+      },
+      {
+        "tok": 256,
+        "wall_s": 2.722,
+        "tok_s": 94.04
+      },
+      {
+        "tok": 256,
+        "wall_s": 3.698,
+        "tok_s": 69.22
+      },
+      {
+        "tok": 256,
+        "wall_s": 2.923,
+        "tok_s": 87.58
+      }
+    ],
+    "a1_1_fast_medium_median_tok_s": 68.13,
+    "a1_1_greedy_exact": true,
+    "a1_2_deep_high_median_tok_s": 38.98,
+    "a1_2_deep_high_runs": [
+      {
+        "tok": 256,
+        "wall_s": 6.209,
+        "tok_s": 41.23
+      },
+      {
+        "tok": 256,
+        "wall_s": 6.994,
+        "tok_s": 36.6
+      },
+      {
+        "tok": 256,
+        "wall_s": 7.58,
+        "tok_s": 33.77
+      },
+      {
+        "tok": 256,
+        "wall_s": 6.215,
+        "tok_s": 41.19
+      },
+      {
+        "tok": 256,
+        "wall_s": 6.962,
+        "tok_s": 36.77
+      },
+      {
+        "tok": 256,
+        "wall_s": 5.713,
+        "tok_s": 44.81
+      }
+    ],
+    "a1_3_mixed_c4_wall_s": 15.334,
+    "a1_3_mixed_c4_streams": {
+      "fast_0": {
+        "tok": 256,
+        "wall_s": 10.204,
+        "tok_s": 25.09,
+        "nonempty": true
+      },
+      "fast_1": {
+        "tok": 256,
+        "wall_s": 15.333,
+        "tok_s": 16.7,
+        "nonempty": true
+      },
+      "deep_0": {
+        "tok": 256,
+        "wall_s": 15.213,
+        "tok_s": 16.83,
+        "nonempty": true
+      },
+      "deep_1": {
+        "tok": 256,
+        "wall_s": 13.578,
+        "tok_s": 18.85,
+        "nonempty": true
+      }
+    },
+    "a1_4_adaptive_accuracy": {
+      "3714": {
+        "effort": "medium",
+        "passed": true,
+        "completion_tokens": 6458,
+        "wall_s": 100.334,
+        "tok_s": 64.36,
+        "finish_reason": "stop",
+        "code_extracted": true
+      },
+      "abc390_g": {
+        "effort": "high",
+        "passed": true,
+        "completion_tokens": 8144,
+        "wall_s": 212.592,
+        "tok_s": 38.31,
+        "finish_reason": "stop",
+        "code_extracted": true
+      }
+    }
+  },
+  "gate_a2_think_only_1M": {
+    "gate": "A2",
+    "health_after": {
+      "status": "ok",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "model_ids": [
+        "DeepSeek-V4.1-Flash-1017"
+      ],
+      "max_batch_size": 4,
+      "warming": false,
+      "prompt_tokens_total": 685,
+      "cached_tokens_total": 0,
+      "generation_tokens_total": 11352,
+      "memory": {
+        "active": 113395407140,
+        "cache": 0,
+        "peak": 113395407140
+      },
+      "live": {
+        "connections": 0,
+        "waiting": 0,
+        "decode_tokens_per_second": 107.0,
+        "prefill_tokens_per_second": 0.0
+      },
+      "pair": {
+        "service_refused": 0,
+        "pair_failed": 0,
+        "busy_ms": 0,
+        "stall_ms": 120000,
+        "stalled": false,
+        "broken": false
+      }
+    },
+    "runs": [
+      {
+        "wall_s": 22.3,
+        "ttft_s": 0.483,
+        "completion_tokens": 1536,
+        "reasoning_tokens": 257,
+        "content_tokens": 1279,
+        "reasoning_chars": 1077,
+        "content_chars": 5396,
+        "r_events": 99,
+        "c_events": 323,
+        "r_phase_s": 7.001,
+        "c_phase_s": 14.815,
+        "r_chars_per_s": 153.8,
+        "c_chars_per_s": 364.2,
+        "r_tok_per_s": 36.71,
+        "c_tok_per_s": 86.33
+      },
+      {
+        "wall_s": 20.955,
+        "ttft_s": 0.417,
+        "completion_tokens": 1536,
+        "reasoning_tokens": 257,
+        "content_tokens": 1279,
+        "reasoning_chars": 1043,
+        "content_chars": 5262,
+        "r_events": 75,
+        "c_events": 320,
+        "r_phase_s": 5.873,
+        "c_phase_s": 14.663,
+        "r_chars_per_s": 177.6,
+        "c_chars_per_s": 358.9,
+        "r_tok_per_s": 43.76,
+        "c_tok_per_s": 87.23
+      },
+      {
+        "wall_s": 20.272,
+        "ttft_s": 0.398,
+        "completion_tokens": 1536,
+        "reasoning_tokens": 257,
+        "content_tokens": 1279,
+        "reasoning_chars": 1204,
+        "content_chars": 5069,
+        "r_events": 100,
+        "c_events": 264,
+        "r_phase_s": 7.022,
+        "c_phase_s": 12.85,
+        "r_chars_per_s": 171.5,
+        "c_chars_per_s": 394.5,
+        "r_tok_per_s": 36.6,
+        "c_tok_per_s": 99.53
+      }
+    ],
+    "median_r_tok_s": 36.71,
+    "median_c_tok_s": 87.23,
+    "median_r_chars_s": 171.5,
+    "median_c_chars_s": 364.2
+  },
+  "gate_cache_1M": {
+    "gate": "CACHE",
+    "t1_high_cold": {
+      "effort": "high",
+      "prompt_tokens": 19239,
+      "cached_tokens": 0,
+      "completion_tokens": 16,
+      "wall_s": 19.492
+    },
+    "t2_high_warm": {
+      "effort": "high",
+      "prompt_tokens": 19239,
+      "cached_tokens": 18432,
+      "completion_tokens": 16,
+      "wall_s": 1.566
+    },
+    "t3_med_cold": {
+      "effort": "medium",
+      "prompt_tokens": 19239,
+      "cached_tokens": 0,
+      "completion_tokens": 16,
+      "wall_s": 19.335
+    },
+    "t4_med_warm": {
+      "effort": "medium",
+      "prompt_tokens": 19239,
+      "cached_tokens": 18432,
+      "completion_tokens": 16,
+      "wall_s": 1.309
+    },
+    "t2_cache_hit": true,
+    "t1_t2_isolated": true,
+    "t1_cache_hit": true,
+    "pair_failed": 0
+  },
+  "gate_long_context_needle": {
+    "model": "DeepSeek-V4.1-Flash-1017",
+    "timestamp": "2026-12-02T17:08:35Z",
+    "checks": [
+      {
+        "name": "thinking_off",
+        "passed": true,
+        "wall_s": 0.22,
+        "reasoning_len": 0
+      },
+      {
+        "name": "tool_call",
+        "passed": true,
+        "finish_reason": "tool_calls",
+        "wall_s": 1.57,
+        "tool_calls": [
+          {
+            "id": "call_49968ba1b1a7fcfc6f13f1b7",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": "{\"city\":\"Bucharest\"}"
+            }
+          }
+        ]
+      },
+      {
+        "name": "needle_55k",
+        "passed": true,
+        "expected": "PASSKEY-48291736",
+        "prompt_tokens": 65310,
+        "completion_tokens": 8,
+        "wall_s": 89.42
+      },
+      {
+        "name": "needle_105k",
+        "passed": true,
+        "expected": "PASSKEY-91730462",
+        "prompt_tokens": 126206,
+        "completion_tokens": 8,
+        "wall_s": 184.26
+      }
+    ]
+  },
+  "gate_b2_api_conformance": {
+    "gate_b2": "PASS",
+    "logprobs": {
+      "validation_400": "PASS",
+      "max_diff_draft_vs_serial": 0.0,
+      "max_diff_stream_vs_sync": 0.0,
+      "thinking_alignment": "PASS"
+    },
+    "structured_json": {
+      "passed": 12,
+      "total": 12,
+      "leaks": 0
+    },
+    "tools": {
+      "passed": 8,
+      "total": 8,
+      "leaks": 0
+    },
+    "speed_logprobs_false": {
+      "rates_tok_s": [
+        92.696,
+        67.5,
+        75.64,
+        102.724
+      ],
+      "median_tok_s": 84.168,
+      "mean_tok_s": 84.64
+    },
+    "latency_overhead_pct": -135.864,
+    "json_details": [
+      {
+        "name": "json_obj_1_city",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_obj_2_math_stream",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_obj_3_fence_bait",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_obj_4_stream_fence_bait",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_obj_5_thinking_sync",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_obj_6_thinking_stream",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_1_person",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_2_stream_server",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_3_nested",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_4_stream_items",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_5_thinking_sync",
+        "status": "PASS",
+        "sampling": "greedy"
+      },
+      {
+        "name": "json_schema_6_thinking_stream",
+        "status": "PASS",
+        "sampling": "greedy"
+      }
+    ]
+  }
+}

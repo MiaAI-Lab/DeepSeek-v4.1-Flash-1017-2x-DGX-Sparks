@@ -1,0 +1,1623 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 92a7349..9f518e1 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -9,6 +9,9 @@ pub const Id = u64;
+ /// One request's sampling (Python's exact_sampling.Sampling); a request without one decodes greedily.
+ pub const Sampling = lanes.Sampling;
+ 
++/// Per-token log-probability record returned when Request.logprobs is true.
++pub const TokenLogprob = lanes.stream.TokenLogprob;
++
+ /// A prompt's reproducible seed (``seed_for``), for requests that name none.
+ pub const seedFor = lanes.sampling.seedFor;
+ 
+@@ -84,6 +87,8 @@ pub const Request = struct {
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: ?u32 = null,
++    /// Optional explicit initial think_open state (null: stream default).
++    think_open: ?bool = null,
+     /// The offered tools as JSON text, for drafters that propose a call's structure; empty: no tools.
+     tools_json: []const u8 = "",
+     /// Set only when ``Info`` says the engine enforces it.
+@@ -93,6 +98,9 @@ pub const Request = struct {
+     loop_guard: bool = false,
+     /// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=margin).
+     loop_policy: u8 = 0,
++    /// Compute per-token logprobs (+ up to top_logprobs alternatives, 0..20) when Info.logprobs is true.
++    logprobs: bool = false,
++    top_logprobs: u8 = 0,
+ 
+     /// What the prompt cache matches and keeps under: `cache_key`, or the prompt when it has none.
+     pub fn cacheKey(r: *const Request) []const u32 {
+@@ -122,6 +130,8 @@ pub const Stats = struct {
+ pub const Event = union(enum) {
+     /// The prompt is in the cache: ``cached`` of its tokens came from a kept prefix.
+     prefilled: u32,
++    /// Per-token logprobs matching the immediately following ``tokens`` event (only when Request.logprobs is true).
++    token_logprobs: []const TokenLogprob,
+     /// Tokens committed for this request, in order; valid only during the call.
+     tokens: []const u32,
+     /// The reply ended; nothing follows. ``message`` says why a failed reply failed.
+@@ -149,6 +159,10 @@ pub const Info = struct {
+     /// The engine observes loop_guard requests in its lane stream.
+     loop_guard: bool = false,
+     structures: bool = false,
++    /// Engine supports OpenAI-compatible json_object/json_schema mode with exact sampling + fence stripping.
++    json_mode: bool = false,
++    /// Engine computes per-token logprobs / top_logprobs (0..20) on request.
++    logprobs: bool = false,
+     /// The engine keeps prompt states between requests, so a reply's `prefilled` counts the tokens it restored.
+     prompt_cache: bool = false,
+     /// Prompt rows a prefill chunk at most, for the server's chunk starts (0: the engine cuts prompts itself).
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index a946fb0..20ee9b8 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -459,6 +459,11 @@ pub const LaneHost = struct {
+     fn send(h: *LaneHost, job: *Job) void {
+         const emitted = job.stream.emitted();
+         if (emitted.len > job.delivered) {
++            if (job.stream.logprobs) {
++                const lps = job.stream.emittedLogprobs();
++                const hi = @min(emitted.len, lps.len);
++                if (hi > job.delivered) emit(job, .{ .token_logprobs = lps[job.delivered..hi] });
++            }
+             emit(job, .{ .tokens = emitted[job.delivered..] });
+             h.noteDecoded(emitted.len - job.delivered);
+             job.delivered = emitted.len;
+@@ -656,6 +661,7 @@ pub const LaneHost = struct {
+             .think_budget = r.think_budget,
+             .think_close = r.think_close,
+             .think_end = if (r.think_end) |t| t else -1,
++            .think_open = r.think_open,
+             .loop_guard = r.loop_guard,
+             .loop_policy = switch (r.loop_policy) {
+                 1 => .off,
+@@ -663,6 +669,8 @@ pub const LaneHost = struct {
+                 3 => .margin,
+                 else => .always,
+             },
++            .logprobs = r.logprobs,
++            .top_logprobs = r.top_logprobs,
+             .call = if (r.call) |c| .{
+                 .opener = c.opener,
+                 .think_open = if (c.think_open) |t| t else -1,
+@@ -803,7 +811,7 @@ pub const LaneHost = struct {
+     fn loneFits(h: *LaneHost, job: *Job) bool {
+         const r = job.request;
+         const lone = h.lone orelse return false;
+-        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or r.call != null or r.structure != null) return false;
++        if ((r.sampling != null and !lone.sampled) or !r.drafts or r.think_budget > 0 or r.loop_guard or r.call != null or r.structure != null or r.logprobs) return false;
+         h.lock();
+         defer h.unlock();
+         return h.admitted.items.len == 1 and h.queued.items.len == 0 and h.cancels.items.len == 0 and h.core.activeCount() == 0 and h.waitingCount() == 0;
+diff --git a/zig/src/core/lane_host_reuse_test.zig b/zig/src/core/lane_host_reuse_test.zig
+index afb3084..999c4e5 100644
+--- a/zig/src/core/lane_host_reuse_test.zig
++++ b/zig/src/core/lane_host_reuse_test.zig
+@@ -51,6 +51,7 @@ test "a lane host resumes a conversation from its kept prompt state and reports
+             defer b.mutex.unlock(std.testing.io);
+             switch (e.*) {
+                 .prefilled => |c| b.cached = c,
++                .token_logprobs => {},
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                 .finished => |f| b.done = f.reason,
+             }
+@@ -151,6 +152,7 @@ test "a turn's mark evicting the state it resumed from: the hit is reported firs
+             defer b.mutex.unlock(std.testing.io);
+             switch (e.*) {
+                 .prefilled => |c| b.cached = c,
++                .token_logprobs => {},
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                 .finished => |f| b.done = f.reason,
+             }
+@@ -240,6 +242,7 @@ test "a prompt with an image resumes when its image is the same, and not past th
+             defer b.mutex.unlock(std.testing.io);
+             switch (e.*) {
+                 .prefilled => |c| b.cached = c,
++                .token_logprobs => {},
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                 .finished => |f| b.done = f.reason,
+             }
+@@ -372,6 +375,7 @@ test "a turn resuming its kept state cuts in when the tokens it computes fit cut
+             defer b.mutex.unlock(io);
+             switch (e.*) {
+                 .prefilled => |c| b.cached = c,
++                .token_logprobs => {},
+                 .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+                 .finished => |f| b.done = f.reason,
+             }
+diff --git a/zig/src/core/lane_host_tier_test.zig b/zig/src/core/lane_host_tier_test.zig
+index b7c907e..a1c1c6a 100644
+--- a/zig/src/core/lane_host_tier_test.zig
++++ b/zig/src/core/lane_host_tier_test.zig
+@@ -27,6 +27,7 @@ pub const Box = struct {
+         defer b.mutex.unlock(io);
+         switch (e.*) {
+             .prefilled => |c| b.cached = c,
++            .token_logprobs => {},
+             .tokens => |t| b.tokens.appendSlice(gpa, t) catch {},
+             .finished => |f| b.done = f.reason,
+         }
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index b7ef5b3..dc82791 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -1,6 +1,7 @@
+ //! What the round loop asks a backend (Metal, CUDA or the fake) to compute; drawn tokens stay on the GPU behind handles.
+ const std = @import("std");
+ const Stream = @import("stream.zig").Stream;
++const TokenLogprob = @import("stream.zig").TokenLogprob;
+ const Shape = @import("shape.zig").Shape;
+ const Held = @import("stream.zig").Held;
+ 
+@@ -26,7 +27,7 @@ pub const Window = struct {
+ pub const Alternative = struct { tokens: [4]u32, probs: [4]f64 };
+ 
+ /// A window's results: each row's drawn token and the held drafts the forward verified (host drafts echo back).
+-pub const Verified = struct { sampled: []u32, drafts: []u32 };
++pub const Verified = struct { sampled: []u32, drafts: []u32, logprobs: ?[]TokenLogprob = null };
+ 
+ /// Absorb a stream's kept rows into its draft head and hold `depth` drafts for its next round.
+ pub const DraftRequest = struct {
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index cc34e03..7bdd5cc 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -190,6 +190,11 @@ pub const Engine = struct {
+             try trail.event(e, &.{ f("ev", str("first")), f("stream", str(s.id)), f("position", int(position)), f("drawn", int(first)), f("token", int(value)) });
+         }
+         _ = try s.commit(e.gpa, &.{value});
++        if (s.logprobs) {
++            var lp = s.first_logprob orelse sm.TokenLogprob{ .token = value, .logprob = 0.0 };
++            lp.token = value;
++            try s.token_logprobs.append(e.gpa, lp);
++        }
+         s.pending = value;
+         try trail.resolve(e);
+         if (s.finished) {
+@@ -324,11 +329,11 @@ pub const Engine = struct {
+         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null;
+         const windows = [_]be.Window{try win.build(e, plan, early)};
+         const rows = windows[0].rows();
+-        var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1) }};
++        var out = [_]be.Verified{.{ .sampled = try a.alloc(u32, rows), .drafts = try a.alloc(u32, rows - 1), .logprobs = if (s.logprobs) try a.alloc(sm.TokenLogprob, rows) else null }};
+         try e.backend.verify(&windows, &out);
+         const tokens = try win.tokens(e, windows[0], out[0]);
+         const parents = try win.rowParents(e, windows[0]);
+-        const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions);
++        const o = try e.conclude(s, plan, out[0].sampled, tokens, parents, windows[0].positions, out[0].logprobs);
+         if (o.path.len < rows or plan.parents != null) try e.backend.keep(&windows, &.{o.path});
+         const held_levels = s.held_levels;
+         if (e.cfg.family_mtp and s.drafts) {
+@@ -377,7 +382,7 @@ pub const Engine = struct {
+         var total: u64 = 0;
+         for (plans, windows, out) |p, *w, *o| {
+             w.* = try win.build(e, p, false);
+-            o.* = .{ .sampled = try a.alloc(u32, w.rows()), .drafts = try a.alloc(u32, w.rows() - 1) };
++            o.* = .{ .sampled = try a.alloc(u32, w.rows()), .drafts = try a.alloc(u32, w.rows() - 1), .logprobs = if (p.stream.logprobs) try a.alloc(sm.TokenLogprob, w.rows()) else null };
+             total += w.rows();
+         }
+         try e.backend.verify(windows, out);
+@@ -385,7 +390,7 @@ pub const Engine = struct {
+         const paths = try a.alloc([]const u32, plans.len);
+         for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
+             const tokens = try win.tokens(e, w, o);
+-            oc.* = try e.conclude(p.stream, p, o.sampled, tokens, try win.rowParents(e, w), w.positions);
++            oc.* = try e.conclude(p.stream, p, o.sampled, tokens, try win.rowParents(e, w), w.positions, o.logprobs);
+             path.* = oc.path;
+             const rows: u32 = @intCast(w.rows());
+             p.stream.min_rows = if (p.stream.min_rows == 0) rows else @min(p.stream.min_rows, rows);
+@@ -419,7 +424,7 @@ pub const Engine = struct {
+     }
+ 
+     /// Commit the target-sampled path (after the thinking budget's cut); the kept rows and their following tokens.
+-    fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, tokens: []const u32, parents: []const i32, positions: []const u64) !Outcome {
++    fn conclude(e: *Engine, s: *Stream, p: Plan, sampled: []const u32, tokens: []const u32, parents: []const i32, positions: []const u64, row_lps: ?[]const sm.TokenLogprob) !Outcome {
+         const a = e.arena.allocator();
+         const rows = tokens.len;
+         var path: []u32 = undefined;
+@@ -497,6 +502,14 @@ pub const Engine = struct {
+         }
+         s.rounds += 1;
+         const landed = try s.commit(e.gpa, committed.items);
++        if (s.logprobs) if (row_lps) |lps| {
++            for (0..landed) |j| {
++                const r_idx = if (j < path.len) path[j] else path[path.len - 1];
++                var lp = lps[r_idx];
++                if (lp.token != committed.items[j]) lp.token = committed.items[j];
++                try s.token_logprobs.append(e.gpa, lp);
++            }
++        };
+         const got = committed.items[0..landed];
+         if (s.finished and got.len < path.len) path = path[0 .. got.len + 1];
+         const keep = path.len;
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index 7368640..35eb3a5 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -248,3 +248,17 @@ test "a cut-in needs picture rows only for a picture ending past its resume poin
+     try std.testing.expect(Engine.picturesPast(&img, 0)); // a fresh pass
+     try std.testing.expect(!Engine.picturesPast(&.{}, 0));
+ }
++
++test "Stream logprobs collects first_logprob and top_logprobs clamp cleanly" {
++    var s = try sm.Stream.init(gpa, .{
++        .id = "lp",
++        .prompt = &.{1},
++        .max_new = 4,
++        .logprobs = true,
++        .top_logprobs = 25, // clamped to max_top_logprobs (20)
++    });
++    defer s.deinit(gpa);
++    try std.testing.expect(s.logprobs);
++    try std.testing.expectEqual(@as(u8, 20), s.top_logprobs);
++    try std.testing.expectEqual(@as(usize, 0), s.emittedLogprobs().len);
++}
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 662fa6f..cea8e9b 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -25,6 +25,18 @@ pub const Mode = enum { pipe, drain, verify, exit };
+ /// Per-request recurrent-loop policy (Track 1A / Track 1B / Track 2A).
+ pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, margin = 3 };
+ 
++/// Maximum top_logprobs per generated token (OpenAI /v1/chat/completions limit: 0..20).
++pub const max_top_logprobs: usize = 20;
++
++/// Per-token log-probability record emitted when `Stream.logprobs` is true.
++pub const TokenLogprob = struct {
++    token: u32,
++    logprob: f32,
++    top_tokens: [max_top_logprobs]u32 = @splat(0),
++    top_logprobs: [max_top_logprobs]f32 = @splat(0),
++    top_len: u8 = 0,
++};
++
+ pub const loop_max_period: usize = 8;
+ pub const loop_min_run: usize = 256;
+ pub const loop_warm_in: usize = 64;
+@@ -141,6 +153,8 @@ pub const Spec = struct {
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     loop_guard: bool = false,
+     loop_policy: LoopPolicy = .always,
++    logprobs: bool = false,
++    top_logprobs: u8 = 0,
+     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
+     reuse: Reuse = .{},
+     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
+@@ -180,6 +194,10 @@ pub const Stream = struct {
+     think_open: bool,
+     loop_guard: bool,
+     loop_policy: LoopPolicy = .always,
++    logprobs: bool = false,
++    top_logprobs: u8 = 0,
++    first_logprob: ?TokenLogprob = null,
++    token_logprobs: std.ArrayList(TokenLogprob) = .empty,
+     loop_period: ?u32 = null,
+     chunks: []const u32,
+     reuse: Reuse = .{},
+@@ -250,6 +268,8 @@ pub const Stream = struct {
+             .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.loop_policy == .think_only) and spec.think_end >= 0)),
+             .loop_guard = spec.loop_guard,
+             .loop_policy = spec.loop_policy,
++            .logprobs = spec.logprobs,
++            .top_logprobs = @min(spec.top_logprobs, max_top_logprobs),
+             .chunks = spec.chunks,
+             .reuse = spec.reuse,
+             .images = spec.images,
+@@ -283,6 +303,7 @@ pub const Stream = struct {
+     pub fn deinit(s: *Stream, gpa: Allocator) void {
+         if (s.gate) |*g| g.deinit(gpa);
+         s.context.deinit(gpa);
++        s.token_logprobs.deinit(gpa);
+         s.force.deinit(gpa);
+         s.dropRoundState(gpa);
+     }
+@@ -318,6 +339,10 @@ pub const Stream = struct {
+         return s.context.items[s.prompt_len..];
+     }
+ 
++    pub fn emittedLogprobs(s: *const Stream) []const TokenLogprob {
++        return s.token_logprobs.items;
++    }
++
+     pub fn budgetLeft(s: *const Stream) i64 {
+         return @as(i64, s.max_new) - @as(i64, @intCast(s.emitted().len));
+     }
+diff --git a/zig/src/core/prompt_cache_media_test.zig b/zig/src/core/prompt_cache_media_test.zig
+index d7f9147..c593257 100644
+--- a/zig/src/core/prompt_cache_media_test.zig
++++ b/zig/src/core/prompt_cache_media_test.zig
+@@ -52,6 +52,7 @@ const Box = struct {
+         defer b.mutex.unlock(io);
+         switch (e.*) {
+             .prefilled => |c| b.cached = c,
++            .token_logprobs => {},
+             .tokens => {},
+             .finished => |f| b.done = f.reason,
+         }
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 70b29c0..c9093c2 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -348,6 +348,72 @@ pub fn place(used: []const [2]usize, size: usize, cap: usize) ?usize {
+     return null;
+ }
+ 
++/// Exact fp64 log_softmax for `tok` plus up to `top_k_raw` (0..20) highest-logprob alternatives.
++pub fn computeTokenLogprob(row: []const f32, tok: u32, top_k_raw: u8) lanes.stream.TokenLogprob {
++    const top_k: usize = @min(@as(usize, top_k_raw), lanes.stream.max_top_logprobs);
++    var max_val: f64 = -std.math.inf(f64);
++    for (row) |v| {
++        if (std.math.isFinite(v)) {
++            const d: f64 = v;
++            if (d > max_val) max_val = d;
++        }
++    }
++    var sum_exp: f64 = 0.0;
++    var top_ids: [lanes.stream.max_top_logprobs]u32 = @splat(0);
++    var top_vals: [lanes.stream.max_top_logprobs]f32 = @splat(-std.math.inf(f32));
++    var top_len: usize = 0;
++    for (row, 0..) |v, idx| {
++        if (!std.math.isFinite(v)) continue;
++        sum_exp += @exp(@as(f64, v) - max_val);
++        if (top_k > 0) {
++            if (top_len < top_k or v > top_vals[top_len - 1]) {
++                var pos: usize = if (top_len < top_k) top_len else top_k - 1;
++                if (top_len < top_k) top_len += 1;
++                while (pos > 0 and v > top_vals[pos - 1]) : (pos -= 1) {
++                    top_vals[pos] = top_vals[pos - 1];
++                    top_ids[pos] = top_ids[pos - 1];
++                }
++                top_vals[pos] = v;
++                top_ids[pos] = @intCast(idx);
++            }
++        }
++    }
++    const lse: f64 = if (sum_exp > 0.0) max_val + @log(sum_exp) else 0.0;
++    const tok_lp: f32 = if (tok < row.len and std.math.isFinite(row[tok]))
++        @floatCast(@as(f64, row[tok]) - lse)
++    else
++        -std.math.inf(f32);
++    var out: lanes.stream.TokenLogprob = .{
++        .token = tok,
++        .logprob = tok_lp,
++        .top_len = @intCast(top_len),
++    };
++    for (0..top_len) |i| {
++        out.top_tokens[i] = top_ids[i];
++        out.top_logprobs[i] = @floatCast(@as(f64, top_vals[i]) - lse);
++    }
++    return out;
++}
++
++test "computeTokenLogprob matches exact fp64 log_softmax and topk" {
++    const row = [_]f32{ 1.0, 3.0, 2.0, 3.0, -1.0 };
++    const lp = computeTokenLogprob(&row, 2, 3);
++    // sum_exp = e^-2 + 1 + e^-1 + 1 + e^-4
++    const max_v: f64 = 3.0;
++    const lse: f64 = max_v + @log(@exp(-2.0) + 1.0 + @exp(-1.0) + 1.0 + @exp(-4.0));
++    try std.testing.expectEqual(@as(u32, 2), lp.token);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(2.0 - lse)), lp.logprob, 1e-6);
++    try std.testing.expectEqual(@as(u8, 3), lp.top_len);
++    // ties broken by lower index: 1 before 3, then 2
++    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 2 }, lp.top_tokens[0..lp.top_len]);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(3.0 - lse)), lp.top_logprobs[0], 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(3.0 - lse)), lp.top_logprobs[1], 1e-6);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(2.0 - lse)), lp.top_logprobs[2], 1e-6);
++    const lp0 = computeTokenLogprob(&row, 1, 0);
++    try std.testing.expectEqual(@as(u8, 0), lp0.top_len);
++    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(3.0 - lse)), lp0.logprob, 1e-6);
++}
++
+ /// The token a row's logits draw at absolute position `position`: greedy without sampling (or at temperature 0),
+ /// else the served sampler with the stream's key.
+ pub fn draw(row: []const f32, position: u64, s: ?lanes.Sampling) !u32 {
+@@ -436,7 +502,7 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
+ }
+ 
+ /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
+-const Fill = struct { s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null, loop_on: bool = false };
++const Fill = struct { s: *lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null, loop_on: bool = false };
+ 
+ /// How long a request waits for the live stream that holds the kept state it resumes from to end (then it resumes
+ /// in place and every kept state stays) before other kept states give their room for a copy of it.
+@@ -482,6 +548,13 @@ pub const Lanes = struct {
+     /// Track 2A margin-gate telemetry counters.
+     margin_skips: u64 = 0,
+     margin_replays: u64 = 0,
++    /// TF_DS_THINK_EXACT=1 / DSGB10_THINK_EXACT=1: force greedy exact decoding while Stream.think_open is true.
++    think_exact: bool = false,
++
++    fn effectiveSampling(self: *const Lanes, s: *const lanes.Stream) ?lanes.Sampling {
++        if (self.think_exact and s.think_open) return null;
++        return s.sampling;
++    }
+ 
+     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
+         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+@@ -867,8 +940,9 @@ pub const Lanes = struct {
+             std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(logits), &dg, .{});
+             std.debug.print("{{\"prompt_logits\": \"{s}\", \"sha256\": \"{s}\"}}\n", .{ s.id, std.fmt.bytesToHex(dg, .lower) });
+         }
+-        const token = try draw(logits, done.len, s.sampling);
+-        self.streams.getPtr(s).?.first = self.take(token);
++        const token = try draw(logits, done.len, self.effectiveSampling(done.s));
++        if (done.s.logprobs) done.s.first_logprob = computeTokenLogprob(logits, token, done.s.top_logprobs);
++        self.streams.getPtr(done.s).?.first = self.take(token);
+         return true;
+     }
+ 
+@@ -1101,14 +1175,16 @@ pub const Lanes = struct {
+         const t2 = m.now();
+         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
+         var greedy = true;
++        var need_logprobs = false;
+         for (windows) |w| {
+-            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
++            if (self.effectiveSampling(w.stream)) |sm| if (sm.temperature > 0) {
+                 greedy = false;
+             };
++            if (w.stream.logprobs) need_logprobs = true;
+         }
+         const probe_on = if (m.loop) |lp| lp.cfg.probe_path != null else false;
+         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-        const logits: []const f32 = if (!greedy or probe_on or margin_mode) try m.roundLogits(rows.ids.len) else &.{};
++        const logits: []const f32 = if (!greedy or probe_on or margin_mode or need_logprobs) try m.roundLogits(rows.ids.len) else &.{};
+         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
+         const t3 = m.now();
+         defer if (self.prof) |*p| {
+@@ -1131,9 +1207,11 @@ pub const Lanes = struct {
+             const total_drafts = w.held + w.tokens.len;
+             l.nheld = 0;
+             var committed_open = true;
++            const row_sm = self.effectiveSampling(w.stream);
+             for (0..w.rows()) |r| {
+-                const tok = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                const tok = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], row_sm);
+                 o.sampled[r] = tok;
++                if (o.logprobs) |lps| lps[r] = computeTokenLogprob(logits[(row0 + r) * V ..][0..V], tok, w.stream.top_logprobs);
+                 if (margin_mode and committed_open) {
+                     if (rowMargin(logits[(row0 + r) * V ..][0..V]) < margin_tau) needs_replay = true;
+                     if (r >= total_drafts or tok != o.drafts[r]) committed_open = false;
+@@ -1149,13 +1227,15 @@ pub const Lanes = struct {
+             if (needs_replay) {
+                 try m.verify(rows, self.built.absorb[0..windows.len], true);
+                 const tokens2: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-                const logits2: []const f32 = if (!greedy or probe_on) try m.roundLogits(rows.ids.len) else &.{};
++                const logits2: []const f32 = if (!greedy or probe_on or need_logprobs) try m.roundLogits(rows.ids.len) else &.{};
+                 if (m.ringFailed()) return error.RingFailed;
+                 for (windows, out, 0..) |w, *o, k| {
+                     const row0 = self.built.wins[k].row;
++                    const row_sm = self.effectiveSampling(w.stream);
+                     for (0..w.rows()) |r| {
+-                        const tok = if (greedy) tokens2[row0 + r] else try draw(logits2[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                        const tok = if (greedy) tokens2[row0 + r] else try draw(logits2[(row0 + r) * V ..][0..V], w.positions[r], row_sm);
+                         o.sampled[r] = tok;
++                        if (o.logprobs) |lps| lps[r] = computeTokenLogprob(logits2[(row0 + r) * V ..][0..V], tok, w.stream.top_logprobs);
+                         if (probe_on) self.logProbeRow(logits2[(row0 + r) * V ..][0..V], tok, w.stream, w.positions[r], r, w.rows(), true);
+                     }
+                 }
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 51644e4..73a0466 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -86,6 +86,8 @@ const rdma = @import("rdma.zig");
+ 
+ pub const model_type = "deepseek_v41";
+ pub const formats: []const []const u8 = &.{"exl3-mul1"};
++pub const supports_logprobs = true;
++pub const supports_json_mode = true;
+ /// The Python lane's default window; the server's --context moves it up to the model's 1,048,576.
+ pub const default_context: i64 = 262144;
+ pub const max_segments: u32 = 1;
+@@ -265,6 +267,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.lanes.draft_cal = if (getenv("TF_DS_T25_DRAFT_CAL")) |v| lanes_mod.parseCalWeight(v) catch return error.BadDraftCal else 0.0;
+     st.lanes.cal_log = if (getenv("TF_DS_T25_CAL_LOG")) |v| std.fmt.parseInt(u32, std.mem.trim(u8, v, " "), 10) catch return error.BadCalLog else 0;
+     st.lanes.no_copies = if (getenv("TF_DS_NO_COPIES")) |v| !std.mem.eql(u8, v, "0") else false;
++    const think_exact_env = nonEmpty(getenv("TF_DS_THINK_EXACT")) orelse nonEmpty(getenv("DSGB10_THINK_EXACT"));
++    st.lanes.think_exact = if (think_exact_env) |v| !std.mem.eql(u8, v, "0") else false;
++    if (st.lanes.think_exact) std.log.info("dsv41: THINK_EXACT enabled (greedy exact decoding inside <think>)", .{});
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
+     st.vision = null;
+     if (st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index ecf4247..3d218e2 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -470,7 +470,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+     };
+     // the family cuts its own prompt grid from position 0, as `tensorfold run` does: prefill_step 0
+     const vision: ?api.Vision = if (@hasField(@TypeOf(loaded), "vision")) loaded.vision else null;
+-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .call_gates = true, .prompt_cache = h.cache != null }, .{ .ctx = loaded.ctx, .text = F.explain });
++    const supports_logprobs = @hasDecl(F, "supports_logprobs") and F.supports_logprobs;
++    const supports_json_mode = @hasDecl(F, "supports_json_mode") and F.supports_json_mode;
++    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .call_gates = true, .json_mode = supports_json_mode, .logprobs = supports_logprobs, .prompt_cache = h.cache != null }, .{ .ctx = loaded.ctx, .text = F.explain });
+     opened = true;
+     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
+ }
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index d68a64f..746d5f1 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -5,6 +5,8 @@ const api = @import("engine_api");
+ const json = @import("json.zig");
+ const errors = @import("errors.zig");
+ const fields_mod = @import("fields.zig");
++const grammar = @import("grammar.zig");
++const json_fence = @import("json_fence.zig");
+ const reply_text = @import("reply_text.zig");
+ const tool_stream = @import("tool_stream.zig");
+ const tool_parse = @import("tool_parse.zig");
+@@ -35,15 +37,18 @@ pub const Input = struct {
+     id: []const u8 = "",
+     /// ``return_token_ids``: the generated ids in the reply's tensorfold block (the Python server's token_ids).
+     token_ids: bool = false,
++    /// ``logprobs`` / ``top_logprobs`` (0..20) on /v1/chat/completions.
++    logprobs: bool = false,
++    top_logprobs: u8 = 0,
+     /// The image parts' bytes in prompt order (their placeholders in the messages' text), for an engine with vision.
+     images: []const []const u8 = &.{},
+ };
+ 
+-/// A streamed piece: content text (a string) or a delta object (reasoning or tool calls). ``call`` says whether the
+-/// client got anything (its route can filter a delta away).
++/// A streamed piece: content text (a string) or a delta object (reasoning or tool calls), with optional token logprobs.
++/// ``call`` says whether the client got anything (its route can filter a delta away).
+ pub const Sink = struct {
+     ctx: *anyopaque,
+-    call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!bool,
++    call: *const fn (ctx: *anyopaque, delta: Value, lps: []const api.TokenLogprob) error{Closed}!bool,
+     ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
+     calls_live: bool = true, // the route sends DSML call deltas as they come (the one-call policy drops them)
+ };
+@@ -74,6 +79,7 @@ pub const Reply = struct {
+     reasoning_tokens: usize,
+     runtime: Value,
+     speculative: Value,
++    logprobs: []const api.TokenLogprob = &.{},
+ };
+ 
+ pub const Failure = error{ Refused, Cancelled, Failed, OutOfMemory };
+@@ -85,6 +91,7 @@ const Mailbox = struct {
+     mutex: std.Io.Mutex = .init,
+     cond: std.Io.Condition = .init,
+     tokens: std.ArrayList(u32) = .empty,
++    logprobs: std.ArrayList(api.TokenLogprob) = .empty,
+     chunks: std.ArrayList(usize) = .empty, // where each round's tokens end
+     cached: ?u32 = null,
+     prefilled_ns: ?i96 = null,
+@@ -105,6 +112,9 @@ const Mailbox = struct {
+                 m.cached = cached;
+                 m.prefilled_ns = std.Io.Clock.awake.now(m.io).toNanoseconds();
+             },
++            .token_logprobs => |lps| {
++                m.logprobs.appendSlice(m.gpa, lps) catch {};
++            },
+             .tokens => |t| {
+                 m.tokens.appendSlice(m.gpa, t) catch {};
+                 m.chunks.append(m.gpa, m.tokens.items.len) catch {};
+@@ -124,6 +134,7 @@ const Mailbox = struct {
+ 
+     fn deinit(m: *Mailbox) void {
+         m.tokens.deinit(m.gpa);
++        m.logprobs.deinit(m.gpa);
+         m.chunks.deinit(m.gpa);
+         m.gpa.free(m.widths);
+         m.gpa.free(m.raised);
+@@ -196,11 +207,44 @@ pub const Prepared = struct {
+     thinking: bool,
+     effort: ?[]const u8,
+     sampled: bool, // a sampling config, which the reply labels "exact"; greedy otherwise
++    json_mode: bool = false,
+     drafts: bool,
+     stops: fields_mod.Stops,
+     preparing: bool,
+ };
+ 
++fn injectJsonDirective(a: Allocator, msgs: Value, spec: grammar.Spec) Allocator.Error!Value {
++    if (msgs != .array) return msgs;
++    const directive = if (spec.kind == .json_schema and spec.text.len > 0)
++        try std.mem.concat(a, u8, &.{
++            "You MUST respond with a single valid JSON value strictly conforming to this JSON Schema. Do not wrap the JSON in markdown code fences or include any extra text.\nJSON Schema:\n",
++            spec.text,
++        })
++    else
++        "You MUST respond with a single valid JSON object only. Do not wrap the JSON in markdown code fences or include any extra text.";
++    const items = msgs.array;
++    if (items.len > 0 and items[0] == .object) {
++        if (items[0].get("role")) |role| if (role == .string and std.mem.eql(u8, role.string, "system")) {
++            if (items[0].get("content")) |c| if (c == .string) {
++                const out = try a.alloc(Value, items.len);
++                @memcpy(out, items);
++                const sys = try json.newObject(a);
++                for (items[0].object.keys(), items[0].object.values()) |k, v| try sys.put(a, k, v);
++                try sys.put(a, "content", .{ .string = try std.mem.concat(a, u8, &.{ c.string, "\n\n", directive }) });
++                out[0] = .{ .object = sys };
++                return .{ .array = out };
++            };
++        };
++    }
++    const out = try a.alloc(Value, items.len + 1);
++    const sys = try json.newObject(a);
++    try sys.put(a, "role", .{ .string = "system" });
++    try sys.put(a, "content", .{ .string = directive });
++    out[0] = .{ .object = sys };
++    @memcpy(out[1..], items);
++    return .{ .array = out };
++}
++
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
+ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
+@@ -223,7 +267,11 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+     // floor they wait for the ones in flight (prepare_gate), and hold the reservation until prepare returns
+     const ticket = try srv.gate.enter(io, srv.gate.need(promptBytes(input)), gone);
+     defer srv.gate.leave(io, ticket);
+-    const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
++    const json_spec = if (srv.info.json_mode and !srv.info.structures and input.prompt == null) try grammar.spec(cx, f) else null;
++    const json_mode = if (json_spec) |gs| (gs.kind == .json or gs.kind == .json_schema) else false;
++    var effective_input = input;
++    if (json_mode) effective_input.messages = try injectJsonDirective(a, input.messages, json_spec.?);
++    const rendered = try prompt_mod.prepare(srv, cx, effective_input, thinking, effort);
+     if (gone.check()) return error.Cancelled;
+     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
+     const window: i64 = srv.info.context_window;
+@@ -234,7 +282,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+         limit = @min(limit, room);
+     }
+-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
++    const system_len: usize = if (effective_input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, effective_input.messages, effective_input.tools, rendered.ids, thinking, effort);
+     var shared: std.ArrayList(u32) = .empty;
+     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
+         if (cut >= 512) try shared.append(a, @intCast(cut));
+@@ -257,6 +305,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         // a cut just before the conversation's own text: fresh sessions resume their whole harness
+         .chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
+         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
++        .logprobs = input.logprobs,
++        .top_logprobs = input.top_logprobs,
+     };
+     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
+     request.loop_policy = resolveLoopPolicy(thinking, effort);
+@@ -264,13 +314,17 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         const budget_field = f.get("thinking_budget");
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
++        if (srv.think_close_end != null) {
++            request.think_end = srv.think_close_end;
++            request.think_open = true;
++        }
+         if ((budget > 0 or request.loop_guard or request.loop_policy == 2) and srv.think_close.len > 0) {
+             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+         }
+     }
+-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = sampling != null, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
++    return .{ .input = effective_input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .effort = effort, .sampled = request.sampling != null, .json_mode = json_mode, .drafts = drafts, .stops = stops_opt, .preparing = preparing };
+ }
+ 
+ /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
+@@ -309,7 +363,8 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     };
+     release(srv, preparing); // a background request waits only while a foreground one prepares
+     preparing = false;
+-    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .loop_policy = request.loop_policy, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
++    const think_end_tok: ?u32 = if (thinking) srv.text.tokenId(srv.markers.close) else null;
++    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .loop_policy = request.loop_policy, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids, .logprobs = request.logprobs, .json_mode = prepared.json_mode, .think_end_id = think_end_tok, .stream_in_think = think_end_tok != null };
+     defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+     const result: Failure!Reply = blk: {
+@@ -400,7 +455,15 @@ const Generation = struct {
+     tools: []const Value,
+     calls: ?tool_stream.Streamer = null,
+     collected: std.ArrayList(u32) = .empty,
++    collected_lps: std.ArrayList(api.TokenLogprob) = .empty,
++    pending_lps: std.ArrayList(api.TokenLogprob) = .empty,
+     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
++    logprobs: bool = false,
++    json_mode: bool = false,
++    fence: json_fence.Filter = .{},
++    think_end_id: ?u32 = null,
++    stream_in_think: bool = false,
++    lp_consumed: usize = 0,
+     visible: reply_text.Incremental = .{},
+     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
+     hide: reply_text.Hide = .{}, // what the stream filter read of the answer in the rounds before
+@@ -442,11 +505,12 @@ const Generation = struct {
+     }
+ 
+     /// Commits a round's tokens as ``LaneStream.commit`` would, then streams what they add.
+-    fn commit(g: *Generation, chunk: []const u32) Failure!void {
++    fn commit(g: *Generation, chunk: []const u32, chunk_lps: []const api.TokenLogprob) Failure!void {
+         var landed: usize = 0;
+-        for (chunk) |t| {
++        for (chunk, 0..) |t, idx| {
+             if (g.reason != null) break;
+             try g.collected.append(g.a, t);
++            if (g.logprobs and idx < chunk_lps.len) try g.collected_lps.append(g.a, chunk_lps[idx]);
+             landed += 1;
+             if (g.eos(t)) {
+                 g.reason = "stop";
+@@ -462,12 +526,19 @@ const Generation = struct {
+         const sink = g.sink orelse return;
+         if (g.streaming_done) return;
+         var fresh: std.ArrayList(u32) = .empty;
+-        for (chunk[0..landed]) |t| {
++        for (chunk[0..landed], 0..) |t, idx| {
+             if (g.eos(t)) {
+                 g.streaming_done = true;
+                 break;
+             }
+             try fresh.append(g.a, t);
++            if (g.logprobs and idx < chunk_lps.len) {
++                if (g.stream_in_think) {
++                    if (g.think_end_id != null and t == g.think_end_id.?) g.stream_in_think = false;
++                } else {
++                    try g.pending_lps.append(g.a, chunk_lps[idx]);
++                }
++            }
+         }
+         const all = try g.visible.extend(g.a, g.srv.text, decodeText, fresh.items);
+         const text = g.stops.visible(all, true);
+@@ -478,7 +549,7 @@ const Generation = struct {
+             const piece = g.streamed_reasoning.after(split.reasoning, true);
+             if (piece.len > 0) {
+                 try g.streamed_reasoning.set(g.a, split.reasoning, piece);
+-                try g.emit(sink, try deltaOf(g.a, "reasoning_content", piece));
++                try g.emit(sink, try deltaOf(g.a, "reasoning_content", piece), &.{});
+             }
+             answer = split.answer;
+         }
+@@ -511,20 +582,24 @@ const Generation = struct {
+             if (c.dsml.midCall()) {
+                 var early: std.ArrayList(Value) = .empty;
+                 try c.feedDsmlBlock(answer, &early);
+-                for (early.items) |d| try g.emit(sink, d);
++                for (early.items) |d| try g.emit(sink, d, &.{});
+                 if (g.deferCalls(sink)) return;
+             }
+         }
+         const delta = g.streamed.after(vis, !copied);
+         if (delta.len > 0) {
+             try g.streamed.set(g.a, vis, delta);
+-            try g.emit(sink, .{ .string = delta });
++            const out_delta = if (g.json_mode) try g.fence.feed(g.a, delta) else delta;
++            if (out_delta.len > 0) {
++                try g.emit(sink, .{ .string = out_delta }, g.pending_lps.items);
++                g.pending_lps.clearRetainingCapacity();
++            }
+         }
+         if (g.calls) |*c| {
+             var out: std.ArrayList(Value) = .empty;
+             try c.feed(g.beforeDsml(answer), &out); // never the reasoning, nor a DSML block's arguments: a call they quote is not made
+             try c.feedDsml(answer, &out); // DeepSeek-V4.1's DSML calls as they decode, never the reasoning
+-            for (out.items) |d| try g.emit(sink, d);
++            for (out.items) |d| try g.emit(sink, d, &.{});
+             _ = g.deferCalls(sink);
+         }
+     }
+@@ -549,8 +624,8 @@ const Generation = struct {
+         return answer[0 .. g.dsml_at orelse answer.len];
+     }
+ 
+-    fn emit(g: *Generation, sink: Sink, delta: Value) Failure!void {
+-        const sent = sink.call(sink.ctx, delta) catch {
++    fn emit(g: *Generation, sink: Sink, delta: Value, lps: []const api.TokenLogprob) Failure!void {
++        const sent = sink.call(sink.ctx, delta, lps) catch {
+             g.cancel();
+             return error.Cancelled;
+         };
+@@ -594,11 +669,17 @@ const Generation = struct {
+         while (true) {
+             m.mutex.lockUncancelable(m.io);
+             var chunk: ?[]u32 = null;
++            var chunk_lps: []api.TokenLogprob = &.{};
+             var ended = false;
+             if (g.chunk_index < m.chunks.items.len) {
+                 const end = m.chunks.items[g.chunk_index];
+                 g.chunk_index += 1;
+                 chunk = g.a.dupe(u32, m.tokens.items[g.consumed..end]) catch null;
++                if (g.logprobs and g.lp_consumed < m.logprobs.items.len) {
++                    const lp_end = @min(end, m.logprobs.items.len);
++                    if (lp_end > g.lp_consumed) chunk_lps = g.a.dupe(api.TokenLogprob, m.logprobs.items[g.lp_consumed..lp_end]) catch &.{};
++                    g.lp_consumed = lp_end;
++                }
+                 g.consumed = end;
+             } else if (m.finished) {
+                 ended = true;
+@@ -618,7 +699,7 @@ const Generation = struct {
+                 try g.keepAlive();
+                 continue;
+             };
+-            if (g.reason == null) try g.commit(tokens);
++            if (g.reason == null) try g.commit(tokens, chunk_lps);
+             try g.keepAlive(); // rounds keep coming while a value waits past a closer inside it
+         }
+     }
+@@ -655,7 +736,7 @@ const Generation = struct {
+         if (g.sink) |sink| emit: {
+             const thought = g.streamed_reasoning.text.items;
+             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
+-                try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
++                try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]), &.{});
+             // a call's opener the live rounds did not show (a stop string's start held it back): held as well. Thinking
+             // off, the streamers below read the text before the Harmony split, so that text says
+             if (g.calls != null and g.srv.config.tool_stream == .hold and reply_text.firstCall(if (g.thinking) content else text) != null) g.held = true;
+@@ -674,11 +755,28 @@ const Generation = struct {
+                 if (c.dsml.midCall()) {
+                     var early: std.ArrayList(Value) = .empty;
+                     try c.feedDsmlBlock(content, &early);
+-                    for (early.items) |d| try g.emit(sink, d);
++                    for (early.items) |d| try g.emit(sink, d, &.{});
+                 }
+             };
+             if (g.deferCalls(sink)) break :emit;
+-            if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) try g.emit(sink, .{ .string = shown[sent.len..] });
++            if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) {
++                const raw_rest = shown[sent.len..];
++                const out_rest = if (g.json_mode) try g.fence.feed(a, raw_rest) else raw_rest;
++                if (out_rest.len > 0) {
++                    try g.emit(sink, .{ .string = out_rest }, g.pending_lps.items);
++                    g.pending_lps.clearRetainingCapacity();
++                }
++            }
++            if (g.json_mode) {
++                const fence_tail = try g.fence.finish(a);
++                if (fence_tail.len > 0) {
++                    try g.emit(sink, .{ .string = fence_tail }, g.pending_lps.items);
++                    g.pending_lps.clearRetainingCapacity();
++                }
++            } else if (g.pending_lps.items.len > 0) {
++                try g.emit(sink, .{ .string = "" }, g.pending_lps.items);
++                g.pending_lps.clearRetainingCapacity();
++            }
+             // thinking off, the parse reads the final Harmony channel: a call only the text outside it holds is none
+             const channels = g.srv.config.tool_stream == .live and !g.thinking and std.mem.indexOf(u8, text, "<|channel|>") != null;
+             if (g.calls) |*c| if (close.len > 0 and c.dsml.released == 0 and !channels) {
+@@ -686,17 +784,18 @@ const Generation = struct {
+                 // DSML calls went out, the finish's check sends such a call under the next index instead)
+                 var out: std.ArrayList(Value) = .empty;
+                 try c.feed(if (g.thinking) content else text, &out);
+-                for (out.items) |d| try g.emit(sink, d);
++                for (out.items) |d| try g.emit(sink, d, &.{});
+             };
+             if (g.calls) |*c| if (c.dsml.sent.items.len > 0) {
+                 // a stream that sent DSML calls reads the whole answer once more: what its last tokens held back (a stop
+                 // string's start, a split character) ends the calls they began, as the parse reads them
+                 var out: std.ArrayList(Value) = .empty;
+                 try c.feedDsml(content, &out);
+-                for (out.items) |d| try g.emit(sink, d);
++                for (out.items) |d| try g.emit(sink, d, &.{});
+             };
+             _ = g.deferCalls(sink);
+         }
++        if (g.json_mode) content = try json_fence.strip(a, content);
+         const prefilled = m.prefilled_ns;
+         const total = seconds(finished_ns - submitted);
+         const decode_s: f64 = if (prefilled) |p| @max(0, seconds(finished_ns - p)) else 0;
+@@ -744,6 +843,21 @@ const Generation = struct {
+         try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
+         if (m.telemetry.len > 0) if ((try json.parse(a, m.telemetry)) == .ok) try spec.put(a, "proposer", (try json.parse(a, m.telemetry)).ok);
+         const think_end: ?u32 = if (thinking) g.srv.text.tokenId(g.srv.markers.close) else null;
++        var reply_lps: []const api.TokenLogprob = &.{};
++        if (g.logprobs and g.collected_lps.items.len > 0) {
++            const n_tok = @min(content_tokens.len, g.collected_lps.items.len);
++            var lp_start: usize = 0;
++            if (thinking) {
++                if (think_end) |te| {
++                    if (std.mem.indexOfScalar(u32, content_tokens[0..n_tok], te)) |pos| {
++                        lp_start = pos + 1;
++                    } else if (content.len == 0) {
++                        lp_start = n_tok;
++                    }
++                }
++            }
++            if (lp_start <= n_tok) reply_lps = g.collected_lps.items[lp_start..n_tok];
++        }
+         const reply: Reply = .{
+             .content = content,
+             .stop_sequence = g.stops.matched(raw),
+@@ -760,6 +874,7 @@ const Generation = struct {
+             .reasoning_tokens = reply_text.reasoningCount(g.collected.items, think_end),
+             .runtime = .{ .object = runtime },
+             .speculative = .{ .object = spec },
++            .logprobs = reply_lps,
+         };
+         if (std.mem.eql(u8, reason, "length") and thinking and reply_text.pyStrip(content).len == 0)
+             log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index 7d7e8fd..7ddea60 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -273,17 +273,31 @@ pub fn effortLevels(a: Allocator, template: []const u8) Allocator.Error![]const
+     return found.items;
+ }
+ 
+-/// ``probability_options``: n must be 1, and logprobs are refused (no engine reports them yet).
+-pub fn probabilityOptions(cx: *Cx, body: Value) errors.Refused!void {
++pub const ProbOptions = struct {
++    logprobs: bool = false,
++    top_logprobs: u8 = 0,
++};
++
++/// ``probability_options``: n must be 1, validate logprobs and top_logprobs (0..20).
++pub fn probabilityOptionsFor(cx: *Cx, body: Value, allow_logprobs: bool) errors.Refused!ProbOptions {
+     if (body.field("n")) |n| if (n != .int or !std.mem.eql(u8, n.int, "1")) return cx.refuse("n must be 1; multiple choices are not supported");
+     const enabled = body.field("logprobs");
+     if (enabled) |e| if (e != .bool) return cx.refuse("logprobs must be a boolean or null");
++    const on = enabled != null and enabled.?.bool;
++    var top_k: u8 = 0;
+     if (body.field("top_logprobs")) |top| {
+         const n = top.int64();
+         if (n == null or n.? < 0 or n.? > 20) return cx.refuse("top_logprobs must be an integer between 0 and 20, or null");
+-        if (enabled == null or !enabled.?.bool) return cx.refuse("top_logprobs requires logprobs: true");
++        if (!on) return cx.refuse("top_logprobs requires logprobs: true");
++        top_k = @intCast(n.?);
+     }
+-    if (enabled != null and enabled.?.bool) return cx.refuse("logprobs are not supported by this model or backend");
++    if (on and !allow_logprobs) return cx.refuse("logprobs are not supported by this model or backend");
++    return .{ .logprobs = on, .top_logprobs = top_k };
++}
++
++/// ``probability_options``: n must be 1, and logprobs are refused when backend does not report them.
++pub fn probabilityOptions(cx: *Cx, body: Value) errors.Refused!void {
++    _ = try probabilityOptionsFor(cx, body, false);
+ }
+ 
+ const media = [_][]const u8{ "image", "images", "image_url", "input_image", "audio", "input_audio", "video", "video_url" };
+@@ -312,4 +326,13 @@ test "efforts and numbers" {
+     defer arena.deinit();
+     try std.testing.expectEqualStrings("-12", (try pyIntText(arena.allocator(), " -0_12 ")).?);
+     try std.testing.expect(try pyIntText(arena.allocator(), "8.0") == null);
++    var cx: Cx = .{ .a = arena.allocator() };
++    const ok_body = (try json.parse(arena.allocator(), "{\"logprobs\": true, \"top_logprobs\": 5}")).ok;
++    const opts = try probabilityOptionsFor(&cx, ok_body, true);
++    try std.testing.expect(opts.logprobs and opts.top_logprobs == 5);
++    try std.testing.expectError(error.Refused, probabilityOptionsFor(&cx, ok_body, false));
++    const bad_top = (try json.parse(arena.allocator(), "{\"logprobs\": true, \"top_logprobs\": 21}")).ok;
++    try std.testing.expectError(error.Refused, probabilityOptionsFor(&cx, bad_top, true));
++    const no_lp = (try json.parse(arena.allocator(), "{\"top_logprobs\": 3}")).ok;
++    try std.testing.expectError(error.Refused, probabilityOptionsFor(&cx, no_lp, true));
+ }
+diff --git a/zig/src/server/json_fence.zig b/zig/src/server/json_fence.zig
+new file mode 100644
+index 0000000..1082720
+--- /dev/null
++++ b/zig/src/server/json_fence.zig
+@@ -0,0 +1,247 @@
++//! Zero-buffering streaming markdown code-fence filter for structured JSON replies.
++//! Clean JSON starting with `{` or `[` passes straight through on byte 0 with zero latency.
++//! Stray ```json / ``` wrappers are stripped identically in streaming SSE and non-streaming replies.
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const Filter = struct {
++    const State = enum {
++        start,
++        open_ticks,
++        open_lang,
++        passthrough,
++        fenced,
++        close_cand,
++        closed,
++    };
++
++    state: State = .start,
++    buf: [64]u8 = undefined,
++    buf_len: usize = 0,
++    ticks: u8 = 0,
++    lang_len: u8 = 0,
++
++    fn pushBuf(f: *Filter, b: u8) bool {
++        if (f.buf_len >= f.buf.len) return false;
++        f.buf[f.buf_len] = b;
++        f.buf_len += 1;
++        return true;
++    }
++
++    fn flushBuf(f: *Filter, a: Allocator, out: *std.ArrayList(u8)) Allocator.Error!void {
++        if (f.buf_len > 0) {
++            try out.appendSlice(a, f.buf[0..f.buf_len]);
++            f.buf_len = 0;
++        }
++    }
++
++    /// Feed a streamed content delta and return the filtered bytes ready to emit immediately.
++    pub fn feed(f: *Filter, a: Allocator, input: []const u8) Allocator.Error![]const u8 {
++        if (input.len == 0) return "";
++        // Fast path: already in passthrough with zero buffered bytes.
++        if (f.state == .passthrough) return input;
++        if (f.state == .closed) return "";
++        // Fast path: clean JSON starting with `{` or `[` on the very first byte.
++        if (f.state == .start and f.buf_len == 0 and (input[0] == '{' or input[0] == '[')) {
++            f.state = .passthrough;
++            return input;
++        }
++        var out: std.ArrayList(u8) = .empty;
++        try out.ensureTotalCapacity(a, input.len);
++        for (input, 0..) |b, i| {
++            switch (f.state) {
++                .start => {
++                    if (b == '{' or b == '[') {
++                        try f.flushBuf(a, &out);
++                        try out.appendSlice(a, input[i..]);
++                        f.state = .passthrough;
++                        return out.items;
++                    } else if (b == ' ' or b == '\t' or b == '\r' or b == '\n') {
++                        if (!f.pushBuf(b)) {
++                            try f.flushBuf(a, &out);
++                            try out.appendSlice(a, input[i..]);
++                            f.state = .passthrough;
++                            return out.items;
++                        }
++                    } else if (b == '`') {
++                        if (!f.pushBuf(b)) {
++                            try f.flushBuf(a, &out);
++                            try out.appendSlice(a, input[i..]);
++                            f.state = .passthrough;
++                            return out.items;
++                        }
++                        f.ticks = 1;
++                        f.state = .open_ticks;
++                    } else {
++                        try f.flushBuf(a, &out);
++                        try out.appendSlice(a, input[i..]);
++                        f.state = .passthrough;
++                        return out.items;
++                    }
++                },
++                .open_ticks => {
++                    if (b == '`') {
++                        f.ticks += 1;
++                        if (f.ticks == 3) {
++                            f.buf_len = 0;
++                            f.ticks = 0;
++                            f.lang_len = 0;
++                            f.state = .open_lang;
++                        } else if (!f.pushBuf(b)) {
++                            try f.flushBuf(a, &out);
++                            try out.appendSlice(a, input[i..]);
++                            f.state = .passthrough;
++                            return out.items;
++                        }
++                    } else {
++                        try f.flushBuf(a, &out);
++                        try out.appendSlice(a, input[i..]);
++                        f.state = .passthrough;
++                        return out.items;
++                    }
++                },
++                .open_lang => {
++                    if (b == '\n') {
++                        f.state = .fenced;
++                    } else if (b == '{' or b == '[') {
++                        try out.append(a, b);
++                        f.state = .fenced;
++                    } else if (f.lang_len < 32 and (std.ascii.isAlphanumeric(b) or b == '_' or b == '-' or b == ' ' or b == '\t' or b == '\r')) {
++                        f.lang_len += 1;
++                    } else {
++                        try out.append(a, b);
++                        f.state = .fenced;
++                    }
++                },
++                .passthrough => {
++                    try out.appendSlice(a, input[i..]);
++                    return out.items;
++                },
++                .fenced => {
++                    if (b == '\r' or b == '\n' or b == '`') {
++                        f.buf[0] = b;
++                        f.buf_len = 1;
++                        f.ticks = if (b == '`') 1 else 0;
++                        f.state = .close_cand;
++                    } else {
++                        try out.append(a, b);
++                    }
++                },
++                .close_cand => {
++                    if (f.ticks == 0) {
++                        if (b == '\r' or b == '\n' or b == ' ' or b == '\t') {
++                            if (!f.pushBuf(b)) {
++                                try f.flushBuf(a, &out);
++                                try out.append(a, b);
++                                f.state = .fenced;
++                            }
++                        } else if (b == '`') {
++                            if (!f.pushBuf(b)) {
++                                try f.flushBuf(a, &out);
++                                try out.append(a, b);
++                                f.state = .fenced;
++                            } else {
++                                f.ticks = 1;
++                            }
++                        } else {
++                            try f.flushBuf(a, &out);
++                            try out.append(a, b);
++                            f.state = .fenced;
++                        }
++                    } else {
++                        if (b == '`') {
++                            f.ticks += 1;
++                            if (f.ticks == 3) {
++                                f.buf_len = 0;
++                                f.ticks = 0;
++                                f.state = .closed;
++                            } else if (!f.pushBuf(b)) {
++                                try f.flushBuf(a, &out);
++                                try out.append(a, b);
++                                f.ticks = 0;
++                                f.state = .fenced;
++                            }
++                        } else {
++                            try f.flushBuf(a, &out);
++                            try out.append(a, b);
++                            f.ticks = 0;
++                            f.state = .fenced;
++                        }
++                    }
++                },
++                .closed => {},
++            }
++        }
++        return out.items;
++    }
++
++    /// Flush any held non-fence bytes when the stream ends.
++    pub fn finish(f: *Filter, a: Allocator) Allocator.Error![]const u8 {
++        if (f.buf_len == 0 or f.state == .closed or f.state == .open_lang) {
++            f.buf_len = 0;
++            return "";
++        }
++        const out = try a.dupe(u8, f.buf[0..f.buf_len]);
++        f.buf_len = 0;
++        return out;
++    }
++};
++
++/// Stateless equivalent of feeding `text` through `Filter` and calling `finish`.
++pub fn strip(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
++    var f: Filter = .{};
++    const body = try f.feed(a, text);
++    const tail = try f.finish(a);
++    if (tail.len == 0) return body;
++    if (body.len == 0) return tail;
++    return std.mem.concat(a, u8, &.{ body, tail });
++}
++
++fn streamBy(a: Allocator, text: []const u8, step: usize) ![]const u8 {
++    var f: Filter = .{};
++    var out: std.ArrayList(u8) = .empty;
++    var i: usize = 0;
++    while (i < text.len) {
++        const end = @min(i + step, text.len);
++        try out.appendSlice(a, try f.feed(a, text[i..end]));
++        i = end;
++    }
++    try out.appendSlice(a, try f.finish(a));
++    return out.items;
++}
++
++test "JsonFenceFilter zero-buffering passthrough for clean JSON" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Filter = .{};
++    const first = try f.feed(a, "{");
++    try std.testing.expectEqualStrings("{", first);
++    try std.testing.expectEqual(@as(usize, 0), f.buf_len);
++    const rest = try f.feed(a, "\"code\": \"```hi```\"}");
++    try std.testing.expectEqualStrings("\"code\": \"```hi```\"}", rest);
++    try std.testing.expectEqualStrings("", try f.finish(a));
++    try std.testing.expectEqualStrings("[1, 2, 3]", try strip(a, "[1, 2, 3]"));
++}
++
++test "JsonFenceFilter strips markdown fences identically across chunk sizes" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cases = [_]struct { in: []const u8, want: []const u8 }{
++        .{ .in = "```json\n{\"a\": 1}\n```", .want = "{\"a\": 1}" },
++        .{ .in = "```JSON\r\n{\"a\": \"b\"}\r\n```\r\n", .want = "{\"a\": \"b\"}" },
++        .{ .in = "```\n{\n  \"a\": 1\n}\n```", .want = "{\n  \"a\": 1\n}" },
++        .{ .in = "  \n```json\n{\"x\": 1}\n```  ", .want = "{\"x\": 1}" },
++        .{ .in = "```json\n{\"unclosed\": true}", .want = "{\"unclosed\": true}" },
++        .{ .in = "```json{\"compact\": true}\n```", .want = "{\"compact\": true}" },
++        .{ .in = "`inline`", .want = "`inline`" },
++        .{ .in = "  {\"leading_ws\": true}", .want = "  {\"leading_ws\": true}" },
++    };
++    for (cases) |c| {
++        try std.testing.expectEqualStrings(c.want, try strip(a, c.in));
++        try std.testing.expectEqualStrings(c.want, try streamBy(a, c.in, 1));
++        try std.testing.expectEqualStrings(c.want, try streamBy(a, c.in, 2));
++        try std.testing.expectEqualStrings(c.want, try streamBy(a, c.in, 3));
++    }
++}
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index f9baed3..050ff3a 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -1,5 +1,6 @@
+ //! POST /v1/chat/completions and /v1/completions, JSON or SSE, as ``server.http`` answers them.
+ const std = @import("std");
++const api = @import("engine_api");
+ const json = @import("json.zig");
+ const errors = @import("errors.zig");
+ const fields = @import("fields.zig");
+@@ -126,9 +127,9 @@ const Plan = struct {
+ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
+     const body = try fields.parseNumbers(cx, raw);
+     try fields.validateModalities(cx, body);
+-    try fields.probabilityOptions(cx, body);
++    const probs = try fields.probabilityOptionsFor(cx, body, srv.info.logprobs);
+     if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
+-    var input: chat.Input = .{ .fields = undefined };
++    var input: chat.Input = .{ .fields = undefined, .logprobs = probs.logprobs, .top_logprobs = probs.top_logprobs };
+     // an engine with vision takes image parts: their placeholders in the text, their bytes in input.images
+     var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "" };
+     const take: ?*messages.Images = if (srv.info.vision != null) &images else null;
+@@ -256,6 +257,10 @@ const Run = struct {
+     prose_sent: std.ArrayList(u8) = .empty, // the content a tool stream sent
+ 
+     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
++        return r.chunkWithLogprobs(delta, finish, &.{});
++    }
++
++    fn chunkWithLogprobs(r: *Run, delta: ?Value, finish: ?[]const u8, lps: []const api.TokenLogprob) Allocator.Error!Value {
+         const a = r.a;
+         const o = try json.newObject(a);
+         try o.put(a, "id", .{ .string = r.id });
+@@ -267,6 +272,7 @@ const Run = struct {
+         if (r.is_chat) {
+             const d: Value = if (delta) |v| (if (v == .object) v else if (v.string.len > 0) try chat.deltaOf(a, "content", v.string) else .{ .object = try json.newObject(a) }) else .{ .object = try json.newObject(a) };
+             try choice.put(a, "delta", d);
++            if (r.plan.input.logprobs) try choice.put(a, "logprobs", if (lps.len > 0) try buildLogprobs(r.srv, a, lps) else .null);
+             try choice.put(a, "finish_reason", if (finish) |f| .{ .string = f } else .null);
+         } else {
+             try choice.put(a, "text", delta orelse .{ .string = "" });
+@@ -379,6 +385,7 @@ const Run = struct {
+             if (reply.reasoning) |t| if (t.len > 0) try message.put(a, "reasoning_content", .{ .string = t });
+             if (calls) |c| try message.put(a, "tool_calls", .{ .array = c });
+             try choice.put(a, "message", .{ .object = message });
++            if (r.plan.input.logprobs) try choice.put(a, "logprobs", try buildLogprobs(r.srv, a, reply.logprobs));
+             try choice.put(a, "finish_reason", .{ .string = reply.finish_reason });
+         } else {
+             try choice.put(a, "text", .{ .string = reply.content });
+@@ -401,19 +408,23 @@ const Run = struct {
+             if (s.run.out.vt.ping) |p| return p(s.run.out.ctx);
+         }
+ 
+-        fn call(ctx: *anyopaque, delta: Value) error{Closed}!bool {
++        fn call(ctx: *anyopaque, delta: Value, lps: []const api.TokenLogprob) error{Closed}!bool {
+             const s: *StreamSink = @ptrCast(@alignCast(ctx));
+             const r = s.run;
+             if (!s.tools) {
+                 if (!r.is_chat and delta != .string) return false; // completions stream text only
+-                try r.emit(r.chunk(delta, null) catch return error.Closed);
++                try r.emit(r.chunkWithLogprobs(delta, null, lps) catch return error.Closed);
++                return true;
++            }
++            if (lps.len > 0 and delta == .string and delta.string.len == 0) {
++                try r.emit(r.chunkWithLogprobs(delta, null, lps) catch return error.Closed);
+                 return true;
+             }
+             const filtered = r.policyDelta(delta) catch return error.Closed;
+             const d = filtered orelse return false;
+             try r.prose();
+             r.prose_sent.appendSlice(r.a, if (d == .string) d.string else d.strField("content") orelse "") catch return error.Closed;
+-            try r.emit(r.chunk(d, null) catch return error.Closed);
++            try r.emit(r.chunkWithLogprobs(d, null, lps) catch return error.Closed);
+             return true;
+         }
+     };
+@@ -650,3 +661,38 @@ const Run = struct {
+ fn roleDelta(a: Allocator) Allocator.Error!Value {
+     return chat.deltaOf(a, "role", "assistant");
+ }
++
++fn finiteLogprob(lp: f32) f64 {
++    return if (std.math.isFinite(lp)) @as(f64, lp) else -9999.0;
++}
++
++fn tokenBytesValue(a: Allocator, text: []const u8) Allocator.Error!Value {
++    const arr = try a.alloc(Value, text.len);
++    for (text, arr) |b, *slot| slot.* = try json.intValue(a, b);
++    return .{ .array = arr };
++}
++
++fn buildLogprobs(srv: *Server, a: Allocator, lps: []const api.TokenLogprob) Allocator.Error!Value {
++    const content = try a.alloc(Value, lps.len);
++    for (lps, content) |lp, *slot| {
++        const tok_str = srv.text.decode(a, &.{lp.token}) catch "";
++        const entry = try json.newObject(a);
++        try entry.put(a, "token", .{ .string = tok_str });
++        try entry.put(a, "logprob", .{ .float = finiteLogprob(lp.logprob) });
++        try entry.put(a, "bytes", try tokenBytesValue(a, tok_str));
++        const top_arr = try a.alloc(Value, lp.top_len);
++        for (0..lp.top_len) |i| {
++            const t_str = srv.text.decode(a, &.{lp.top_tokens[i]}) catch "";
++            const t_obj = try json.newObject(a);
++            try t_obj.put(a, "token", .{ .string = t_str });
++            try t_obj.put(a, "logprob", .{ .float = finiteLogprob(lp.top_logprobs[i]) });
++            try t_obj.put(a, "bytes", try tokenBytesValue(a, t_str));
++            top_arr[i] = .{ .object = t_obj };
++        }
++        try entry.put(a, "top_logprobs", .{ .array = top_arr });
++        slot.* = .{ .object = entry };
++    }
++    const root = try json.newObject(a);
++    try root.put(a, "content", .{ .array = content });
++    return .{ .object = root };
++}
+diff --git a/zig/src/server/p30_api_test.zig b/zig/src/server/p30_api_test.zig
+new file mode 100644
+index 0000000..218c47e
+--- /dev/null
++++ b/zig/src/server/p30_api_test.zig
+@@ -0,0 +1,219 @@
++//! End-to-end HTTP tests for P30 API hardening:
++//! - OpenAI logprobs + top_logprobs (0..20) on non-streaming and streaming /v1/chat/completions
++//! - FLAG_EXACT greedy enforcement + JsonFenceFilter + schema prompt injection on response_format json_object/json_schema
++const std = @import("std");
++const api = @import("engine_api");
++const server = @import("root.zig");
++const json = server.json;
++const model_text = @import("model_text.zig");
++const routes = @import("routes.zig");
++const Conn = @import("http_conn.zig").Conn;
++
++const ByteText = struct {
++    fn text(t: *@This()) model_text.Text {
++        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
++    }
++
++    fn encode(_: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
++        const ids = try a.alloc(u32, input.len);
++        for (input, ids) |byte, *id| id.* = byte;
++        return ids;
++    }
++
++    fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
++        const decoded = try a.alloc(u8, ids.len);
++        for (ids, decoded) |id, *byte| byte.* = @intCast(id);
++        return decoded;
++    }
++
++    fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
++        return null;
++    }
++
++    fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
++        return std.fmt.allocPrint(a, "{c}", .{@as(u8, @intCast(id))});
++    }
++
++    fn vocabSize(_: *anyopaque) u32 {
++        return 256;
++    }
++
++    fn eosIds(_: *anyopaque) []const u32 {
++        return &.{};
++    }
++
++    fn render(_: *anyopaque, a: std.mem.Allocator, msgs: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error![]u8 {
++        var out: std.ArrayList(u8) = .empty;
++        if (msgs == .array) for (msgs.array) |m| {
++            if (m == .object) {
++                const role = m.strField("role") orelse "";
++                const c = m.strField("content") orelse "";
++                out.appendSlice(a, role) catch return error.OutOfMemory;
++                out.appendSlice(a, ":") catch return error.OutOfMemory;
++                out.appendSlice(a, c) catch return error.OutOfMemory;
++                out.appendSlice(a, "\n") catch return error.OutOfMemory;
++            }
++        };
++        return out.items;
++    }
++
++    fn templateSource(_: *anyopaque) []const u8 {
++        return "";
++    }
++};
++
++const FakeP30Engine = struct {
++    reply_bytes: []const u8 = "{\"ok\": true}",
++    saw_sampling: bool = false,
++    saw_logprobs: bool = false,
++    saw_top_logprobs: u8 = 0,
++    last_prompt: []u32 = &.{},
++
++    fn engine(e: *@This()) api.Engine {
++        return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
++    }
++
++    fn info(_: *anyopaque) api.Info {
++        return .{ .logprobs = true, .json_mode = true };
++    }
++
++    fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        const e: *FakeP30Engine = @ptrCast(@alignCast(ctx));
++        std.testing.allocator.free(e.last_prompt);
++        e.last_prompt = std.testing.allocator.dupe(u32, request.prompt) catch return error.Busy;
++        e.saw_sampling = request.sampling != null;
++        e.saw_logprobs = request.logprobs;
++        e.saw_top_logprobs = request.top_logprobs;
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        // Emit 2 bytes per chunk to exercise streaming chunk boundaries.
++        var i: usize = 0;
++        while (i < e.reply_bytes.len) {
++            const end = @min(i + 2, e.reply_bytes.len);
++            var toks: [2]u32 = undefined;
++            var lps: [2]api.TokenLogprob = undefined;
++            const n = end - i;
++            for (0..n) |k| {
++                const ch = e.reply_bytes[i + k];
++                toks[k] = ch;
++                var lp: api.TokenLogprob = .{ .token = ch, .logprob = -0.25, .top_len = @min(request.top_logprobs, 2) };
++                if (lp.top_len >= 1) {
++                    lp.top_tokens[0] = ch;
++                    lp.top_logprobs[0] = -0.25;
++                }
++                if (lp.top_len >= 2) {
++                    lp.top_tokens[1] = 'X';
++                    lp.top_logprobs[1] = -2.5;
++                }
++                lps[k] = lp;
++            }
++            if (request.logprobs) sink.event(sink.ctx, id, &.{ .token_logprobs = lps[0..n] });
++            sink.event(sink.ctx, id, &.{ .tokens = toks[0..n] });
++            i = end;
++        }
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
++    }
++
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++
++fn sendChat(srv: *server.Server, a: std.mem.Allocator, body: []const u8) ![]u8 {
++    var pair: [2]std.c.fd_t = undefined;
++    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) return error.SocketPair;
++    defer _ = std.c.close(pair[0]);
++    defer _ = std.c.close(pair[1]);
++    const head = try std.fmt.allocPrint(a, "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {d}\r\n\r\n", .{body.len});
++    for ([_][]const u8{ head, body }) |part| {
++        var sent: usize = 0;
++        while (sent < part.len) {
++            const n = std.c.write(pair[0], part[sent..].ptr, part.len - sent);
++            if (n <= 0) return error.Closed;
++            sent += @intCast(n);
++        }
++    }
++    var conn = try Conn.init(a, pair[1], "test");
++    defer conn.deinit();
++    conn.timeouts = .{ .idle_ms = 2000, .read_ms = 2000, .write_ms = 2000 };
++    if (try conn.readRequest(a, false) != .ready) return error.BadRequest;
++    routes.dispatch(srv, &conn, a);
++    _ = std.c.shutdown(pair[1], std.posix.SHUT.WR);
++    var out: std.ArrayList(u8) = .empty;
++    var tmp: [4096]u8 = undefined;
++    while (true) {
++        const n = try std.posix.read(pair[0], &tmp);
++        if (n == 0) break;
++        try out.appendSlice(a, tmp[0..n]);
++    }
++    return out.items;
++}
++
++test "P30 logprobs + top_logprobs work in non-streaming and streaming chat completions" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: FakeP30Engine = .{ .reply_bytes = "Hi" };
++    defer std.testing.allocator.free(backend.last_prompt);
++    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++    defer srv.deinit();
++
++    const raw = try sendChat(srv, a, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"yo\"}],\"logprobs\":true,\"top_logprobs\":2}");
++    const body_idx = std.mem.indexOf(u8, raw, "\r\n\r\n").? + 4;
++    const parsed = (try json.parse(a, raw[body_idx..])).ok;
++    const lp_obj = parsed.get("choices").?.array[0].get("logprobs").?;
++    const content = lp_obj.get("content").?.array;
++    try std.testing.expectEqual(@as(usize, 2), content.len);
++    try std.testing.expectEqualStrings("H", content[0].strField("token").?);
++    try std.testing.expectApproxEqAbs(@as(f64, -0.25), content[0].get("logprob").?.float, 1e-6);
++    try std.testing.expectEqual(@as(i64, 'H'), content[0].get("bytes").?.array[0].int64().?);
++    try std.testing.expectEqual(@as(usize, 2), content[0].get("top_logprobs").?.array.len);
++    try std.testing.expectEqualStrings("X", content[0].get("top_logprobs").?.array[1].strField("token").?);
++
++    const sse_raw = try sendChat(srv, a, "{\"model\":\"m\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"yo\"}],\"logprobs\":true,\"top_logprobs\":1}");
++    try std.testing.expect(std.mem.indexOf(u8, sse_raw, "\"top_logprobs\": [{\"token\": \"H\"") != null);
++}
++
++test "P30 json_object/json_schema forces FLAG_EXACT greedy and strips markdown fences in streaming and whole replies" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var text: ByteText = .{};
++    var backend: FakeP30Engine = .{ .reply_bytes = "```json\n{\"city\": \"Oulu\"}\n```" };
++    defer std.testing.allocator.free(backend.last_prompt);
++    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{ .served_name = "m", .model_ids = &.{"m"}, .enable_thinking = false, .use_drafts = false }, null);
++    defer srv.deinit();
++
++    const req = "{\"model\":\"m\",\"temperature\":0.8,\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"loc\",\"schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}},\"messages\":[{\"role\":\"user\",\"content\":\"where?\"}]}";
++    const raw = try sendChat(srv, a, req);
++    try std.testing.expect(!backend.saw_sampling); // FLAG_EXACT forced greedy!
++    const prompt_str = try a.alloc(u8, backend.last_prompt.len);
++    for (backend.last_prompt, prompt_str) |id, *b| b.* = @intCast(id);
++    try std.testing.expect(std.mem.indexOf(u8, prompt_str, "JSON Schema:") != null);
++
++    const body_idx = std.mem.indexOf(u8, raw, "\r\n\r\n").? + 4;
++    const parsed = (try json.parse(a, raw[body_idx..])).ok;
++    const msg_content = parsed.get("choices").?.array[0].get("message").?.strField("content").?;
++    try std.testing.expectEqualStrings("{\"city\": \"Oulu\"}", msg_content);
++    try std.testing.expectEqualStrings("greedy", parsed.get("tensorfold").?.strField("sampling").?);
++
++    // Streaming SSE strips the same fences chunk-by-chunk!
++    const req_stream = "{\"model\":\"m\",\"stream\":true,\"temperature\":0.8,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"where?\"}]}";
++    const sse = try sendChat(srv, a, req_stream);
++    var joined: std.ArrayList(u8) = .empty;
++    var lines = std.mem.splitSequence(u8, sse, "\n");
++    while (lines.next()) |line| {
++        const trimmed = std.mem.trimEnd(u8, line, "\r");
++        if (!std.mem.startsWith(u8, trimmed, "data: ")) continue;
++        const payload = trimmed["data: ".len..];
++        if (std.mem.eql(u8, payload, "[DONE]")) break;
++        const obj = (try json.parse(a, payload)).ok;
++        const ch = obj.get("choices").?.array[0];
++        if (ch.get("delta")) |d| if (d.strField("content")) |c| try joined.appendSlice(a, c);
++    }
++    try std.testing.expectEqualStrings("{\"city\": \"Oulu\"}", joined.items);
++}
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 7ff1572..76cdf74 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -19,6 +19,7 @@ test {
+     @import("std").testing.refAllDecls(@This());
+     _ = @import("json.zig");
+     _ = @import("fields.zig");
++    _ = @import("json_fence.zig");
+     _ = @import("reply_text.zig");
+     _ = @import("tool_parse.zig");
+     _ = @import("tool_stream.zig");
+@@ -44,6 +45,7 @@ test {
+     _ = @import("late_system_test.zig");
+     _ = @import("status_totals_test.zig");
+     _ = @import("effort_values_test.zig");
++    _ = @import("p30_api_test.zig");
+     _ = @import("compact_test.zig");
+     _ = @import("decisions.zig");
+     _ = @import("decisions_test.zig");
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index f16704d..44ae1a1 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -197,8 +197,16 @@ pub const Server = struct {
+             };
+         }
+         if (try grammar.spec(cx, f)) |s| {
+-            if (!srv.info.structures) return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
++            const is_json = s.kind == .json or s.kind == .json_schema;
++            if (!srv.info.structures and !(srv.info.json_mode and is_json)) {
++                return cx.refuse("structured output (response_format and the guided_* fields) is not supported by this engine yet");
++            }
+             request.structure = .{ .kind = s.kind, .text = s.text, .after = if (thinking) srv.text.tokenId(srv.markers.close) else null };
++            // FLAG_EXACT: force deterministic exact greedy decoding on structured JSON unless TF_DS_JSON_EXACT=0.
++            if (is_json) {
++                const json_exact = if (std.c.getenv("TF_DS_JSON_EXACT")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++                if (json_exact) request.sampling = null;
++            }
+         }
+     }
+ 

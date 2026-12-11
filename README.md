@@ -107,6 +107,7 @@ Settings come from the environment, `scripts/local.sh` or `.env`; every setting 
 | `HOST`, `PORT`, `SERVED_NAME` | 0.0.0.0, 8888, `DeepSeek-V4.1-Flash-1017` | |
 | `MIN_AVAIL_GIB`, `MEMGUARD_GIB` | 112, 2.5 | the memory `start.sh` demands, and the floor under which `scripts/memguard.sh` kills a rank |
 | `SPILL_GIB`, `KV_SHARD`, `POOL` | 0 (off), 0 (off), empty | [spill v2 and KV sharding](docs/spill-and-kv-sharding.md) |
+| `LOOP_PRESET` | `stock` (off) | opt-in recurrent-depth loop (`r5a`, `v41_t3`, `v41_t2`, or `stock`); [benchmarks & evidence](docs/recurrent-depth-benchmarks.md) |
 
 Extra arguments to `./start.sh` go to rank 0's `tensorfold-native serve` after the defaults; every `TENSORFOLD_*`, `TF_DS_*`,
 `TF_FILL_*` and `TF_SPILL_*` variable you set goes to both ranks.
@@ -121,6 +122,7 @@ decode (`live`, the default; `zig/patches/README.md`, `0065`).
 - [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission, `memguard`, the head's headroom
 - [Spill v2 and KV sharding](docs/spill-and-kv-sharding.md) (ported, off by default) and [the port's settings](docs/PORT-RECIPE.md)
 - [Abliterated mode](docs/abliterated.md)
+- [Recurrent-depth loop (opt-in)](docs/recurrent-depth-benchmarks.md): `LOOP_PRESET=r5a` (`T=2`, `effort_think`, `ω=0.15`, BF16 Tensor-Core LoRA), 3-way benchmarks, and raw JSON evidence (`docs/evidence/`)
 - [Status and measurements](docs/measurements.md): what was checked, benchmarks, the engine patches' results
 - [The engine](docs/zig-engine.md), [systemd](docs/systemd.md), [Hermes Agent](docs/hermes-agent.md), [fork deploys](docs/FORK-DEPLOY.md)
 - [Engine patches](zig/patches/README.md), [CHANGELOG](CHANGELOG.md), [CREDITS](CREDITS.md)

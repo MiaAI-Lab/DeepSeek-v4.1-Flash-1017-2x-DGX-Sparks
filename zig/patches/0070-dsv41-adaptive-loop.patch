@@ -1,0 +1,848 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 0bd41ab..92a7349 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -91,6 +91,8 @@ pub const Request = struct {
+     structure: ?Structure = null,
+     /// Stop a short exact cycle while the think block is open.
+     loop_guard: bool = false,
++    /// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=margin).
++    loop_policy: u8 = 0,
+ 
+     /// What the prompt cache matches and keeps under: `cache_key`, or the prompt when it has none.
+     pub fn cacheKey(r: *const Request) []const u32 {
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 5245739..a946fb0 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -657,6 +657,12 @@ pub const LaneHost = struct {
+             .think_close = r.think_close,
+             .think_end = if (r.think_end) |t| t else -1,
+             .loop_guard = r.loop_guard,
++            .loop_policy = switch (r.loop_policy) {
++                1 => .off,
++                2 => .think_only,
++                3 => .margin,
++                else => .always,
++            },
+             .call = if (r.call) |c| .{
+                 .opener = c.opener,
+                 .think_open = if (c.think_open) |t| t else -1,
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 97e6e97..cc34e03 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -271,7 +271,7 @@ pub const Engine = struct {
+     }
+ 
+     /// Least recently served streams within the stream and row limits, never cutting pending or forced rows.
+-    fn takeTurns(e: *Engine, live: []*Stream) ![]*Stream {
++    pub fn takeTurns(e: *Engine, live: []*Stream) ![]*Stream {
+         const a = e.arena.allocator();
+         const order = try a.alloc(usize, live.len);
+         for (order, 0..) |*o, i| o.* = i;
+@@ -289,8 +289,13 @@ pub const Engine = struct {
+         std.mem.sort(usize, order, Ctx{ .live = live }, Ctx.less);
+         var chosen: std.ArrayList(usize) = .empty;
+         var rows: u64 = 0;
++        var target_group: ?u8 = null;
+         for (order) |i| {
+             const s = live[i];
++            const s_group = s.loopGroup();
++            if (target_group) |tg| {
++                if (s_group != tg) continue;
++            } else target_group = s_group;
+             const need: u64 = if (s.drafts) @min(@min(e.cfg.base_width, e.cfg.batch_rows), 1 + s.force.items.len) else 1;
+             if (chosen.items.len == e.cfg.batch_streams or (chosen.items.len > 0 and rows + need > e.cfg.batch_rows)) break;
+             try chosen.append(a, i);
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index 6c33ca3..7368640 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -182,6 +182,64 @@ test "a cycle in the answer does not refire or reclose" {
+     try std.testing.expectEqual(@as(usize, 1), close_count);
+ }
+ 
++test "loop_policy wantsLoop follows always, off, and think_only across </think> transition" {
++    var s_always = try sm.Stream.init(gpa, .{ .id = "a", .prompt = &.{1}, .max_new = 10, .loop_policy = .always });
++    defer s_always.deinit(gpa);
++    try std.testing.expect(s_always.wantsLoop());
++
++    var s_off = try sm.Stream.init(gpa, .{ .id = "b", .prompt = &.{1}, .max_new = 10, .loop_policy = .off });
++    defer s_off.deinit(gpa);
++    try std.testing.expect(!s_off.wantsLoop());
++
++    var s_think = try sm.Stream.init(gpa, .{
++        .id = "c",
++        .prompt = &.{1},
++        .max_new = 10,
++        .think_close = &.{ 90, 91, 92 },
++        .think_end = 91,
++        .loop_policy = .think_only,
++    });
++    defer s_think.deinit(gpa);
++    try std.testing.expect(s_think.think_open);
++    try std.testing.expect(s_think.wantsLoop());
++    _ = try s_think.commit(gpa, &.{ 5, 90, 91, 92 });
++    try std.testing.expect(!s_think.think_open);
++    try std.testing.expect(!s_think.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 0), s_think.loopGroup());
++
++    var s_margin = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .margin });
++    defer s_margin.deinit(gpa);
++    try std.testing.expect(s_margin.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 2), s_margin.loopGroup());
++}
++
++test "takeTurns keeps homogeneous wantsLoop streams per batch without starvation" {
++    var cfg = try model();
++    defer cfg.deinit(gpa);
++    var s_fast = try sm.Stream.init(gpa, .{ .id = "fast", .prompt = &.{1}, .max_new = 10, .loop_policy = .off });
++    defer s_fast.deinit(gpa);
++    var s_loop = try sm.Stream.init(gpa, .{ .id = "loop", .prompt = &.{1}, .max_new = 10, .loop_policy = .always });
++    defer s_loop.deinit(gpa);
++    s_fast.served = 1;
++    s_loop.served = 2;
++
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var eng = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer eng.deinit();
++
++    var arena_live = [_]*sm.Stream{ &s_loop, &s_fast };
++    const first = try eng.takeTurns(&arena_live);
++    try std.testing.expectEqual(@as(usize, 1), first.len);
++    try std.testing.expectEqualStrings("fast", first[0].id);
++
++    s_fast.served = 3;
++    const second = try eng.takeTurns(&arena_live);
++    try std.testing.expectEqual(@as(usize, 1), second.len);
++    try std.testing.expectEqualStrings("loop", second[0].id);
++}
++
+ test "a cut-in needs picture rows only for a picture ending past its resume point, as dsv41's pictureNeedsRows" {
+     const img = [_]sm.Image{.{ .at = 4, .tokens = 6, .bytes = "" }};
+     try std.testing.expect(!Engine.picturesPast(&img, 10)); // ends exactly at the resume point: in the kept state
+diff --git a/zig/src/core/lanes/lanes.zig b/zig/src/core/lanes/lanes.zig
+index f07d04e..c8f1ab2 100644
+--- a/zig/src/core/lanes/lanes.zig
++++ b/zig/src/core/lanes/lanes.zig
+@@ -26,6 +26,7 @@ pub const Engine = engine.Engine;
+ pub const Config = config.Config;
+ pub const Model = config.Model;
+ pub const Stream = stream.Stream;
++pub const LoopPolicy = stream.LoopPolicy;
+ pub const Sampling = sampling.Sampling;
+ pub const SuffixLookup = proposer.SuffixLookup;
+ 
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 134debd..662fa6f 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -22,6 +22,9 @@ pub const Reason = enum {
+ 
+ pub const Mode = enum { pipe, drain, verify, exit };
+ 
++/// Per-request recurrent-loop policy (Track 1A / Track 1B / Track 2A).
++pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, margin = 3 };
++
+ pub const loop_max_period: usize = 8;
+ pub const loop_min_run: usize = 256;
+ pub const loop_warm_in: usize = 64;
+@@ -137,6 +140,7 @@ pub const Spec = struct {
+     think_end: i64 = -1,
+     think_open: ?bool = null, // null: open when a budget is set (the server's rule)
+     loop_guard: bool = false,
++    loop_policy: LoopPolicy = .always,
+     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
+     reuse: Reuse = .{},
+     images: []const Image = &.{}, // in prompt order; the caller's until the stream is released
+@@ -175,6 +179,7 @@ pub const Stream = struct {
+     think_end: i64,
+     think_open: bool,
+     loop_guard: bool,
++    loop_policy: LoopPolicy = .always,
+     loop_period: ?u32 = null,
+     chunks: []const u32,
+     reuse: Reuse = .{},
+@@ -242,8 +247,9 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.loop_policy == .think_only) and spec.think_end >= 0)),
+             .loop_guard = spec.loop_guard,
++            .loop_policy = spec.loop_policy,
+             .chunks = spec.chunks,
+             .reuse = spec.reuse,
+             .images = spec.images,
+@@ -255,6 +261,25 @@ pub const Stream = struct {
+         return s;
+     }
+ 
++    /// Whether recurrent-depth looping (T >= 2) should run on prefill / full steps for this stream.
++    pub fn wantsLoop(s: *const Stream) bool {
++        return switch (s.loop_policy) {
++            .always, .margin => true,
++            .off => false,
++            .think_only => s.think_open,
++        };
++    }
++
++    /// Batch segregation key for takeTurns: 0 = fast T=1, 1 = full T=2, 2 = Track 2A margin-gated.
++    pub fn loopGroup(s: *const Stream) u8 {
++        return switch (s.loop_policy) {
++            .off => 0,
++            .always => 1,
++            .think_only => if (s.think_open) 1 else 0,
++            .margin => 2,
++        };
++    }
++
+     pub fn deinit(s: *Stream, gpa: Allocator) void {
+         if (s.gate) |*g| g.deinit(gpa);
+         s.context.deinit(gpa);
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 28ebc52..70b29c0 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -59,7 +59,7 @@ pub var logits_sha = false;
+ /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
+ /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
+ /// notes of round 2, is gone: a frame of it is BadFrame.)
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, margin_step = 13 };
+ 
+ comptime {
+     std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -425,6 +425,7 @@ pub const Snap = struct {
+     loading: bool = false, // a restore's destination: its rows held back, not usable until every rank installed it
+     restored: bool = false, // read back from the spill tier
+     part: u8 = 0, // TF_DS_KV_SHARD: the part holding its rows (parts.zig's Kept; a live move changes it)
++    loop_on: bool = false, // whether this snapshot was produced with recurrent looping active (T>=2)
+ };
+ 
+ /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
+@@ -435,7 +436,7 @@ fn noteStale(sn: *const Snap, why: []const u8) void {
+ }
+ 
+ /// A prompt pass between its pieces: the chunk it runs next and what its chunk loop reads.
+-const Fill = struct { s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null };
++const Fill = struct { s: *const lanes.Stream, slot: usize, len: usize, replay: usize, last_end: usize, start: usize, head: bool = false, base: usize = 0, restored: bool = false, part: ?u64 = null, loop_on: bool = false };
+ 
+ /// How long a request waits for the live stream that holds the kept state it resumes from to end (then it resumes
+ /// in place and every kept state stays) before other kept states give their room for a copy of it.
+@@ -476,6 +477,11 @@ pub const Lanes = struct {
+     /// The pair's one rank_wire Leader (native.openPair: agreed with rank_identity's full fingerprint before anything
+     /// spill- or shard-related crosses), shared by the spill tier and the KV parts; owned here (null: neither is on).
+     rw: ?*rank_wire.Leader = null,
++    /// Optional Gate A0 per-row margin/entropy JSONL log descriptor (TF_DS_LOOP_PROBE).
++    probe_fd: ?std.c.fd_t = null,
++    /// Track 2A margin-gate telemetry counters.
++    margin_skips: u64 = 0,
++    margin_replays: u64 = 0,
+ 
+     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
+         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+@@ -498,6 +504,8 @@ pub const Lanes = struct {
+         if (self.rw) |l| self.gpa.destroy(l); // (after the tier and the planner that borrowed it)
+         self.rw = null;
+         self.streams.deinit(self.gpa);
++        if (self.probe_fd) |fd| _ = std.c.close(fd);
++        self.probe_fd = null;
+         for (&self.seqs) |*q| q.deinit(self.gpa);
+         self.wire.deinit(self.gpa);
+     }
+@@ -702,10 +710,11 @@ pub const Lanes = struct {
+     /// resumed it (in place, or copied or carried there and finished ok).
+     fn placeParts(self: *Lanes, k: *kv_lanes.Kv, s: *lanes.Stream, size: usize, slot: usize, len: usize) !PlacedParts {
+         var src: ?*Snap = null;
+-        if (s.reuse.saved) |p| {
++        const want_loop = self.m.loop != null and s.wantsLoop();
++        if (!(want_loop and !self.m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+-            if (self.usable(sn, len)) src = sn else s.reuse_failed = true;
+-        }
++            if (self.usable(sn, len) and sn.loop_on == want_loop) src = sn else s.reuse_failed = true;
++        };
+         // (lanes owns the clock, held_wait_ns from the first wait: the planner waits on it for a live stream that holds
+         // the state, as placeKept does, and for the streams over a hit's tail, planRoom)
+         const waits = if (src) |sn| self.patient(sn) else false;
+@@ -823,6 +832,7 @@ pub const Lanes = struct {
+                 try self.wire.int(self.gpa, u64, start);
+                 try self.wire.int(self.gpa, u32, @intCast(n));
+                 try self.wire.int(self.gpa, u64, f.replay);
++                if (m.loop != null) try self.wire.int(self.gpa, u8, @intFromBool(f.loop_on));
+                 try self.flush();
+             }
+             if (self.spill) |t| t.bump(f.base + start, f.base + start + n);
+@@ -830,7 +840,7 @@ pub const Lanes = struct {
+                 // TF_DS_KV_SHARD: the stream's twins pinned while its chunk runs (parts.zig setPartial), not between
+                 if (f.part) |id| self.kv.?.planner.setPartial(id, true);
+                 defer if (f.part) |id| self.kv.?.planner.setPartial(id, false);
+-                break :blk try m.fillChunk(seq[0 .. start + n], start, n, f.replay);
++                break :blk try m.fillChunk(seq[0 .. start + n], start, n, f.replay, f.loop_on);
+             };
+             f.start += n;
+             if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+@@ -910,12 +920,13 @@ pub const Lanes = struct {
+         s.cached = 0;
+         const parted: ?PlacedParts = if (kv) |k| try self.placeParts(k, s, size, slot, len) else null;
+         errdefer if (parted) |pp| kv.?.release(pp.id) catch |err| std.log.err("dsv41: a failed prompt pass kept its part's extent: {s}", .{@errorName(err)});
++        const want_loop = m.loop != null and s.wantsLoop();
+         var kept: ?*Snap = if (parted) |pp| pp.kept else null;
+         var moved = if (parted) |pp| pp.moved else false;
+-        if (parted == null) if (s.reuse.saved) |p| {
++        if (parted == null and !(want_loop and !m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
+-            if (self.usable(sn, len)) {
++            if (self.usable(sn, len) and sn.loop_on == want_loop) {
+                 kept = sn;
+                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
+                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
+@@ -1020,7 +1031,7 @@ pub const Lanes = struct {
+             }
+             try m.setImages(spans.items, rows.items);
+         }
+-        const replay = if (m.loop != null and !m.loop.?.cfg.replay) 0 else (len -| m.cfg.window);
++        const replay = if (want_loop and !m.loop.?.cfg.replay) 0 else (len -| m.cfg.window);
+         var start: usize = 0;
+         if (kept) |sn| {
+             if (try self.begin(.snap_restore)) {
+@@ -1042,7 +1053,7 @@ pub const Lanes = struct {
+         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
+         // kept prompt), each at the chunk end at or before it
+         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
+-        self.fill = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null };
++        self.fill = .{ .s = s, .slot = slot, .len = len, .replay = replay, .last_end = last_end, .start = start, .base = base, .restored = if (kept) |sn| sn.restored else false, .part = if (parted) |pp| pp.id else null, .loop_on = want_loop };
+     }
+ 
+     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
+@@ -1073,16 +1084,20 @@ pub const Lanes = struct {
+         var ids: [max_streams][max_rows]i32 = undefined;
+         var wins: [max_streams]Win = undefined;
+         try self.roundWins(windows, &ids, &wins);
++        const margin_tau: f32 = if (m.loop) |lp| lp.cfg.margin_tau else 0.0;
++        const margin_mode = m.loop != null and windows[0].stream.loop_policy == .margin and margin_tau > 0.0;
++        const round_loop = !margin_mode and m.loop != null and windows[0].stream.wantsLoop();
+         const t0 = m.now();
+         if (try self.begin(.verify)) {
+             try self.wire.int(gpa, u32, @intCast(windows.len));
++            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(round_loop));
+             for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+             try self.flush();
+         }
+         const t1 = m.now();
+         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verify(rows, self.built.absorb[0..windows.len]);
++        try m.verify(rows, self.built.absorb[0..windows.len], round_loop);
+         const t2 = m.now();
+         // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
+         var greedy = true;
+@@ -1091,8 +1106,9 @@ pub const Lanes = struct {
+                 greedy = false;
+             };
+         }
++        const probe_on = if (m.loop) |lp| lp.cfg.probe_path != null else false;
+         const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
+-        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
++        const logits: []const f32 = if (!greedy or probe_on or margin_mode) try m.roundLogits(rows.ids.len) else &.{};
+         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
+         const t3 = m.now();
+         defer if (self.prof) |*p| {
+@@ -1106,14 +1122,117 @@ pub const Lanes = struct {
+             p.rows += rows.ids.len;
+         };
+         const V = m.vocab;
++        var needs_replay = false;
+         for (windows, out, 0..) |w, *o, k| {
+             const row0 = self.built.wins[k].row;
+-            for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+             const l = self.streams.getPtr(w.stream).?;
+             @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
+             @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
++            const total_drafts = w.held + w.tokens.len;
+             l.nheld = 0;
++            var committed_open = true;
++            for (0..w.rows()) |r| {
++                const tok = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                o.sampled[r] = tok;
++                if (margin_mode and committed_open) {
++                    if (rowMargin(logits[(row0 + r) * V ..][0..V]) < margin_tau) needs_replay = true;
++                    if (r >= total_drafts or tok != o.drafts[r]) committed_open = false;
++                }
++                if (probe_on and !margin_mode) self.logProbeRow(logits[(row0 + r) * V ..][0..V], tok, w.stream, w.positions[r], r, w.rows(), round_loop);
++            }
++        }
++        if (margin_mode) {
++            if (try self.begin(.margin_step)) {
++                try self.wire.int(gpa, u8, @intFromBool(needs_replay));
++                try self.flush();
++            }
++            if (needs_replay) {
++                try m.verify(rows, self.built.absorb[0..windows.len], true);
++                const tokens2: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
++                const logits2: []const f32 = if (!greedy or probe_on) try m.roundLogits(rows.ids.len) else &.{};
++                if (m.ringFailed()) return error.RingFailed;
++                for (windows, out, 0..) |w, *o, k| {
++                    const row0 = self.built.wins[k].row;
++                    for (0..w.rows()) |r| {
++                        const tok = if (greedy) tokens2[row0 + r] else try draw(logits2[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                        o.sampled[r] = tok;
++                        if (probe_on) self.logProbeRow(logits2[(row0 + r) * V ..][0..V], tok, w.stream, w.positions[r], r, w.rows(), true);
++                    }
++                }
++                self.margin_replays += 1;
++            } else {
++                try m.mirrorPassRings(rows);
++                if (probe_on) {
++                    for (windows, out, 0..) |w, *o, k| {
++                        const row0 = self.built.wins[k].row;
++                        for (0..w.rows()) |r| {
++                            self.logProbeRow(logits[(row0 + r) * V ..][0..V], o.sampled[r], w.stream, w.positions[r], r, w.rows(), false);
++                        }
++                    }
++                }
++                self.margin_skips += 1;
++            }
++            const tot = self.margin_skips + self.margin_replays;
++            if (tot % 256 == 0) {
++                const spct = 100.0 * @as(f64, @floatFromInt(self.margin_skips)) / @as(f64, @floatFromInt(tot));
++                std.log.info("dsv41-loop: margin gate stats: skips={d} replays={d} skip_pct={d:.1}% (tau={d:.3})", .{ self.margin_skips, self.margin_replays, spct, margin_tau });
++            }
++        }
++    }
++
++    fn rowMargin(row_logits: []const f32) f32 {
++        var max1: f32 = -std.math.inf(f32);
++        var max2: f32 = -std.math.inf(f32);
++        for (row_logits) |v| {
++            if (v > max1) {
++                max2 = max1;
++                max1 = v;
++            } else if (v > max2) {
++                max2 = v;
++            }
++        }
++        return max1 - max2;
++    }
++
++    fn logProbeRow(self: *Lanes, row_logits: []const f32, sampled_tok: u32, s: *const lanes.Stream, pos: u64, row_in_win: usize, win_rows: usize, loop_on: bool) void {
++        const lp = self.m.loop orelse return;
++        const path = lp.cfg.probe_path orelse return;
++        if (self.probe_fd == null) {
++            const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
++            if (fd < 0) return;
++            self.probe_fd = fd;
++        }
++        var max1: f32 = -std.math.inf(f32);
++        var max2: f32 = -std.math.inf(f32);
++        var arg1: u32 = 0;
++        for (row_logits, 0..) |v, idx| {
++            if (v > max1) {
++                max2 = max1;
++                max1 = v;
++                arg1 = @intCast(idx);
++            } else if (v > max2) {
++                max2 = v;
++            }
++        }
++        var sum_exp: f64 = 0.0;
++        var sum_p_logp: f64 = 0.0;
++        for (row_logits) |v| {
++            const d: f64 = @as(f64, v) - @as(f64, max1);
++            if (d > -30.0) {
++                const e = @exp(d);
++                sum_exp += e;
++                sum_p_logp += e * d;
++            }
+         }
++        const ent: f64 = if (sum_exp > 0.0) @log(sum_exp) - sum_p_logp / sum_exp else 0.0;
++        const margin: f32 = max1 - max2;
++        var buf: [512]u8 = undefined;
++        const line = std.fmt.bufPrint(
++            &buf,
++            "{{\"pos\":{d},\"loop\":{},\"think_open\":{},\"row\":{d},\"win_rows\":{d},\"top1\":{d},\"sampled\":{d},\"margin\":{d:.4},\"entropy\":{d:.4},\"draft_acc\":{d},\"draft_tot\":{d}}}\n",
++            .{ pos, loop_on, s.think_open, row_in_win, win_rows, arg1, sampled_tok, margin, ent, s.accepted, s.drafted },
++        ) catch return;
++        _ = std.c.write(self.probe_fd.?, line.ptr, line.len);
+     }
+ 
+     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
+@@ -1308,7 +1427,7 @@ pub const Lanes = struct {
+         if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot) };
++        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot), .loop_on = self.m.loop != null and s.wantsLoop() };
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -1857,6 +1976,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+     const pair_fx: ?fingerprint.Exchange = fx orelse if (spill) |sd| sd.wf.fx else if (kvf) |k| k.exchange() else null;
+     const pf: ?*PairFollower = if (pair_fx) |x| try PairFollower.create(gpa, @intCast(m.rank), x, spill, kvf) else null;
+     defer if (pf) |p| gpa.destroy(p);
++    var last_rows: ?round.Rows = null;
++    var last_nw: usize = 0;
+     while (true) {
+         // with spill writes or restores pending, they progress while rank 0 sends nothing (2 ms polls)
+         if (spill) |sd| while (sd.busy() and !try peer.readable(2 * std.time.ns_per_ms)) sd.service(std.time.ns_per_ms);
+@@ -1875,6 +1996,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             9 => .done,
+             10 => .rank_wire,
+             12 => .fill_resume,
++            13 => .margin_step,
+             else => return error.BadFrame,
+         };
+         if (try r.int(u64) != step) return error.OutOfStep;
+@@ -1913,15 +2035,17 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                 const start: usize = @intCast(try r.int(u64));
+                 const n: usize = try r.int(u32);
+                 const replay: usize = @intCast(try r.int(u64));
++                const loop_on: bool = if (m.loop != null) (try r.int(u8)) != 0 else false;
+                 if (start + n > seqs[slot].items.len) return error.BadChunk;
+                 if (m.fill_seq.len == 0) m.fill_seq = seqs[slot].items; // a piece after a round: the read-ahead again
+                 if (spill) |sd| sd.bump(fill_base + start, fill_base + start + n);
+                 // an error that parts the ranks (an Engram read this rank could not make) ends the follower; rank 0 ends the pair
+-                if (m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay)) |_| {} else |err| try roundRefused(err);
++                if (m.fillChunk(seqs[slot].items[0 .. start + n], start, n, replay, loop_on)) |_| {} else |err| try roundRefused(err);
+             },
+             .verify => {
+                 const nw = try r.int(u32);
+                 if (nw == 0 or nw > max_streams) return error.BadFrame;
++                const loop_on: bool = if (m.loop != null) (try r.int(u8)) != 0 else false;
+                 var wins: [max_streams]Win = undefined;
+                 for (0..nw) |k| {
+                     wins[k] = try readWin(&r, gpa, &win_ids[k], kvf != null);
+@@ -1929,14 +2053,25 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                     if (kvf) |kf| try kf.checkWin(wins[k].slot, wins[k].base, wins[k].end, @intCast(wins[k].part), wins[k].gen);
+                 }
+                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
++                last_rows = rows;
++                last_nw = nw;
+                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
+-                m.verify(rows, built.absorb[0..nw]) catch |err| try roundRefused(err);
++                m.verify(rows, built.absorb[0..nw], loop_on) catch |err| try roundRefused(err);
+                 if (m.prof) {
+                     follow_prof.rounds += 1;
+                     follow_prof.enqueue += m.t_enqueue;
+                     follow_prof.forward += m.t_forward;
+                 }
+             },
++            .margin_step => {
++                const do_replay = (try r.int(u8)) != 0;
++                const rows = last_rows orelse return error.BadFrame;
++                if (do_replay) {
++                    m.verify(rows, built.absorb[0..last_nw], true) catch |err| try roundRefused(err);
++                } else {
++                    m.mirrorPassRings(rows) catch |err| try roundRefused(err);
++                }
++            },
+             .pass => {
+                 const n = try r.int(u32);
+                 const steps = try r.int(u32);
+@@ -2273,6 +2408,7 @@ fn testStream(id: []const u8, saved: ?*Snap) lanes.Stream {
+     s.id = id;
+     s.reuse = .{ .saved = if (saved) |sn| @ptrCast(sn) else null };
+     s.reuse_failed = false;
++    s.loop_policy = .off;
+     return s;
+ }
+ 
+@@ -2280,6 +2416,7 @@ fn testLanes(m: *Model) Lanes {
+     m.pool_cap = 64 * model.chunk_rows;
+     m.cfg.window = 0;
+     m.io = std.testing.io;
++    m.loop = null;
+     return .{ .gpa = std.testing.allocator, .m = m, .peer = null };
+ }
+ 
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 93101f0..3cbaa98 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -8,7 +8,8 @@
+ //!   TF_DS_LOOP_CD_OMEGA   LoopCD-Hidden strength omega (f32, default 0.0; 0.3 for quantized drift recovery).
+ //!   TF_DS_LOOP_CD_REF     Reference pass for LoopCD: "prev" (s_{T-2}, default) or "first" (s_0).
+ //!   TF_DS_LOOP_ZERO       "1" zeroes entry gates (gs, gm) and all LoRA-B weights for Gate 0B identity check.
+-//!   TF_DS_LOOP_REPLAY     "1" keeps CED bounded replay during prefill (default 0 = full prefill, replay=0).
++//!   TF_DS_LOOP_REPLAY     "0" disables CED bounded replay & prompt caching on looped turns (default 1 = enabled).
++//!   TF_DS_LOOP_MARGIN_TAU Pass-1 top1-top2 logit margin threshold for Track 2A margin-gated looping (f32, default 0.0 = off).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
+@@ -31,7 +32,9 @@ pub const EnvConfig = struct {
+     omega: f32 = 0.0,
+     cd_ref: CdRef = .prev,
+     zero: bool = false,
+-    replay: bool = false,
++    replay: bool = true,
++    margin_tau: f32 = 0.0,
++    probe_path: ?[:0]const u8 = null,
+ 
+     pub fn enabled(self: EnvConfig) bool {
+         return self.depth > 1;
+@@ -61,7 +64,15 @@ pub const EnvConfig = struct {
+         }
+         if (std.c.getenv("TF_DS_LOOP_REPLAY")) |v| {
+             const s = std.mem.span(v);
+-            cfg.replay = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
++            cfg.replay = !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false"));
++        }
++        if (std.c.getenv("TF_DS_LOOP_MARGIN_TAU")) |v| {
++            const s = std.mem.span(v);
++            cfg.margin_tau = std.fmt.parseFloat(f32, s) catch 0.0;
++        }
++        if (std.c.getenv("TF_DS_LOOP_PROBE")) |v| {
++            const s = std.mem.span(v);
++            if (s.len > 0) cfg.probe_path = s;
+         }
+         return cfg;
+     }
+@@ -291,8 +302,8 @@ pub const State = struct {
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} replay={} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} replay={} margin_tau={d:.3} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.margin_tau, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -676,7 +687,9 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expectEqual(@as(f32, 0.0), cfg.omega);
+     try std.testing.expectEqual(CdRef.prev, cfg.cd_ref);
+     try std.testing.expect(!cfg.zero);
+-    try std.testing.expect(!cfg.replay);
++    try std.testing.expect(cfg.replay);
++    try std.testing.expectEqual(@as(f32, 0.0), cfg.margin_tau);
++    try std.testing.expect(cfg.probe_path == null);
+ }
+ 
+ test "isAllZeroF32 detects zeroed gate tensors" {
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index dad4ce7..ea6098a 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1158,7 +1158,7 @@ pub const Model = struct {
+     /// layer with the served bounded replay (replay = the prompt's length - the window: an encoder-only chunk stops at
+     /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
+     /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
+-    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
++    pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, loop_on: bool) !bool {
+         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
+         const e = &m.eng;
+         const c = e.c;
+@@ -1202,7 +1202,8 @@ pub const Model = struct {
+                 ahead = std.Thread.spawn(.{}, prompt.engramReadAhead, .{ eh, c, seq, start, n, @as(usize, 0) }) catch null;
+             }
+         }
+-        const prelude_end = if (m.loop) |lp| lp.core_start else c.layers;
++        const active_lp: ?*loop_mod.State = if (loop_on) m.loop else null;
++        const prelude_end = if (active_lp) |lp| lp.core_start else c.layers;
+         for (0..prelude_end) |li| {
+             if (li == c.layers / 2) {
+                 if (!try prompt.replayCut(e, ch, &m.view, &shared, li, replay, m.host_pos)) {
+@@ -1263,7 +1264,7 @@ pub const Model = struct {
+             if (pt) |t| try t.mark(m.stream, .gather_m);
+             prompt.endLayer(ch);
+         }
+-        if (m.loop) |lp| {
++        if (active_lp) |lp| {
+             const cn = ch.n;
+             const row_h = c.hc * c.hidden * 2;
+             const row_p = c.hc * 4;
+@@ -1312,6 +1313,16 @@ pub const Model = struct {
+                 }
+             }
+ 
++            // Bounded replay cut for T>=2: L0..29 rings + L30 pass-(T-1) compressed KV are complete;
++            // chunks strictly before `replay` (<= len - window) skip LoopCD, coda L36..59, head, and taps.
++            if (start + n <= replay) {
++                if (pt) |t| {
++                    try m.stream.synchronize();
++                    try t.finish();
++                }
++                return false;
++            }
++
+             // Optional LoopCD-Hidden contrast before coda layer core_end (L36)
+             if (lp.cfg.depth >= 2 and lp.cfg.omega != 0.0) {
+                 const ref_h = if (lp.cfg.cd_ref == .first) lp.ch_s_first else lp.ch_s_prev;
+@@ -1365,11 +1376,12 @@ pub const Model = struct {
+     /// whose stream drafts has its rows' taps absorbed into its slot's drafter rings at its positions (the served
+     /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
+     /// overwrites them). absorb[i]: window i's stream drafts.
+-    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
++    pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, loop_on: bool) !void {
+         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
+         const e = &m.eng;
+         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
+         const t0 = m.now();
++        m.rd.loop_on = loop_on;
+         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+         if (m.prof) {
+             m.t_enqueue = m.now() - t0;
+@@ -1405,6 +1417,30 @@ pub const Model = struct {
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
++    /// Track 2A: after a confident T=1 verify round on a margin-gated stream, mirror the newly written
++    /// SWA ring rows from pass 0 (m.rings) into pass 1..depth-1 (lp.pass_rings) so subsequent T=2
++    /// replays stay hole-free across core layers [core_start, core_end).
++    pub fn mirrorPassRings(m: *Model, rows: round.Rows) !void {
++        const lp = m.loop orelse return;
++        const rs: usize = m.eng.c.window + prompt.ring_extra;
++        const row_bytes: usize = m.eng.c.head_dim * 2;
++        for (0..rows.ids.len) |i| {
++            const slot: usize = @intCast(if (rows.slots) |sl| sl[i] else 0);
++            const p: usize = @intCast(@mod(rows.pos[i], @as(i64, @intCast(rs))));
++            const off: usize = (slot * rs + p) * row_bytes;
++            for (0..lp.cfg.depth - 1) |pi| {
++                for (lp.core_start..lp.core_end) |li| {
++                    try m.eng.d.check(m.eng.d.api.cuMemcpyDtoDAsync_v2(
++                        lp.pass_rings[pi][li] + off,
++                        m.rings[li] + off,
++                        row_bytes,
++                        m.stream.handle,
++                    ), "cuMemcpyDtoDAsync");
++                }
++            }
++        }
++    }
++
+     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
+     pub fn useClock(m: *Model, marks: u8) !void {
+         m.rd.clk_marks = marks == 1 or marks == 3;
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 9727ec3..d122777 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -191,6 +191,8 @@ pub const Round = struct {
+     hg: u64, // fp32 [world, R, columns]
+     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
+     taps: u64, // bf16 [R, taps * D]
++    // Dual-graph per-request recurrent loop flag (Track 1A): captured into Graphs.Key.mode bit 7.
++    loop_on: bool = true,
+     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
+     wo_suh: []u64,
+     sink: tri_hc.Sink,
+@@ -1552,7 +1554,8 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+         }
+         try rd.clock(e, Round.clock_wait);
+         if (graphs) |g| {
+-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = @intFromEnum(rd.smode) }, e, rd, ch, cs, rings, &cy, li, end);
++            const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(rd.loop_on)) << 7);
++            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = mode_key }, e, rd, ch, cs, rings, &cy, li, end);
+         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+         try rd.clock(e, Round.clock_tail);
+         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
+@@ -1656,7 +1659,7 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+         }
+     };
+ 
+-    if (e.loop) |lp| {
++    if (if (rd.loop_on) e.loop else null) |lp| {
+         if (li <= lp.core_start and lp.core_end <= end) {
+             const row_h = c.hc * d * 2;
+             const row_p = c.hc * 4;
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 7dacd78..de5cbf7 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -129,6 +129,51 @@ fn flag(f: Value, key: []const u8) ?bool {
+     return v.truthy();
+ }
+ 
++fn isHighEffort(effort: ?[]const u8) bool {
++    const e = effort orelse return false;
++    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
++}
++
++fn isLowEffort(effort: ?[]const u8) bool {
++    const e = effort orelse return false;
++    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
++}
++
++/// Resolves per-request loop_policy (0=always, 1=off, 2=think_only, 3=margin) from TF_DS_LOOP_MODE.
++fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
++    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
++    const mode = std.mem.span(raw);
++    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
++    if (std.mem.eql(u8, mode, "auto")) {
++        return if (!thinking or isLowEffort(effort)) 1 else 0;
++    }
++    if (std.mem.eql(u8, mode, "effort")) {
++        return if (thinking and isHighEffort(effort)) 0 else 1;
++    }
++    if (std.mem.eql(u8, mode, "think")) {
++        return if (!thinking or isLowEffort(effort)) 1 else 2;
++    }
++    if (std.mem.eql(u8, mode, "effort_think")) {
++        return if (thinking and isHighEffort(effort)) 2 else 1;
++    }
++    if (std.mem.eql(u8, mode, "margin")) {
++        return if (!thinking or isLowEffort(effort)) 1 else 3;
++    }
++    if (std.mem.eql(u8, mode, "effort_margin")) {
++        return if (thinking and isHighEffort(effort)) 3 else 1;
++    }
++    return 0;
++}
++
++fn loopPolicyLabel(p: u8) []const u8 {
++    return switch (p) {
++        1 => "off",
++        2 => "think",
++        3 => "margin",
++        else => "on",
++    };
++}
++
+ /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
+ pub const Prepared = struct {
+     input: Input,
+@@ -201,11 +246,12 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+     };
+     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
++    request.loop_policy = resolveLoopPolicy(thinking, effort);
+     if (thinking) {
+         const budget_field = f.get("thinking_budget");
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+-        if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
++        if ((budget > 0 or request.loop_guard or request.loop_policy == 2) and srv.think_close.len > 0) {
+             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+@@ -250,7 +296,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     };
+     release(srv, preparing); // a background request waits only while a foreground one prepares
+     preparing = false;
+-    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
++    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .loop_policy = request.loop_policy, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
+     defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+     const result: Failure!Reply = blk: {
+@@ -327,6 +373,7 @@ const Shown = struct {
+ /// The token loop and the text it streams.
+ const Generation = struct {
+     last_out_ns: i96 = 0, // the last byte a streaming sink heard; a ping goes out after ping_after_ns of silence
++    loop_policy: u8 = 0,
+     srv: *Server,
+     a: Allocator,
+     box: *Mailbox,
+@@ -639,7 +686,7 @@ const Generation = struct {
+             log.line("warning: a reply reached max_tokens while still thinking, so its content is empty and its text is all in reasoning_content; raise max_tokens, or send chat_template_kwargs {{\"enable_thinking\": false}} (server: --no-thinking)", .{});
+         var cycle_text: [32]u8 = undefined;
+         const cycle = if (s.loop_period) |period| std.fmt.bufPrint(&cycle_text, " loop=period:{d}", .{period}) catch "" else "";
+-        log.line("done {s} prompt={d} cached={d} thinking={s} effort={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d}", .{ g.reply_id, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted });
++        log.line("done {s} prompt={d} cached={d} thinking={s} effort={s} rloop={s} tokens={d} sha={s} finish={s}{s} rounds={d} accepted={d}/{d}", .{ g.reply_id, prompt_len, reply.cached_tokens, if (thinking) "True" else "False", if (thinking) effort orelse "none" else "none", loopPolicyLabel(g.loop_policy), g.collected.items.len, sha, reason, cycle, s.rounds, s.accepted, s.drafted });
+         return reply;
+     }
+ };
