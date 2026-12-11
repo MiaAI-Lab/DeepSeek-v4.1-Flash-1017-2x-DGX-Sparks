@@ -50,7 +50,11 @@ needle test and what was and was not checked are in [docs/measurements.md](docs/
   The lock is only needed on Sparks with overheating issues (instant shutdown above 96 C) — a band-aid; replacing the
   thermal paste and/or adding a cooling fan is the appropriate fix ([requirements](docs/requirements.md)).
 - **A direct ConnectX-7 link** (a QSFP cable, an IPv4 address on each end in one private subnet, a RoCE v2 GID); address both PCIe
-  "twin" netdevs of the port on each Spark and both are used as rails.
+  "twin" netdevs of the port on each Spark and both are used as rails; `kho=off` on both Sparks' kernel command line
+  (NVIDIA's `nvidia-spark-grub-kho`), or NCCL's RoCE registration fails with `Cannot allocate memory` (issue #50).
+- **Stock kernel memory sysctls:** a `vm.min_free_kbytes` raised for another recipe (e.g. 5 GiB) makes `MemAvailable` read
+  several GiB short, so the engine's reserve refuses to load and memguard kills the rank; do not lower the reserve, reset
+  the sysctl ([memory and safety](docs/memory-and-safety.md#host-settings-and-large-copies), issue #143).
 - **Key-based ssh** from the head (which runs `./start.sh` and the API) to the worker; Docker with the NVIDIA runtime on both; `git`,
   `python3` and the `hf` CLI on the head.
 - **Disk:** ~505 GB on the head plus ~25 GB for the image; ~310 GB on the worker plus the image.
@@ -120,7 +124,7 @@ decode (`live`, the default; `zig/patches/README.md`, `0065`).
 - [Requirements](docs/requirements.md): hardware, link, ssh, disk, NFS and what gets downloaded
 - [How `start.sh` and `prepare.sh` work](docs/how-it-works.md)
 - [Configuration](docs/configuration.md): every setting, spill v2 and KV sharding (ported, off by default), and the log settings
-- [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission, `memguard`, the head's headroom
+- [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission and the pool metrics, the compaction flags, `memguard`, the head's headroom, kernel sysctls
 - [Abliterated mode](docs/abliterated.md)
 - [Status and measurements](docs/measurements.md): what was checked, benchmarks, the engine patches' results
 - [The engine](docs/zig-engine.md), [systemd](docs/systemd.md)

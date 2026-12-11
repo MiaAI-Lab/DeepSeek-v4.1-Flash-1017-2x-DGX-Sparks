@@ -18,6 +18,18 @@ The hardware, link, ssh, Docker, disk and NFS setup the recipe needs. The README
   Spark reaches the GB10 over two PCIe Gen5 x4 links, so it appears as two netdevs and two RoCE devices (`enp1s0f0np0` /
   `enP2p1s0f0np0`, `rocep1s0f0` / `roceP2p1s0f0`). Address both twins on each Spark (one subnet each is fine, the same
   MTU on both Sparks): both are then used as two rails; one rail is one x4 (~112 Gb/s of the port's 200).
+- **`kho=off` on the kernel command line** of both Sparks (`grep -o kho=off /proc/cmdline`). NVIDIA's DGX OS kernel
+  7.0.0-1019-nvidia turned Kexec HandOver on by default, which releases ~9 GB of boot scratch memory as `MIGRATE_CMA`
+  pageblocks (`/proc/meminfo` shows `CmaTotal: 0` but a non-zero `CmaFree`). CUDA's pinned host buffers land there, and
+  NCCL's RoCE memory registration (a long-term pin) cannot migrate them, so the ranks fail with
+  `ibv_reg_mr_iova2 ... failed with error Cannot allocate memory` (issue #50). The fix is NVIDIA's package
+  `nvidia-spark-grub-kho` (DGX Spark OTA 26.09.3 and later; it adds `kho=off` through
+  `/etc/default/grub.d/nvidia-spark-kho.cfg`) and a reboot; on an older image add `kho=off` to
+  `GRUB_CMDLINE_LINUX_DEFAULT` yourself, `sudo update-grub`, and reboot. After a reboot with it, `CmaFree` is 0. With it,
+  #50's pair ran stock NCCL over RoCE on both rails (19K-token cold prefill 1,009 -> 2,336 tok/s, decode 52 -> 57 tok/s
+  against the TCP fallback, a 40-minute soak of 781 requests without a failure). `NCCL_IB_DISABLE=1` (NCCL over TCP
+  sockets) also avoids the error, at that cost: use it only on a pair that cannot reboot yet. Our pair (kernel
+  7.0.0-1025-nvidia, `nvidia-spark-grub-kho` 1.0-1) runs with `kho=off`, `CmaFree: 0` and RoCE on both rails.
 - **Key-based ssh** from the first Spark (the head, which runs `./start.sh` and the API) to the second (the worker):
   `ssh-copy-id user@<worker>`; check with `ssh -o BatchMode=yes user@<worker> true`.
 - Docker with the NVIDIA container runtime and your user in the `docker` group, on both Sparks; `git`, `python3` and the
