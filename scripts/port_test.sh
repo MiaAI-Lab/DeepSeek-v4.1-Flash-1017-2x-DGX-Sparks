@@ -436,6 +436,44 @@ case_ "parked pages: no MemAvailable fails and prints nothing" 0 "source '$here/
   out=\$(mem_counting '$mt/meminfo-none' '$mt/z-many' 4096) && exit 1; [[ -z \"\$out\" ]]"
 case_ "parked pages: the page size from getconf by default" 0 "source '$here/memavail.sh'" "$expect
   expect \"\$(mem_counting '$mt/meminfo' '$mt/z-six')\" \"\$(mem_counting '$mt/meminfo' '$mt/z-six' \$(getconf PAGESIZE))\""
+# ---- scripts/memavail.sh mem_watermarks: the kernel's zone watermarks that a raised vm.min_free_kbytes inflates (issue
+# #143); start.sh's watermark_check warns from them. wmzone <name> <min> <low> <high>: one zone's block as the kernel
+# prints it, with a pagesets section whose per-CPU `high:` lines must not count
+wmzone() {
+  printf 'Node 0, zone %8s\n  pages free     10\n        boost    0\n        min      %s\n        low      %s\n        high     %s\n' "$1" "$2" "$3" "$4"
+  printf '        promo    %s\n        spanned  1000\n        managed  1000\n        protection: (0, 0, 0)\n' "$4"
+  printf '  pagesets\n    cpu: 0\n              count:    100\n              high:     99999\n              batch:    63\n'
+  printf '              high_min: 2146\n  vm stats threshold: 110\n  node_unreclaimable:  0\n  start_pfn:           4096\n'
+}
+wmproc() {   # wmproc <dir> <min_free_kbytes> <watermark_scale_factor> <MemTotal kB> <zones...: name:min:low:high>
+  local d=$mt/$1 z; mkdir -p "$d/sys/vm"; echo "$2" > "$d/sys/vm/min_free_kbytes"; echo "$3" > "$d/sys/vm/watermark_scale_factor"
+  printf 'MemTotal:       %s kB\nMemFree:        1000 kB\nMemAvailable:   1000 kB\n' "$4" > "$d/meminfo"; shift 4
+  for z in "$@"; do IFS=: read -r a b c e <<<"$z"; wmzone "$a" "$b" "$c" "$e"; done > "$d/zoneinfo"
+}
+# a Spark at the kernel's default (spark1's /proc, 2026-12-11) and the same Spark with #143's 5 GiB min_free_kbytes
+wmproc wm-stock 45165 10 127597204 DMA:61:235:409 DMA32:0:0:0 Normal:11229:42928:74627 Movable:32:32:32
+wmproc wm-5g 5242880 10 127597204 DMA:7270:9087:10905 DMA32:0:0:0 Normal:1303450:1629312:1955175 Movable:32:32:32
+wmproc wm-wsf 45165 200 127597204 DMA:61:3500:6900 Normal:11229:787000:1562000
+wm() { case_ "watermarks: $1" 0 "source '$here/memavail.sh'" "$expect; expect \"\$(mem_watermarks '$mt/$2' 4096)\" '$3'"; }
+wm "a Spark at the kernel's default holds back ~0.3 GiB" wm-stock "45165 10 $(( (409 + 74627 + 32) * 4096 )) $(( (235 + 42928 + 32) * 4096 )) 45183"
+wm "a 5 GiB min_free_kbytes holds back ~7.5 GiB" wm-5g "5242880 10 $(( (10905 + 1955175 + 32) * 4096 )) $(( (9087 + 1629312 + 32) * 4096 )) 45183"
+wm "a raised watermark_scale_factor counts the same way" wm-wsf "45165 200 $(( (6900 + 1562000) * 4096 )) $(( (3500 + 787000) * 4096 )) 45183"
+case_ "watermarks: 5 GiB reads over 7 GiB of high watermarks" 0 "source '$here/memavail.sh'" "
+  read -r m s h l k <<<\"\$(mem_watermarks '$mt/wm-5g' 4096)\"; (( h > 7 * 2**30 && h < 8 * 2**30 ))"
+cp -r "$mt/wm-stock" "$mt/wm-crlf"; sed 's/$/\r/' "$mt/wm-stock/zoneinfo" > "$mt/wm-crlf/zoneinfo"
+wm "carriage returns" wm-crlf "45165 10 $(( (409 + 74627 + 32) * 4096 )) $(( (235 + 42928 + 32) * 4096 )) 45183"
+cp -r "$mt/wm-stock" "$mt/wm-nosys"; rm -r "$mt/wm-nosys/sys" "$mt/wm-nosys/meminfo"
+wm "unreadable sysctls and meminfo print ?" wm-nosys "? ? $(( (409 + 74627 + 32) * 4096 )) $(( (235 + 42928 + 32) * 4096 )) ?"
+case_ "watermarks: no zoneinfo fails and prints nothing" 0 "source '$here/memavail.sh'" "
+  out=\$(mem_watermarks '$mt/missing' 4096) && exit 1; [[ -z \"\$out\" ]]"
+case_ "watermarks: no watermark lines fails and prints nothing" 0 "source '$here/memavail.sh'" "
+  out=\$(mem_watermarks '$mt' 4096) && exit 1; [[ -z \"\$out\" ]]"
+case_ "watermarks: MEM_PROC is the default dir" 0 "source '$here/memavail.sh'" "$expect
+  expect \"\$(MEM_PROC='$mt/wm-5g' mem_watermarks '' 4096)\" \"\$(mem_watermarks '$mt/wm-5g' 4096)\""
+if [[ -r /proc/zoneinfo ]]; then
+  case_ "watermarks: this host's /proc" 0 "source '$here/memavail.sh'" "
+    read -r m s h l k <<<\"\$(mem_watermarks)\"; [[ \"\$h\" =~ ^[0-9]+\$ && \"\$l\" =~ ^[0-9]+\$ ]] || { echo \"[\$m \$s \$h \$l \$k]\"; exit 1; }"
+fi
 if [[ -r /proc/meminfo ]]; then
   case_ "parked pages: this host's /proc/meminfo and /proc/zoneinfo" 0 "source '$here/memavail.sh'" "
     read -r a p b <<<\"\$(mem_counting)\"; [[ \"\$a\" =~ ^[0-9]+\\.[0-9]\$ && \"\$b\" =~ ^[0-9]+\$ ]] || { echo \"[\$a \$p \$b]\"; exit 1; }"

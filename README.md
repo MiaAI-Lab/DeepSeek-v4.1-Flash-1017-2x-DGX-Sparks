@@ -54,7 +54,8 @@ needle test and what was and was not checked are in [docs/measurements.md](docs/
   (NVIDIA's `nvidia-spark-grub-kho`), or NCCL's RoCE registration fails with `Cannot allocate memory` (issue #50).
 - **Stock kernel memory sysctls:** a `vm.min_free_kbytes` raised for another recipe (e.g. 5 GiB) makes `MemAvailable` read
   several GiB short, so the engine's reserve refuses to load and memguard kills the rank; do not lower the reserve, reset
-  the sysctl ([memory and safety](docs/memory-and-safety.md#host-settings-and-large-copies), issue #143).
+  the sysctl ([memory and safety](docs/memory-and-safety.md#host-settings-and-large-copies), issue #143). `./start.sh`
+  warns when either Spark's watermarks hold back 1 GiB or more (`WATERMARK_WARN_GIB`).
 - **Key-based ssh** from the head (which runs `./start.sh` and the API) to the worker; Docker with the NVIDIA runtime on both; `git`,
   `python3` and the `hf` CLI on the head.
 - **Disk:** ~505 GB on the head plus ~25 GB for the image; ~310 GB on the worker plus the image.

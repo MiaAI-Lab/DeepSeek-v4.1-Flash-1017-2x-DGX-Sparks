@@ -258,11 +258,16 @@ HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
 #    for a moment and gives them back: that dip is logged, not killed.
 # Do not lower TENSORFOLD_MEMORY_RESERVE_GIB to make the weights fit: the engine then takes the reserve too (a rank 0 with a
 # 10 GiB reserve froze its Spark).
+#  - WATERMARK_WARN_GIB: start.sh warns (it does not refuse) for each Spark whose kernel high watermarks hold back this
+#    much or more (GiB, decimals allowed; 0 turns the check off): a vm.min_free_kbytes (or watermark_scale_factor) raised
+#    for another recipe makes MemAvailable, which every guard above reads, several GiB short (issue #143; stock on a
+#    Spark: ~0.3 GiB; a 2 GiB min_free_kbytes ~3 GiB, a 5 GiB one ~7.5 GiB). docs/memory-and-safety.md.
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-112}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
 MEMGUARD_GIB="${MEMGUARD_GIB:-2.5}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+WATERMARK_WARN_GIB="${WATERMARK_WARN_GIB:-1}"
 
 # ---------------------------------------------------------------- the ported features (off by default: spill v2, KV sharding)
 # Spill v2 (SPILL_GIB, SPILL_DIR, WORKER_SPILL_DIR, SPILL_FLOOR_GIB, SPILL_QUOTA_GIB), KV sharding (KV_SHARD,

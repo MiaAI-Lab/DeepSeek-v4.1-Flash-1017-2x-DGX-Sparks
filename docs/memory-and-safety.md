@@ -122,6 +122,12 @@ answering and has to be power-cycled (this happened once, with the engine's rese
   grep -rn min_free_kbytes /etc/sysctl.conf /etc/sysctl.d/   # every file that sets it, or it comes back at the next boot
   ```
 
+  `start.sh` checks this on both Sparks before it stops anything (`DRY_RUN=1 ./start.sh` too): when a Spark's zone high
+  watermarks (`/proc/zoneinfo`) hold back `WATERMARK_WARN_GIB` (1 GiB) or more, it warns with that Spark's
+  `vm.min_free_kbytes` (and `vm.watermark_scale_factor` when it is not the stock 10), how much `MemAvailable` reads short,
+  the stock value and the commands below; a `MIN_AVAIL_GIB` refusal or a low-headroom warning on that Spark names it
+  too. It warns rather than refuses, as the checks that read `MemAvailable` still decide.
+
   Remove the setting from every file (and any deploy script that sets it), then `sudo sysctl -w vm.min_free_kbytes=<the
   stock value>` or reboot, on both Sparks. #143's pair loaded at the default 12.2 GiB reserve once it was back at the
   stock value, held 7.0-7.9 GiB (head) and 8.8-9.7 GiB (worker) of `MemAvailable` from idle to four 500K sessions, and
