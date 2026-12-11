@@ -94,7 +94,7 @@ port_check_extra "$@"
 
 # rank 0's command (its serve flags need no link): built first, so the flags can be checked before anything is stopped
 SERVE=(tensorfold-native serve "$(served_in_container)" --backend cuda --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
-       --context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS" --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K")
+       --context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS" --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K" --loop-guard --prompt-cache-gib 2)
 if [[ "$THINKING" == 1 ]]; then SERVE+=(--thinking); else SERVE+=(--no-thinking); fi
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ -z "$THINKING_BUDGET" ]] || SERVE+=(--thinking-budget "$THINKING_BUDGET")
@@ -232,6 +232,12 @@ if (( ! DRY )); then
     awk -v a="$g" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a < m)}' &&
       die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed: stop other GPU work there (MIN_AVAIL_GIB=0 skips this check)"
   fi
+  # Fragmentation: after days of uptime the free memory is split into small blocks (/proc/buddyinfo), and the weights
+  # want large contiguous ones. compact_memory asks the kernel to merge them before either rank allocates. Best effort:
+  # it needs root, and a box that refuses it still starts.
+  compact() { sudo -n sh -c 'sync; echo 1 > /proc/sys/vm/compact_memory' 2>/dev/null || true; }
+  compact
+  worker 1 "sudo -n sh -c 'sync; echo 1 > /proc/sys/vm/compact_memory'" 2>/dev/null || true
   memguard_start
 fi
 
