@@ -59,8 +59,8 @@ case "$MODEL_ID" in
   Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw) _rev=aee640e2afba93be683bb5b9b420115fe7fbac20 ;;
 esac
 MODEL_REVISION="${MODEL_REVISION-$_rev}"
-# Keys' matching Mia EAQ 2.9 bpw overlay (not a standalone checkpoint). It matches EAQ v1, not v1.1: ABLIT=1 with
-# EAQ v1.1 is refused below; leave EAQ_V1_1=0 (the default) for the overlay.
+# Keys' matching Mia EAQ 2.9 bpw overlay (not a standalone checkpoint). The pinned v1.1 pack also retains these
+# 104 EXL3 wo_b tensors; prepare.sh validates the graft and preserves all other tensors, including BF16 linears.
 export ABLIT="${ABLIT:-0}"
 ABLIT_ID=drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated
 ABLIT_REVISION="${ABLIT_REVISION:-0bdc2036113c4fdda38ef6005b3cbc0bc0dfa0f0}"
@@ -85,13 +85,13 @@ INPUTS_REF="${INPUTS_REF:-59402086381a42c74d53053443224eec2790b4c5}"
 # and the image routing bias are made from the checkpoint.
 KIT_REPO="${KIT_REPO:-https://github.com/bertholomus/deepseek-v4.1-tensorfold-tp2-2xgb10.git}"
 KIT_REF="${KIT_REF:-abe07c7d509a0199cc7fec15263be2aa52ac652f}"
-ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
-ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"   # zig-aarch64-linux-0.17.0.tar.xz
+ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
+ZIG_SHA256="${ZIG_SHA256:-a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795}"   # zig-aarch64-linux-0.17.1.tar.xz
 # Where zig/Dockerfile downloads the compiler: these community mirrors first (space-separated; each serves
 # <base>/zig-aarch64-linux-<version>.tar.xz), then ziglang.org, each with bounded retries, the first that serves
 # ZIG_SHA256 wins. Set but empty (ZIG_MIRRORS=): ziglang.org only. Not part of the image hash (the bytes are pinned).
 ZIG_MIRRORS="${ZIG_MIRRORS-https://zig.linus.dev/zig}"
-BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
+BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.10-py3@sha256:6d347d649d5dd108b4652f1b9cea6a3c859692ac408617a9108616da40e3da1f}"
 image_hash() {
   ( cd "$_cfg_root" || exit 1
     cat zig/patches/*.patch 2>/dev/null
@@ -132,6 +132,8 @@ POOL="${POOL:-}"
 PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams, TF_DS_STREAMS; the family measured 4)
 ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
 MAX_TOKENS="${MAX_TOKENS:-32768}"      # a reply's budget when a request sets none
+# Opt-in verbatim reasoning-loop mitigation; closes reasoning and continues the reply.
+LOOP_GUARD="${LOOP_GUARD:-0}"
 THINKING="${THINKING:-1}"              # think first unless a request turns it off
 # The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)
 REASONING_EFFORT="${REASONING_EFFORT:-}"
@@ -157,6 +159,14 @@ RDMA="${RDMA:-1}"
 # always-spinning proxy (the stock engine's behavior). A decode round's gathers never see a nap.
 RDMA_IDLE_S="${RDMA_IDLE_S:-2}"       # 0 to 3600 seconds
 RDMA_NAP_US="${RDMA_NAP_US:-500}"    # 1 to 1000000 microseconds; bounds wake and shutdown delay
+# MykhailoTamarin's NCCL prefill bundle (measured on a 2x GB10 pair, adopted 2026-12-02): +1.5-1.7% cold
+# prefill, decode unchanged. Exported to both ranks (scripts/nodes.sh picks up every exported NCCL_* variable).
+# NCCL_PROTO stays unset: nodes.sh refuses ^LL128 and Simple is neutral. Each overridable in scripts/local.sh.
+NCCL_CROSS_NIC="${NCCL_CROSS_NIC:-0}"
+NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-8}"
+NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
+NCCL_LL128_BUFFSIZE="${NCCL_LL128_BUFFSIZE:-262144}"
+export NCCL_CROSS_NIC NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_LL128_BUFFSIZE
 GRAPHS="${GRAPHS:-1}"
 # zig/patches/0033: with GRAPHS=1, the captured CUDA graphs each rank keeps at most; past it the least recently replayed
 # one is destroyed and captured again when it comes up. 0 keeps every one, as before 0033: they add up over days of
@@ -164,7 +174,10 @@ GRAPHS="${GRAPHS:-1}"
 GRAPH_CAP="${GRAPH_CAP:-128}"
 SIDE="${SIDE:-1}"
 PREFETCH="${PREFETCH:-1}"
-ENGRAM_AIO="${ENGRAM_AIO:-1}"
+# Engram reads: the paced path by default (ENGRAM_AIO=0). HelloTianxu's port measured ENGRAM_AIO=0 at +19.5%/+20.1%
+# cold prefix with GPU idle during prefill dropping 17.55% -> 0.04% (E-ENGRAM-01); ENGRAM_AIO=1 in local.sh restores
+# the engine's served setting (reads by Linux AIO).
+ENGRAM_AIO="${ENGRAM_AIO:-0}"
 # TF_DS_REPLAY_FLOOR=1 is the family's served setting: a last prompt chunk of 16 rows or fewer reads its window from the
 # replay cut, not from the previous request's keys. It goes to both ranks.
 REPLAY_FLOOR="${REPLAY_FLOOR:-1}"
@@ -172,6 +185,16 @@ REPLAY_FLOOR="${REPLAY_FLOOR:-1}"
 # rounds for the streams already live (and to their cancels): TF_DS_PREFILL_INTERLEAVE_MS, read by rank 0 only. 0: the pass runs to
 # its end first, as before. 250 is what PR #5 and this recipe measured. Each such stop costs the long prompt about the time given.
 PREFILL_INTERLEAVE_MS="${PREFILL_INTERLEAVE_MS:-250}"
+# zig/patches/0090 (by Coinupbtc): when a reply ends and nothing else runs or waits, rank 0 reads the reply ahead while the client
+# runs its tools: a background prompt pass of prompt + reply up to its last 2,048-row chunk end before the window, kept there. An
+# agent's next request (prompt + reply + tool results) then resumes past its own previous reply instead of reading it again. The
+# pass is that request's own cold pass up to there, so replies keep their bits. TF_DS_STEP_AHEAD, read by rank 0 only. 0: off.
+# It stays off while TF_FILL_CHUNKS is set (a pass that fills between rounds is not one that runs alone).
+STEP_AHEAD="${STEP_AHEAD:-0}"
+# zig/patches/0124: dynamic YaRN. 1: each conversation's compressed layers take the smallest power-of-two YaRN factor
+# that covers its prompt (+ TF_DS_DYNAMIC_YARN_RESERVE, 16384), up to the checkpoint's 16, for its whole life; kept
+# states and spill points are per factor. TF_DS_DYNAMIC_YARN on both ranks (they must agree). 0: off (bit-identical).
+DYNAMIC_YARN="${DYNAMIC_YARN:-0}"
 
 # ---------------------------------------------------------------- files
 HF_CACHE="${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"
@@ -235,16 +258,21 @@ HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
 #    for a moment and gives them back: that dip is logged, not killed.
 # Do not lower TENSORFOLD_MEMORY_RESERVE_GIB to make the weights fit: the engine then takes the reserve too (a rank 0 with a
 # 10 GiB reserve froze its Spark).
+#  - WATERMARK_WARN_GIB: start.sh warns (it does not refuse) for each Spark whose kernel high watermarks hold back this
+#    much or more (GiB, decimals allowed; 0 turns the check off): a vm.min_free_kbytes (or watermark_scale_factor) raised
+#    for another recipe makes MemAvailable, which every guard above reads, several GiB short (issue #143; stock on a
+#    Spark: ~0.3 GiB; a 2 GiB min_free_kbytes ~3 GiB, a 5 GiB one ~7.5 GiB). docs/memory-and-safety.md.
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-112}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
 MEMGUARD_GIB="${MEMGUARD_GIB:-2.5}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+WATERMARK_WARN_GIB="${WATERMARK_WARN_GIB:-1}"
 
 # ---------------------------------------------------------------- the ported features (off by default: spill v2, KV sharding)
 # Spill v2 (SPILL_GIB, SPILL_DIR, WORKER_SPILL_DIR, SPILL_FLOOR_GIB, SPILL_QUOTA_GIB), KV sharding (KV_SHARD,
 # KV_SHARD_DECODE; it builds on POOL above): defaults, checks and their mapping to the engine's flags and variables in
-# scripts/port.sh (docs/PORT-RECIPE.md).
+# scripts/port.sh (docs/configuration.md).
 source "$_cfg_root/scripts/port.sh"
 
 # Colours only on a terminal.
@@ -260,7 +288,11 @@ ablit_notice() {
   [[ "$ABLIT" == 1 ]] || return 0
   case "$MODEL_ID" in
     Mia-AiLab/DeepSeek-V4.1-Flash-1017-EAQ-v1-2.9-bpw|Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw) ;;
-    *) die "ABLIT=1 requires the Mia EAQ v1 2.9 bpw checkpoint and its matching $ABLIT_SIDECAR overlay (EAQ_V1_1=0)" ;;
+    Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw)
+      [[ "$MODEL_REVISION" == aee640e2afba93be683bb5b9b420115fe7fbac20 &&
+         "$ABLIT_REVISION" == 0bdc2036113c4fdda38ef6005b3cbc0bc0dfa0f0 ]] ||
+        die "v1.1 ABLIT requires the inspected stock and overlay pins; validate new revisions before enabling them" ;;
+    *) die "ABLIT=1 requires the Mia EAQ v1 or pinned v1.1 2.9 bpw checkpoint and its matching $ABLIT_SIDECAR overlay" ;;
   esac
   [[ "$ABLIT_REVISION" =~ ^[0-9a-f]{40}$ ]] || die "ABLIT_REVISION must be a full Hugging Face commit hash"
   warn "ABLIT=1: $ABLIT_ID is gated. You must have access at https://huggingface.co/$ABLIT_ID (accept its terms while logged in) and use your Hugging Face read token: export HF_TOKEN=hf_... or hf auth login. The token's account must have access to this repository."
@@ -281,8 +313,8 @@ engram_in_container() { echo "/hf/hub/models--${ENGRAM_ID//\//--}/snapshots/$(en
 # The folder rank 0 serves (prepare.sh): the checkpoint's files linked, with the recipe's chat template.
 served_in_container() { echo "/hf/$DATA_SUB/model"; }
 
-# What scripts/prepare.sh last left ready (start.sh runs it again when this line changes). "+stock-dtypes": an overlay
-# checkpoint prepared before scripts/ablit_stock_dtypes.py gets that step on the next start.
+# What scripts/prepare.sh last left ready (start.sh runs it again when this line changes).
+# Include the graft validator so older checkpoints get validated before caches are reused.
 PREPARED_MARKER="$STATE_DIR/prepared"
 # Every field is quoted (printf %q), so a value holding another field's text cannot shift into it, and the template's
 # sha256 is part of it (a changed model/chat_template.jinja is served only after prepare.sh linked it again). It fails
@@ -295,6 +327,12 @@ prepared_state() {
      "w=$(worker_host 1)" "wengram=$WORKER_ENGRAM_DIR" "wcache=$WORKER_CACHE_DIR" "ablit=$ABLIT"
      "overlay=$( [[ "$ABLIT" == 1 ]] && echo "$ABLIT_ID@$ABLIT_REVISION+stock-dtypes" || echo none)"
      "hf=$HF_CACHE" "nfs_path=$NFS_PATH" "nfs_volume=$NFS_VOLUME" "template=$tpl")
+  if [[ "$ABLIT" == 1 ]]; then
+    local validator
+    validator=$(sha256sum "$_cfg_root/scripts/ablit_validate.py" | cut -c1-64) && [[ -n "$validator" ]] ||
+      die "cannot hash scripts/ablit_validate.py"
+    f+=("graft-validator=$validator")
+  fi
   for i in 2 3; do [[ -z "$(worker_host "$i")" ]] || f+=("w$i=$(worker_host "$i")"); done
   for i in 1 2 3; do f+=("nfs$i=$(wval NFS_SERVER "$i")"); done
   (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)   # (a subshell: the caller's locale is left as it was)

@@ -47,8 +47,15 @@ needle test and what was and was not checked are in [docs/measurements.md](docs/
 - **Two DGX Sparks** (or two GB10 systems with 128 GB unified memory) with nothing else large on them: the weights take ~98 GiB a
   Spark, and `start.sh` refuses to start unless `MIN_AVAIL_GIB` (112) is available on each.
 - **The same GPU clock ceiling on both** (`nvidia-smi -lgc 0,2200`): the ranks meet twice a layer, so the slower GPU sets the pace.
+  The lock is only needed on Sparks with overheating issues (instant shutdown above 96 C) — a band-aid; replacing the
+  thermal paste and/or adding a cooling fan is the appropriate fix ([requirements](docs/requirements.md)).
 - **A direct ConnectX-7 link** (a QSFP cable, an IPv4 address on each end in one private subnet, a RoCE v2 GID); address both PCIe
-  "twin" netdevs of the port on each Spark and both are used as rails.
+  "twin" netdevs of the port on each Spark and both are used as rails; `kho=off` on both Sparks' kernel command line
+  (NVIDIA's `nvidia-spark-grub-kho`), or NCCL's RoCE registration fails with `Cannot allocate memory` (issue #50).
+- **Stock kernel memory sysctls:** a `vm.min_free_kbytes` raised for another recipe (e.g. 5 GiB) makes `MemAvailable` read
+  several GiB short, so the engine's reserve refuses to load and memguard kills the rank; do not lower the reserve, reset
+  the sysctl ([memory and safety](docs/memory-and-safety.md#host-settings-and-large-copies), issue #143). `./start.sh`
+  warns when either Spark's watermarks hold back 1 GiB or more (`WATERMARK_WARN_GIB`).
 - **Key-based ssh** from the head (which runs `./start.sh` and the API) to the worker; Docker with the NVIDIA runtime on both; `git`,
   `python3` and the `hf` CLI on the head.
 - **Disk:** ~505 GB on the head plus ~25 GB for the image; ~310 GB on the worker plus the image.
@@ -102,11 +109,11 @@ Settings come from the environment, `scripts/local.sh` or `.env`; every setting 
 | `THINKING`, `REASONING_EFFORT` | 1, empty | think first unless a request turns it off; the default effort |
 | `DRAFTS` | 1 | the checkpoint's DSpark draft blocks (drafted replies equal plain ones) |
 | `EAQ_V1_1` | 0 | `1` switches to the experimental EAQ v1.1 pack |
-| `ABLIT` | 0 | `1` applies the Keys overlay ([abliterated mode](docs/abliterated.md)) |
+| `ABLIT` | 0 | `1` applies the Keys overlay; supports the pinned v1.1 pack with `EAQ_V1_1=1` ([validation and setup](docs/abliterated.md)) |
 | `API_KEY` | 0 | `1` makes rank 0 require a key; the API is open on the network by default |
 | `HOST`, `PORT`, `SERVED_NAME` | 0.0.0.0, 8888, `DeepSeek-V4.1-Flash-1017` | |
 | `MIN_AVAIL_GIB`, `MEMGUARD_GIB` | 112, 2.5 | the memory `start.sh` demands, and the floor under which `scripts/memguard.sh` kills a rank |
-| `SPILL_GIB`, `KV_SHARD`, `POOL` | 0 (off), 0 (off), empty | [spill v2 and KV sharding](docs/spill-and-kv-sharding.md) |
+| `SPILL_GIB`, `KV_SHARD`, `POOL` | 0 (off), 0 (off), empty | [spill v2 and KV sharding](docs/configuration.md#spill-v2-and-kv-sharding-ported-off-by-default) |
 
 Extra arguments to `./start.sh` go to rank 0's `tensorfold-native serve` after the defaults; every `TENSORFOLD_*`, `TF_DS_*`,
 `TF_FILL_*` and `TF_SPILL_*` variable you set goes to both ranks.
@@ -117,12 +124,11 @@ decode (`live`, the default; `zig/patches/README.md`, `0065`).
 
 - [Requirements](docs/requirements.md): hardware, link, ssh, disk, NFS and what gets downloaded
 - [How `start.sh` and `prepare.sh` work](docs/how-it-works.md)
-- [Configuration](docs/configuration.md): every setting, and the log settings
-- [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission, `memguard`, the head's headroom
-- [Spill v2 and KV sharding](docs/spill-and-kv-sharding.md) (ported, off by default) and [the port's settings](docs/PORT-RECIPE.md)
+- [Configuration](docs/configuration.md): every setting, spill v2 and KV sharding (ported, off by default), and the log settings
+- [Memory and safety](docs/memory-and-safety.md): `CONTEXT` and `POOL`, admission and the pool metrics, the compaction flags, `memguard`, the head's headroom, kernel sysctls
 - [Abliterated mode](docs/abliterated.md)
 - [Status and measurements](docs/measurements.md): what was checked, benchmarks, the engine patches' results
-- [The engine](docs/zig-engine.md), [systemd](docs/systemd.md), [Hermes Agent](docs/hermes-agent.md), [fork deploys](docs/FORK-DEPLOY.md)
+- [The engine](docs/zig-engine.md), [systemd](docs/systemd.md)
 - [Engine patches](zig/patches/README.md), [CHANGELOG](CHANGELOG.md), [CREDITS](CREDITS.md)
 
 ## Repository layout
@@ -149,11 +155,8 @@ tools/toolcheck.py, needle.py, end_of_turn.py, anthropiccheck.py   single checks
 tools/claims/                checks of a patch's promise against a running server
 docs/zig-engine.md           how the pieces fit, and what is not verified
 docs/measurements.md       what was checked and measured on a pair of Sparks
-docs/requirements.md, how-it-works.md, configuration.md, memory-and-safety.md, abliterated.md, spill-and-kv-sharding.md
+docs/requirements.md, how-it-works.md, configuration.md, memory-and-safety.md, abliterated.md
                              the recipe's setup, settings and safety notes, one page each
-docs/PORT-RECIPE.md          the GLM port's settings, their engine mapping, deploy and rollback
-docs/FORK-DEPLOY.md          updating and rolling back the port fork that serves on gx10-a
-docs/hermes-agent.md         Hermes Agent as a client (by Steve Darlow)
 ```
 
 ## License
@@ -209,7 +212,12 @@ third-party parts keep theirs ([`NOTICE`](NOTICE)).
   ([pull request #49](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/49)).
 - **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0049-first-draft-depth.patch` (a stream's first drafts after its prompt take the head's depth), in [pull request #104](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/104).
 - **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0050-draft-calibration.patch` (`TF_DS_T25_DRAFT_CAL`, the per-stream draft calibration), in [pull request #105](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/105).
+- **Giorgio De Trane ([Gdetrane](https://github.com/Gdetrane))** diagnosed the `TF_DS_T25_DRAFT_CAL` opening stall and authored its fix, `zig/patches/0134-draft-cal-first-round-weight.patch`, in [issue #146](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/146).
 - **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0051-prompt-rows.patch` (`TF_DS_PROMPT_WINDOW_ROWS` and `TF_DS_PROMPT_GEMM_ROWS`), in [pull request #106](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/106).
+- **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0091-prefill-slice.patch` (`TF_DS_PREFILL_SLICE`, the layer-sliced prompt prefill), in [pull request #107](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/107).
+- **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0092-expert-prune-cap.patch` (`TF_DS_T13_EXPERT_PRUNE`, `TF_DS_T13_EXPERT_CAP` and `TF_DS_T15_PLACE_BOUND`; the default rule behind `TF_DS_T13_EXPERT_PRUNE=1`, p85k, is [Jay Leaton](https://github.com/jayleaton)'s rule), in [pull request #108](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/108).
+- **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0093-keyed-draft.patch` (`TF_DS_T26_KEYED_DRAFT`, the keyed draft noise), in [pull request #109](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/109).
+- **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) authored `zig/patches/0094-device-draw.patch` (`TF_DS_T27_DEVICE_DRAW`, the on-device draw of sampled rows), in [pull request #110](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/110).
 - **Christopher A. Williamson** ([cawilliamson](https://github.com/cawilliamson)) authored `zig/patches/0046-server-get-delete-body-discard.patch`, in
   [pull request #37](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/37) of the 4-Spark recipe (commit
   [`0430154`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/37/commits/0430154e85ed00702a76989f7ba83282eb3eefd8)):
@@ -250,8 +258,7 @@ third-party parts keep theirs ([`NOTICE`](NOTICE)).
   [GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold)
   (branch `zig-engine`), with code by webzone (both PCIe links of a port as twin rails), [Alexbob0](https://github.com/Alexbob0)
   (workers by host name; `tools/end_of_turn.py`) and john (each rank's rendezvous address); `tools/anthropiccheck.py` by
-  Eduardo Florencio ([eduffd](https://github.com/eduffd)), and the Hermes Agent page by Steve Darlow
-  ([@kerpopule](https://github.com/kerpopule)).
+  Eduardo Florencio ([eduffd](https://github.com/eduffd)).
 - **hashd1ve** ([hashd1ve](https://github.com/hashd1ve)): the change to `model/chat_template.jinja` that writes each piece of the
   prompt out as it is made instead of adding it to one growing string, which cut rank 0's memory growth with long
   conversations ([issue #1](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/1)).
@@ -267,3 +274,29 @@ third-party parts keep theirs ([`NOTICE`](NOTICE)).
   built on (CUDA, NCCL, cuBLAS; under NVIDIA's container license).
 
 Full list, with commits: [`CREDITS.md`](CREDITS.md).
+
+## Optional long reasoning-loop guard
+
+Set `LOOP_GUARD=1` in `scripts/local.sh` to enable TensorFold's verbatim long-loop
+detector, backported to this recipe's pinned engine. It closes a repeated
+reasoning passage and lets the same reply continue. Default `0` preserves current
+behavior. This is a mitigation, not a model-weight fix or a task-completion
+guarantee; a forced continuation can still make mistakes or repeat actions.
+It does not remove earlier reasoning, set a thinking budget, change compaction
+or enable `--loop-guard-stop`. See `docs/long-loop-guard.md` for evidence and limits.
+
+After changing `LOOP_GUARD`, use `./start.sh restart` to apply it to an existing pair; a running pair is not reconfigured in place.
+## Optional spill expiry and host-memory admission floor
+
+`0087-spill-expiry-memory-floor.patch` adds `SPILL_TTL_H` (creation age in hours)
+and `SPILL_MEM_FLOOR_GIB` (host `MemAvailable` floor) with spill enabled. Both
+default to zero, preserving current retention and admission. Example: set
+`SPILL_TTL_H=24` and `SPILL_MEM_FLOOR_GIB=3.5` alongside `SPILL_GIB`.
+
+The memory check includes the configured staging reserve, refuses new writes,
+lookups and reads when memory is insufficient or unknown, and allows admitted
+operations to finish. Expired points are excluded from lookup/read; cache access
+prunes unpinned expired points. This is not a background deletion timer, a
+secure-erasure feature or a guarantee against host OOM. Creation age persists
+across restarts. No cache-format change is introduced. The same values reach
+both ranks. See `docs/spill-protections.md` for validation scope.

@@ -1,0 +1,649 @@
+# 0105-stream-utf8.patch — streaming decode never splits a multi-byte UTF-8 character across SSE chunks: the
+# tokenizer buffers trailing incomplete sequences; model_text/hf_text gain an optional decode_streaming vtable
+# slot with a lossy fallback; zig/tests/server/stream_utf8_test.zig covers boundaries, truncation, genuine
+# U+FFFD and byte-fallback. Port of zig/patches/0071-stream-utf8.patch from
+# seanlinmt/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks (main @ a78a0fab6), renumbered and re-anchored for this fork:
+# their cuda.zig test-wiring hunk assumed their hostTests signature and a structure module absent here — this port
+# wires the test into our hostTests without those; hf_text/model_text vtable hunks re-anchored. Applied by
+# zig/Dockerfile with git apply; do not edit.
+# Author: Sean Lin <seanlinmt@gmail.com> (https://github.com/seanlinmt); re-anchor for this fork by Archmonger.
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index f328e3742..7c5b7b077 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -251,6 +251,33 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     vocab_test.addImport("grammar", mods.grammar);
+     vocab_test.addImport("tokenizer", mods.tokenizer);
+     step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = vocab_test })).step);
++    // the streaming UTF-8 boundary tests (a fork port of seanlinmt's stream_utf8): the server graph plus the real tokenizer
++    const template = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = host, .optimize = .debug, .link_libc = true });
++    const server_mod = b.createModule(.{
++        .root_source_file = b.path("zig/src/server/root.zig"),
++        .target = host,
++        .optimize = .debug,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "engine_api", .module = eng.api },
++            .{ .name = "tokenizer", .module = mods.tokenizer },
++            .{ .name = "template", .module = template },
++        },
++    });
++    const stream_utf8_tests = b.addTest(.{ .root_module = b.createModule(.{
++        .root_source_file = b.path("zig/tests/server/stream_utf8_test.zig"),
++        .target = host,
++        .optimize = .debug,
++        .link_libc = true,
++        .imports = &.{
++            .{ .name = "server", .module = server_mod },
++            .{ .name = "engine_api", .module = eng.api },
++            .{ .name = "tokenizer", .module = mods.tokenizer },
++        },
++    }) });
++    const stream_utf8_run = b.addRunArtifact(stream_utf8_tests);
++    step.dependOn(&stream_utf8_run.step);
++    b.step("test-stream-utf8", "Streaming UTF-8 boundary and byte-fallback tests").dependOn(&stream_utf8_run.step);
+ }
+ 
+ /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
+diff --git a/zig/src/core/tokenizer/steps.zig b/zig/src/core/tokenizer/steps.zig
+index de7561fab..174e65862 100644
+--- a/zig/src/core/tokenizer/steps.zig
++++ b/zig/src/core/tokenizer/steps.zig
+@@ -377,6 +377,38 @@ pub const Decoder = union(enum) {
+         return std.mem.concat(a, u8, try d.chain(ctx, tokens));
+     }
+ 
++    /// Streaming decode: prepends `held`, decodes `tokens`, appends complete UTF-8, and updates `held` with any trailing incomplete bytes.
++    pub fn decodeStreaming(d: *const Decoder, a: Allocator, ctx: *Context, tokens: []const []const u8, held: *std.ArrayList(u8)) Error![]u8 {
++        const scratch = ctx.a;
++        var bytes: std.ArrayList(u8) = .empty;
++        try bytes.appendSlice(scratch, held.items);
++        if (d.* == .byte_level) {
++            for (tokens) |token| {
++                const start = bytes.items.len;
++                var i: usize = 0;
++                const mapped = while (i < token.len) {
++                    const c = unicode.decodeAt(token, i);
++                    if (c.cp >= char_bytes.len or char_bytes[c.cp] < 0) break false;
++                    try bytes.append(scratch, @intCast(char_bytes[c.cp]));
++                    i += c.len;
++                } else true;
++                if (!mapped) {
++                    bytes.shrinkRetainingCapacity(start);
++                    try bytes.appendSlice(scratch, token);
++                }
++            }
++        } else {
++            const pieces = try d.chain(ctx, tokens);
++            for (pieces) |p| try bytes.appendSlice(scratch, p);
++        }
++        var text: std.ArrayList(u8) = .empty;
++        errdefer text.deinit(a);
++        const tail = try unicode.appendLossyStreaming(&text, a, bytes.items);
++        held.clearRetainingCapacity();
++        try held.appendSlice(a, tail);
++        return text.toOwnedSlice(a);
++    }
++
+     fn chain(d: *const Decoder, ctx: *Context, tokens: []const []const u8) Error![]const []const u8 {
+         const a = ctx.a;
+         switch (d.*) {
+@@ -399,7 +431,9 @@ pub const Decoder = union(enum) {
+                     const byte: ?u8 = if (token.len == 6 and std.mem.startsWith(u8, token, "<0x") and token[5] == '>') std.fmt.parseInt(u8, token[3..5], 16) catch null else null;
+                     if (byte) |b| try pending.append(a, b);
+                     if (byte == null or i + 1 == tokens.len) if (pending.items.len > 0) {
+-                        if (std.unicode.utf8ValidateSlice(pending.items)) try out.append(a, try a.dupe(u8, pending.items)) else for (pending.items) |_| try out.append(a, "\u{FFFD}");
++                        var bf_text: std.ArrayList(u8) = .empty;
++                        try unicode.appendLossy(&bf_text, a, pending.items);
++                        try out.append(a, bf_text.items);
+                         pending.clearRetainingCapacity();
+                     };
+                     if (byte == null) try out.append(a, token);
+diff --git a/zig/src/core/tokenizer/tokenizer.zig b/zig/src/core/tokenizer/tokenizer.zig
+index cd974653d..06635c528 100644
+--- a/zig/src/core/tokenizer/tokenizer.zig
++++ b/zig/src/core/tokenizer/tokenizer.zig
+@@ -1,7 +1,7 @@
+ //! TensorFold's tokenizer for Hugging Face tokenizer.json files: encode equals tokenizers' encode(text, add_special_tokens=False).
+ const std = @import("std");
+-const unicode = @import("unicode.zig");
+-const steps = @import("steps.zig");
++pub const unicode = @import("unicode.zig");
++pub const steps = @import("steps.zig");
+ const models = @import("model.zig");
+ const Allocator = std.mem.Allocator;
+ 
+@@ -305,6 +305,30 @@ pub const Tokenizer = struct {
+         if (t.decoder) |*d| return d.decode(a, &ctx, tokens.items);
+         return std.mem.join(a, " ", tokens.items);
+     }
++
++    /// Streaming decode for `ids`, holding any trailing incomplete UTF-8 bytes in `held`. Caller frees with `a`.
++    pub fn decodeStreaming(t: *const Tokenizer, a: Allocator, ids: []const u32, skip_special_tokens: bool, held: *std.ArrayList(u8)) Error![]u8 {
++        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++        defer arena.deinit();
++        var ctx = steps.Context{ .a = arena.allocator(), .matcher = .{ .a = arena.allocator() } };
++        var tokens = try std.ArrayList([]const u8).initCapacity(ctx.a, ids.len);
++        for (ids) |id| {
++            const token = t.id_to_token.get(id) orelse continue;
++            if (skip_special_tokens and t.specials.contains(token)) continue;
++            tokens.appendAssumeCapacity(token);
++        }
++        if (t.decoder) |*d| return d.decodeStreaming(a, &ctx, tokens.items, held);
++        const joined = try std.mem.join(ctx.a, " ", tokens.items);
++        var combined: std.ArrayList(u8) = .empty;
++        try combined.appendSlice(ctx.a, held.items);
++        try combined.appendSlice(ctx.a, joined);
++        var text: std.ArrayList(u8) = .empty;
++        errdefer text.deinit(a);
++        const tail = try unicode.appendLossyStreaming(&text, a, combined.items);
++        held.clearRetainingCapacity();
++        try held.appendSlice(a, tail);
++        return text.toOwnedSlice(a);
++    }
+ };
+ 
+ /// Loads `path/tokenizer.json`, or `path` itself when it names a .json file.
+diff --git a/zig/src/core/tokenizer/unicode.zig b/zig/src/core/tokenizer/unicode.zig
+index 0f139b978..63c789582 100644
+--- a/zig/src/core/tokenizer/unicode.zig
++++ b/zig/src/core/tokenizer/unicode.zig
+@@ -246,6 +246,48 @@ pub fn scan(s: []const u8, i: usize) struct { len: usize, cp: ?u21 } {
+     return .{ .len = need + 1, .cp = cp };
+ }
+ 
++/// Whether `tail` is a non-empty valid prefix of an incomplete multi-byte UTF-8 sequence.
++pub fn isIncompletePrefix(tail: []const u8) bool {
++    if (tail.len == 0 or tail.len >= 4) return false;
++    const b = tail[0];
++    var lo: u8 = 0x80;
++    var hi: u8 = 0xBF;
++    const need: usize = switch (b) {
++        0xC2...0xDF => 1,
++        0xE0...0xEF => 2,
++        0xF0...0xF4 => 3,
++        else => return false,
++    };
++    if (tail.len > need) return false;
++    if (b == 0xE0) lo = 0xA0;
++    if (b == 0xED) hi = 0x9F;
++    if (b == 0xF0) lo = 0x90;
++    if (b == 0xF4) hi = 0x8F;
++    for (1..tail.len) |j| {
++        if (tail[j] < lo or tail[j] > hi) return false;
++        lo = 0x80;
++        hi = 0xBF;
++    }
++    return true;
++}
++
++/// Appends complete UTF-8 sequences from `bytes` (replacing interior maximal invalid subparts with U+FFFD)
++/// and returns any trailing incomplete UTF-8 prefix slice without replacing it.
++pub fn appendLossyStreaming(out: *std.ArrayList(u8), a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
++    if (std.unicode.utf8ValidateSlice(bytes)) {
++        try out.appendSlice(a, bytes);
++        return &.{};
++    }
++    var i: usize = 0;
++    while (i < bytes.len) {
++        if (isIncompletePrefix(bytes[i..])) return bytes[i..];
++        const step = scan(bytes, i);
++        if (step.cp == null) try out.appendSlice(a, "\u{FFFD}") else try out.appendSlice(a, bytes[i .. i + step.len]);
++        i += step.len;
++    }
++    return &.{};
++}
++
+ /// Appends `bytes` as UTF-8, replacing each maximal invalid subpart with U+FFFD like Rust's from_utf8_lossy.
+ pub fn appendLossy(out: *std.ArrayList(u8), a: std.mem.Allocator, bytes: []const u8) !void {
+     if (std.unicode.utf8ValidateSlice(bytes)) return out.appendSlice(a, bytes);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index bc5d801a9..d9d665f6c 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -423,9 +423,8 @@ const Generation = struct {
+             }
+             try fresh.append(g.a, t);
+         }
+-        const all = try g.visible.extend(g.a, g.srv.text, decodeText, fresh.items);
++        const all = try g.visible.extend(g.a, g.srv.text, fresh.items);
+         const text = g.stops.visible(all, true);
+-        if (g.visible.pending()) return; // a character still split across tokens
+         var answer = text;
+         if (g.thinking) {
+             const split = try reply_text.splitThinking(g.a, text, false, g.srv.markers);
+@@ -590,7 +589,8 @@ const Generation = struct {
+         };
+         const finished_ns = nowNs(g.srv.io);
+         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
+-        const raw = try g.srv.text.decode(a, content_tokens);
++        var tail: std.ArrayList(u8) = .empty;
++        const raw = try g.srv.text.decodeStreaming(a, content_tokens, &tail);
+         const visible = g.stops.visible(raw, false);
+         // closed before the think split, so a call ending an unclosed think block is the answer
+         const close = try g.closeCall(visible);
+@@ -758,9 +758,6 @@ const StopHook = struct {
+     }
+ };
+ 
+-fn decodeText(t: anytype, a: Allocator, tokens: []const u32) ![]u8 {
+-    return t.decode(a, tokens);
+-}
+ 
+ /// ``{key: text}``: a streamed delta (role, content or reasoning_content).
+ pub fn deltaOf(a: Allocator, key: []const u8, text: []const u8) Allocator.Error!Value {
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 3124a0fed..94e0c5de3 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -203,6 +203,7 @@ pub const HfText = struct {
+             .template_source = sourceFn,
+             .special = specialFn,
+             .mask = maskFn,
++            .decode_streaming = decodeStreamingFn,
+             .vocab = tableFn,
+         } };
+     }
+@@ -238,6 +239,10 @@ pub const HfText = struct {
+         return self(ctx).tok.decode(a, ids, false) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
+     }
+ 
++    fn decodeStreamingFn(ctx: *anyopaque, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 {
++        return self(ctx).tok.decodeStreaming(a, ids, false, held) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
++    }
++
+     fn tokenIdFn(ctx: *anyopaque, piece: []const u8) ?u32 {
+         return self(ctx).tok.specialTokenId(piece);
+     }
+diff --git a/zig/src/server/model_text.zig b/zig/src/server/model_text.zig
+index 0085c3c83..237985f91 100644
+--- a/zig/src/server/model_text.zig
++++ b/zig/src/server/model_text.zig
+@@ -1,5 +1,6 @@
+ //! The tokenizer and chat template a server renders prompts and replies with (the tok and jinja branches plug in here).
+ const std = @import("std");
++const tokenizer = @import("tokenizer");
+ const json = @import("json.zig");
+ const grammar = @import("engine_api").grammar;
+ const Allocator = std.mem.Allocator;
+@@ -41,6 +42,8 @@ pub const Text = struct {
+         special: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
+         /// A client's text with every added token written in it made plain (null: none in it, or no such tokenizer).
+         mask: ?*const fn (ctx: *anyopaque, a: Allocator, s: []const u8) Allocator.Error!?[]u8 = null,
++        /// Streaming UTF-8 decode: prepends `held`, decodes `ids`, and updates `held` with any trailing incomplete bytes.
++        decode_streaming: ?*const fn (ctx: *anyopaque, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 = null,
+         /// Each token's bytes, for structured output's grammars (`eos`: the end tokens); null: none are known.
+         vocab: ?*const fn (ctx: *anyopaque, a: Allocator, eos: []const u32) anyerror!grammar.Vocab = null,
+     };
+@@ -53,6 +56,23 @@ pub const Text = struct {
+         return t.vtable.decode(t.ctx, a, ids);
+     }
+ 
++    /// Streaming UTF-8 decode: holds any trailing incomplete UTF-8 sequence in `held` instead of substituting U+FFFD.
++    pub fn decodeStreaming(t: Text, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 {
++        if (t.vtable.decode_streaming) |f| return f(t.ctx, a, ids, held);
++        const raw = try t.decode(a, ids);
++        defer a.free(raw);
++        var combined: std.ArrayList(u8) = .empty;
++        defer combined.deinit(a);
++        try combined.appendSlice(a, held.items);
++        try combined.appendSlice(a, raw);
++        var out: std.ArrayList(u8) = .empty;
++        errdefer out.deinit(a);
++        const tail = try tokenizer.unicode.appendLossyStreaming(&out, a, combined.items);
++        held.clearRetainingCapacity();
++        try held.appendSlice(a, tail);
++        return out.toOwnedSlice(a);
++    }
++
+     pub fn tokenId(t: Text, piece: []const u8) ?u32 {
+         return t.vtable.token_id(t.ctx, piece);
+     }
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index ac0e0e15c..04d4eb0a3 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -507,29 +507,22 @@ pub const Stops = struct {
+     }
+ };
+ 
+-/// Decodes only new tokens with the previous chunk as context, so characters split across tokens stay whole.
++/// Decodes new tokens incrementally, holding any trailing incomplete UTF-8 bytes in `held` until the next token completes them.
+ pub const Incremental = struct {
+-    tokens: std.ArrayList(u32) = .empty,
+     text: std.ArrayList(u8) = .empty,
+-    prefix: usize = 0,
+-    read: usize = 0,
+-
+-    pub fn extend(inc: *Incremental, a: Allocator, ctx: anytype, decode: anytype, more: []const u32) ![]const u8 {
+-        try inc.tokens.appendSlice(a, more);
+-        const before = try decode(ctx, a, inc.tokens.items[inc.prefix..inc.read]);
+-        const after = try decode(ctx, a, inc.tokens.items[inc.prefix..]);
+-        const nb = charCount(before);
+-        if (charCount(after) > nb and !std.mem.endsWith(u8, after, "\u{fffd}")) {
+-            try inc.text.appendSlice(a, afterChars(after, nb));
+-            inc.prefix = inc.read;
+-            inc.read = inc.tokens.items.len;
++    held: std.ArrayList(u8) = .empty,
++
++    pub fn extend(inc: *Incremental, a: Allocator, text_iface: anytype, more: []const u32) ![]const u8 {
++        if (more.len > 0) {
++            const piece = try text_iface.decodeStreaming(a, more, &inc.held);
++            try inc.text.appendSlice(a, piece);
+         }
+         return inc.text.items;
+     }
+ 
+-    /// A character is still split across tokens, so streaming waits for the rest.
++    /// True while an incomplete UTF-8 byte sequence is held back waiting for the next token.
+     pub fn pending(inc: *const Incremental) bool {
+-        return inc.tokens.items.len > 0 and inc.read < inc.tokens.items.len;
++        return inc.held.items.len > 0;
+     }
+ };
+ 
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index ab4324385..bc7ed5bb5 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -10,6 +10,9 @@ pub const hf_text = @import("hf_text.zig");
+ pub const listener = @import("listener.zig");
+ pub const server = @import("server.zig");
+ pub const serve = @import("serve.zig");
++pub const openai = @import("openai.zig");
++pub const http_conn = @import("http_conn.zig");
++pub const json_write = @import("json_write.zig");
+ pub const hub = @import("hub.zig");
+ pub const tool_specs = @import("tool_specs.zig");
+ pub const Server = server.Server;
+diff --git a/zig/tests/server/stream_utf8_test.zig b/zig/tests/server/stream_utf8_test.zig
+new file mode 100644
+index 000000000..122e48b4d
+--- /dev/null
++++ b/zig/tests/server/stream_utf8_test.zig
+@@ -0,0 +1,285 @@
++//! Streaming UTF-8 boundary, truncation, genuine U+FFFD, and byte-fallback tests.
++const std = @import("std");
++const api = @import("engine_api");
++const server = @import("server");
++const tokenizer = @import("tokenizer");
++const json = server.json;
++const model_text = server.model_text;
++const openai = server.openai;
++const Conn = server.http_conn.Conn;
++
++/// Byte-level Tokenizer wrapper behind model_text.Text.
++const TokText = struct {
++    tok: tokenizer.Tokenizer,
++
++    fn text(t: *@This()) model_text.Text {
++        return .{
++            .ctx = t,
++            .vtable = &.{
++                .encode = encode,
++                .decode = decode,
++                .token_id = tokenId,
++                .token_string = tokenString,
++                .vocab_size = vocabSize,
++                .eos_ids = eosIds,
++                .render = render,
++                .template_source = templateSource,
++            },
++        };
++    }
++
++    fn encode(ctx: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
++        const t: *@This() = @ptrCast(@alignCast(ctx));
++        return t.tok.encode(a, input) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else error.Template;
++    }
++
++    fn decode(ctx: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
++        const t: *@This() = @ptrCast(@alignCast(ctx));
++        return t.tok.decode(a, ids, false) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
++    }
++
++    fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
++        return null;
++    }
++
++    fn tokenString(ctx: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
++        const t: *@This() = @ptrCast(@alignCast(ctx));
++        return a.dupe(u8, t.tok.id_to_token.get(id) orelse "");
++    }
++
++    fn vocabSize(ctx: *anyopaque) u32 {
++        const t: *@This() = @ptrCast(@alignCast(ctx));
++        return @intCast(t.tok.id_to_token.tokens.items.len);
++    }
++
++    fn eosIds(_: *anyopaque) []const u32 {
++        return &.{};
++    }
++
++    fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error![]u8 {
++        return a.dupe(u8, "prompt");
++    }
++
++    fn templateSource(_: *anyopaque) []const u8 {
++        return "";
++    }
++};
++
++/// Raw byte-per-token Text (like stream_preflight_test.zig).
++const RawByteText = struct {
++    fn text(t: *@This()) model_text.Text {
++        return .{
++            .ctx = t,
++            .vtable = &.{
++                .encode = encode,
++                .decode = decode,
++                .token_id = tokenId,
++                .token_string = tokenString,
++                .vocab_size = vocabSize,
++                .eos_ids = eosIds,
++                .render = render,
++                .template_source = templateSource,
++            },
++        };
++    }
++
++    fn encode(_: *anyopaque, a: std.mem.Allocator, input: []const u8, _: bool) model_text.Error![]u32 {
++        const ids = try a.alloc(u32, input.len);
++        for (input, ids) |byte, *id| id.* = byte;
++        return ids;
++    }
++
++    fn decode(_: *anyopaque, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]u8 {
++        const decoded = try a.alloc(u8, ids.len);
++        for (ids, decoded) |id, *byte| byte.* = @intCast(id);
++        return decoded;
++    }
++
++    fn tokenId(_: *anyopaque, _: []const u8) ?u32 {
++        return null;
++    }
++
++    fn tokenString(_: *anyopaque, a: std.mem.Allocator, id: u32) std.mem.Allocator.Error![]u8 {
++        return std.fmt.allocPrint(a, "{d}", .{id});
++    }
++
++    fn vocabSize(_: *anyopaque) u32 {
++        return 256;
++    }
++
++    fn eosIds(_: *anyopaque) []const u32 {
++        return &.{};
++    }
++
++    fn render(_: *anyopaque, a: std.mem.Allocator, _: json.Value, _: model_text.RenderOptions, _: *[]const u8) model_text.Error![]u8 {
++        return a.dupe(u8, "prompt");
++    }
++
++    fn templateSource(_: *anyopaque) []const u8 {
++        return "";
++    }
++};
++
++/// Engine that emits predetermined token windows, then finishes with `reason`.
++const WindowEngine = struct {
++    windows: []const []const u32,
++    reason: api.Reason = .stop,
++
++    fn engine(e: *@This()) api.Engine {
++        return .{
++            .ctx = e,
++            .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory },
++        };
++    }
++
++    fn info(_: *anyopaque) api.Info {
++        return .{ .context_window = 64 };
++    }
++
++    fn submit(ctx: *anyopaque, id: api.Id, _: *const api.Request, sink: api.Sink) api.SubmitError!void {
++        const e: *@This() = @ptrCast(@alignCast(ctx));
++        sink.event(sink.ctx, id, &.{ .prefilled = 0 });
++        for (e.windows) |w| {
++            sink.event(sink.ctx, id, &.{ .tokens = w });
++        }
++        sink.event(sink.ctx, id, &.{ .finished = .{ .reason = e.reason } });
++    }
++
++    fn cancel(_: *anyopaque, _: api.Id) void {}
++
++    fn status(_: *anyopaque, out: *api.Status, _: []u32) void {
++        out.* = .{};
++    }
++
++    fn memory(_: *anyopaque, _: bool) ?api.Memory {
++        return null;
++    }
++};
++
++const StreamCollector = struct {
++    a: std.mem.Allocator,
++    content: std.ArrayList(u8) = .empty,
++    finish_reason: ?[]const u8 = null,
++    invalid_delta: bool = false,
++
++    fn out(c: *@This()) openai.Out {
++        return .{ .ctx = c, .vt = &.{ .open = open, .event = event, .reply = reply } };
++    }
++
++    fn open(_: *anyopaque) error{Closed}!void {}
++
++    fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
++        const c: *@This() = @ptrCast(@alignCast(ctx));
++        const p = payload orelse return;
++        const choices = p.get("choices") orelse return;
++        if (choices != .array or choices.array.len == 0) return;
++        const ch = choices.array[0];
++        if (ch.get("finish_reason")) |fr| if (fr == .string) {
++            c.finish_reason = c.a.dupe(u8, fr.string) catch return;
++        };
++        const delta = ch.get("delta") orelse return;
++        if (delta.get("content")) |txt| if (txt == .string) {
++            if (!std.unicode.utf8ValidateSlice(txt.string)) c.invalid_delta = true;
++            c.content.appendSlice(c.a, txt.string) catch return;
++        };
++    }
++
++    fn reply(_: *anyopaque, _: u16, _: json.Value) void {}
++};
++
++fn runStream(a: std.mem.Allocator, txt: model_text.Text, windows: []const []const u32, reason: api.Reason, max_tokens: usize) !StreamCollector {
++    var backend: WindowEngine = .{ .windows = windows, .reason = reason };
++    var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), txt, .{
++        .served_name = "test-model",
++        .model_ids = &.{"test-model"},
++        .enable_thinking = false,
++        .use_drafts = false,
++    }, null);
++    defer srv.deinit();
++    const body = try std.fmt.allocPrint(a, "{{\"model\":\"test-model\",\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}],\"stream\":true,\"max_tokens\":{d}}}", .{max_tokens});
++    const raw = (try json.parse(a, body)).ok;
++    var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
++    var collected: StreamCollector = .{ .a = a };
++    openai.run(srv, a, collected.out(), .{ .conn = &conn }, true, raw);
++    return collected;
++}
++
++test "1.1a: arrow split across token windows emits one arrow and zero U+FFFD" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var raw_text: RawByteText = .{};
++    // "a" + E2 86 92 ("→") + "b" split across windows
++    const windows = [_][]const u32{
++        &.{ 0x61, 0xE2 },
++        &.{0x86},
++        &.{ 0x92, 0x62 },
++    };
++    const res = try runStream(a, raw_text.text(), &windows, .stop, 32);
++    try std.testing.expect(!res.invalid_delta);
++    try std.testing.expect(std.mem.indexOf(u8, res.content.items, "\u{FFFD}") == null);
++    try std.testing.expectEqualStrings("a\u{2192}b", res.content.items);
++}
++
++test "1.1b: four-byte rocket emoji split across token windows emits one rocket and zero U+FFFD" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var raw_text: RawByteText = .{};
++    // F0 9F 9A 80 ("🚀") split across 4 windows
++    const windows = [_][]const u32{
++        &.{ 0x78 },
++        &.{ 0xF0, 0x9F },
++        &.{0x9A},
++        &.{ 0x80, 0x79 },
++    };
++    const res = try runStream(a, raw_text.text(), &windows, .stop, 32);
++    try std.testing.expect(!res.invalid_delta);
++    try std.testing.expect(std.mem.indexOf(u8, res.content.items, "\u{FFFD}") == null);
++    try std.testing.expectEqualStrings("x\u{1F680}y", res.content.items);
++}
++
++test "1.2: generation hitting max_tokens mid-rune drops incomplete tail instead of emitting U+FFFD" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var raw_text: RawByteText = .{};
++    // "hi " + first 2 bytes of 🚀, cut at max_tokens = 5
++    const windows = [_][]const u32{
++        &.{ 0x68, 0x69, 0x20 },
++        &.{ 0xF0, 0x9F },
++    };
++    const res = try runStream(a, raw_text.text(), &windows, .length, 5);
++    try std.testing.expect(!res.invalid_delta);
++    try std.testing.expect(std.mem.indexOf(u8, res.content.items, "\u{FFFD}") == null);
++    try std.testing.expectEqualStrings("hi ", res.content.items);
++    try std.testing.expectEqualStrings("length", res.finish_reason.?);
++}
++
++test "1.3: genuine U+FFFD emitted by the model survives streaming boundary handling" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var raw_text: RawByteText = .{};
++    // Genuine U+FFFD (EF BF BD) split across windows, followed by "ok"
++    const windows = [_][]const u32{
++        &.{ 0x61, 0xEF },
++        &.{ 0xBF, 0xBD },
++        &.{ 0x6f, 0x6b },
++    };
++    const res = try runStream(a, raw_text.text(), &windows, .stop, 32);
++    try std.testing.expect(!res.invalid_delta);
++    try std.testing.expectEqualStrings("a\u{FFFD}ok", res.content.items);
++}
++
++test "1.4: byte-fallback decoder replaces invalid 3-byte run once and preserves valid rune" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const dec: tokenizer.steps.Decoder = .byte_fallback;
++    var ctx: tokenizer.steps.Context = .{ .a = a, .matcher = .{ .a = a } };
++    // Invalid 3-byte prefix F0 9F 98 followed by valid 3-byte → (E2 86 92)
++    const tokens = [_][]const u8{ "<0xF0>", "<0x9F>", "<0x98>", "<0xE2>", "<0x86>", "<0x92>" };
++    const decoded = try dec.decode(a, &ctx, &tokens);
++    try std.testing.expectEqualStrings("\u{FFFD}\u{2192}", decoded);
++}

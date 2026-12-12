@@ -1,0 +1,52 @@
+# prompt: a tool call keeps its qualified name, so two namespaces' same bare name stay distinct
+# (port of ashhart's TensorFold c59c1f918, "retain qualified tool names and namespace
+# descriptions"). Our tree never reduced a name to its bare function, so there is no bug to fix
+# here: tool_specs.toolName returns the offered spelling (function.name, else name), the DSML
+# parser accepts '.' and ':' inside a name (tool_parse.zig:430), matches it case-insensitively
+# against the offered set and answers with the offered spelling (tool_parse.zig:239-242), and
+# tool_params.schemas keys its schema map by the same lowercased full name, so a qualified call
+# finds its own schema. What was missing was a test: the server graph is not a test root in this
+# build, so none of tool_parse's, tool_params', fields' or reply_text's tests ever ran. This
+# patch adds one filtered test root (the DSML parse of a call to "beta.run" among "alpha.run" and
+# "beta.run" keeps the namespace) and leaves the server's own stream suites out of the default
+# step on purpose: wired whole, they report 37 failures and one crash (dsml_hold_test.zig:1575
+# and friends) that predate this work and are a separate task. The upstream renderer fix
+# (ee0476a72) does not apply: this fork renders prompts through the tokenizer's chat template,
+# not a server-side hf_text/model_text copy.
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 7ceafe89f..1cceb55bc 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -267,6 +267,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+             .{ .name = "template", .module = template },
+         },
+     });
++    // the DSML parse keeps a tool's qualified name: two namespaces' same bare name stay distinct. Filtered, because the
++    // server's stream suites (dsml_hold/dsml_stream) carry drift of their own and are not wired into this step.
++    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_mod, .filters = &.{"a call keeps its qualified name"} })).step);
+     const stream_utf8_tests = b.addTest(.{ .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tests/server/stream_utf8_test.zig"),
+         .target = host,
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index f6d2ea5ef..369bb0daa 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -606,3 +606,18 @@ fn dsmlCalls(a: Allocator, block: []const u8) Error![]Call {
+     if (calls.items.len == 0 or !allSpace(block[at..])) return error.Invalid;
+     return calls.items;
+ }
++
++test "a call keeps its qualified name: two namespaces' same bare name stay distinct" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"alpha.run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"beta.run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"}}}}}]")).ok.array;
++    const D = "\u{ff5c}DSML\u{ff5c}";
++    const answer = "<" ++ D ++ " calls>\n<" ++ D ++ " invoke name=\"BETA.run\">\n<" ++ D ++ " parameter name=\"x\" string=\"false\">7</" ++ D ++ " parameter>\n</" ++ D ++ " invoke>\n</" ++ D ++ " calls>";
++    const parsed = try parse(a, answer, tools, null);
++    const calls = parsed.calls orelse return error.NoCalls;
++    try std.testing.expectEqual(@as(usize, 1), calls.len);
++    const function = calls[0].object.get("function").?.object;
++    try std.testing.expectEqualStrings("beta.run", function.get("name").?.string); // the offered spelling, namespace kept
++    try std.testing.expect(function.get("arguments") != null);
++}

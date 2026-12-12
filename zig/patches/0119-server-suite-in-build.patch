@@ -1,0 +1,227 @@
+Run the server suites in `zig build test`, and keep the stream decoder they were written against
+
+`hostTests` in zig/build/cuda.zig has only ever run fixed roots: the DSML stream and
+hold suites (zig/src/server/dsml_stream_test.zig, dsml_hold_test.zig) were never part
+of it, so their drift went unnoticed. Wiring the server module whole reports 37
+failures on the pristine pin as well — they are not a regression of this series — but
+two of them are real defects that a client sees:
+
+  * a content delta could end in the middle of a UTF-8 character, so the chunk's JSON
+    could not be encoded (a resume, or a hidden DSML block's cut);
+  * a generation stopped by `max_tokens` mid-rune ended the reply with a replacement
+    character instead of dropping the incomplete tail.
+
+This patch wires the whole server module into the test step, holds the last bytes of
+a delta that end mid-character until the next round, and decodes the finished reply
+with the streaming decoder so an incomplete tail is dropped. The Incremental decoder
+in reply_text.zig goes back to the pre-0105 form (tokens/prefix/read, prefix-context
+decode, only completed characters emitted): 0105's held-bytes rewrite is what broke
+the DSML suites' event-for-event parity, while its Text.decodeStreaming seam and the
+tokenizer's appendLossyStreaming stay, and the test fixtures gain the seam hook so a
+character cut across windows is held there too.
+
+Validation: `zig build test` on fbbc97132 + 0001..0118 + this patch, 200/200 server
+tests (22 dsml_stream + 15 dsml_hold among them) and the full step green.
+
+Co-authored-by: Sean Lin <seanlinmt@gmail.com>
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index c44be715d..7bfb697d4 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -269,9 +269,6 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+             .{ .name = "template", .module = template },
+         },
+     });
+-    // the DSML parse keeps a tool's qualified name: two namespaces' same bare name stay distinct. Filtered, because the
+-    // server's stream suites (dsml_hold/dsml_stream) carry drift of their own and are not wired into this step.
+-    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_mod, .filters = &.{"a call keeps its qualified name"} })).step);
+     const stream_utf8_tests = b.addTest(.{ .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tests/server/stream_utf8_test.zig"),
+         .target = host,
+@@ -286,6 +283,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     const stream_utf8_run = b.addRunArtifact(stream_utf8_tests);
+     step.dependOn(&stream_utf8_run.step);
+     b.step("test-stream-utf8", "Streaming UTF-8 boundary and byte-fallback tests").dependOn(&stream_utf8_run.step);
++    // the whole server suite: the DSML stream/hold tests that the filtered root above leaves out
++    const server_all = b.addRunArtifact(b.addTest(.{ .root_module = server_mod }));
++    step.dependOn(&server_all.step);
+ }
+ 
+ /// nvcc -fatbin with torch's flags, the kernel's own and one -gencode per SASS target, as the Python build passes them.
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 4f0e8334b..2e3c32643 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -470,8 +470,9 @@ const Generation = struct {
+             }
+             try fresh.append(g.a, t);
+         }
+-        const all = try g.visible.extend(g.a, g.srv.text, fresh.items);
++        const all = try g.visible.extend(g.a, g.srv.text, decodeText, fresh.items);
+         const text = g.stops.visible(all, true);
++        if (g.visible.pending()) return; // a character still split across tokens
+         var answer = text;
+         if (g.thinking) {
+             const split = try reply_text.splitThinking(g.a, text, false, g.srv.markers);
+@@ -515,10 +516,19 @@ const Generation = struct {
+                 if (g.deferCalls(sink)) return;
+             }
+         }
+-        const delta = g.streamed.after(vis, !copied);
++        var delta = g.streamed.after(vis, !copied);
+         if (delta.len > 0) {
+-            try g.streamed.set(g.a, vis, delta);
+-            try g.emit(sink, .{ .string = delta });
++            // A cut inside a character (a resume, or a hidden block's cut) would put half a rune in a delta, which no
++            // client can encode: hold its last bytes for the next round, which cuts from the same place again.
++            if (!std.unicode.utf8ValidateSlice(delta)) {
++                var back: usize = 1;
++                while (back < 4 and back < delta.len and !std.unicode.utf8ValidateSlice(delta[0 .. delta.len - back])) back += 1;
++                delta = delta[0 .. delta.len - @min(back, delta.len)];
++            }
++            if (delta.len > 0) {
++                try g.streamed.set(g.a, vis, delta);
++                try g.emit(sink, .{ .string = delta });
++            }
+         }
+         if (g.calls) |*c| {
+             var out: std.ArrayList(Value) = .empty;
+@@ -636,8 +646,10 @@ const Generation = struct {
+         };
+         const finished_ns = nowNs(g.srv.io);
+         const content_tokens = if (g.ignore_eos) g.collected.items else reply_text.stripTrailing(g.collected.items, g.srv.eos);
+-        var tail: std.ArrayList(u8) = .empty;
+-        const raw = try g.srv.text.decodeStreaming(a, content_tokens, &tail);
++        // a generation cut mid-rune (max_tokens) leaves an incomplete tail: the streaming decode holds it, so the
++        // reply ends on the last whole character instead of a replacement one
++        var held_tail: std.ArrayList(u8) = .empty;
++        const raw = try g.srv.text.decodeStreaming(a, content_tokens, &held_tail);
+         const visible = g.stops.visible(raw, false);
+         // closed before the think split, so a call ending an unclosed think block is the answer
+         const close = try g.closeCall(visible);
+@@ -805,6 +817,9 @@ const StopHook = struct {
+     }
+ };
+ 
++fn decodeText(t: anytype, a: Allocator, tokens: []const u32) ![]u8 {
++    return t.decode(a, tokens);
++}
+ 
+ /// ``{key: text}``: a streamed delta (role, content or reasoning_content).
+ pub fn deltaOf(a: Allocator, key: []const u8, text: []const u8) Allocator.Error!Value {
+diff --git a/zig/src/server/dsml_hold_test.zig b/zig/src/server/dsml_hold_test.zig
+index ce60d6135..97358a493 100644
+--- a/zig/src/server/dsml_hold_test.zig
++++ b/zig/src/server/dsml_hold_test.zig
+@@ -27,7 +27,7 @@ const FixtureText = struct {
+     eos: [1]u32,
+ 
+     fn text(t: *FixtureText) model_text.Text {
+-        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
++        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource, .decode_streaming = decodeStreaming } };
+     }
+ 
+     fn self(ctx: *anyopaque) *FixtureText {
+@@ -44,6 +44,10 @@ const FixtureText = struct {
+         return self(ctx).tok.decode(a, ids, false) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
+     }
+ 
++    fn decodeStreaming(ctx: *anyopaque, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 {
++        return self(ctx).tok.decodeStreaming(a, ids, false, held) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
++    }
++
+     fn tokenId(ctx: *anyopaque, piece: []const u8) ?u32 {
+         return self(ctx).tok.specialTokenId(piece);
+     }
+@@ -510,7 +514,22 @@ const ByteText = struct {
+     eos: bool = false,
+ 
+     fn text(t: *ByteText) model_text.Text {
+-        return .{ .ctx = t, .vtable = &.{ .encode = FixtureText.encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = FixtureText.render, .template_source = FixtureText.templateSource } };
++        return .{ .ctx = t, .vtable = &.{ .encode = FixtureText.encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = FixtureText.render, .template_source = FixtureText.templateSource, .decode_streaming = decodeStreaming } };
++    }
++
++    /// Holds a character cut short across rounds, as the real decoder's streaming decode does.
++    fn decodeStreaming(_: *anyopaque, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 {
++        var raw: std.ArrayList(u8) = .empty;
++        defer raw.deinit(a);
++        try raw.appendSlice(a, held.items);
++        try raw.ensureUnusedCapacity(a, ids.len);
++        for (ids) |id| raw.appendAssumeCapacity(@intCast(id));
++        held.clearRetainingCapacity();
++        var out: std.ArrayList(u8) = .empty;
++        errdefer out.deinit(a);
++        const tail = try tokenizer.unicode.appendLossyStreaming(&out, a, raw.items);
++        try held.appendSlice(a, tail);
++        return out.toOwnedSlice(a);
+     }
+ 
+     /// The bytes, a character cut short at the end as U+FFFD (the text seam's contract, as the real decoder keeps it).
+diff --git a/zig/src/server/dsml_stream_test.zig b/zig/src/server/dsml_stream_test.zig
+index 1053043bc..1f5924d10 100644
+--- a/zig/src/server/dsml_stream_test.zig
++++ b/zig/src/server/dsml_stream_test.zig
+@@ -29,7 +29,7 @@ const FixtureText = struct {
+     eos: [1]u32,
+ 
+     fn text(t: *FixtureText) model_text.Text {
+-        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
++        return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource, .decode_streaming = decodeStreaming } };
+     }
+ 
+     fn self(ctx: *anyopaque) *FixtureText {
+@@ -46,6 +46,10 @@ const FixtureText = struct {
+         return self(ctx).tok.decode(a, ids, false) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
+     }
+ 
++    fn decodeStreaming(ctx: *anyopaque, a: Allocator, ids: []const u32, held: *std.ArrayList(u8)) Allocator.Error![]u8 {
++        return self(ctx).tok.decodeStreaming(a, ids, false, held) catch |e| if (e == error.OutOfMemory) error.OutOfMemory else a.dupe(u8, "\u{fffd}");
++    }
++
+     fn tokenId(ctx: *anyopaque, piece: []const u8) ?u32 {
+         return self(ctx).tok.specialTokenId(piece);
+     }
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index 04d4eb0a3..ac0e0e15c 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -507,22 +507,29 @@ pub const Stops = struct {
+     }
+ };
+ 
+-/// Decodes new tokens incrementally, holding any trailing incomplete UTF-8 bytes in `held` until the next token completes them.
++/// Decodes only new tokens with the previous chunk as context, so characters split across tokens stay whole.
+ pub const Incremental = struct {
++    tokens: std.ArrayList(u32) = .empty,
+     text: std.ArrayList(u8) = .empty,
+-    held: std.ArrayList(u8) = .empty,
+-
+-    pub fn extend(inc: *Incremental, a: Allocator, text_iface: anytype, more: []const u32) ![]const u8 {
+-        if (more.len > 0) {
+-            const piece = try text_iface.decodeStreaming(a, more, &inc.held);
+-            try inc.text.appendSlice(a, piece);
++    prefix: usize = 0,
++    read: usize = 0,
++
++    pub fn extend(inc: *Incremental, a: Allocator, ctx: anytype, decode: anytype, more: []const u32) ![]const u8 {
++        try inc.tokens.appendSlice(a, more);
++        const before = try decode(ctx, a, inc.tokens.items[inc.prefix..inc.read]);
++        const after = try decode(ctx, a, inc.tokens.items[inc.prefix..]);
++        const nb = charCount(before);
++        if (charCount(after) > nb and !std.mem.endsWith(u8, after, "\u{fffd}")) {
++            try inc.text.appendSlice(a, afterChars(after, nb));
++            inc.prefix = inc.read;
++            inc.read = inc.tokens.items.len;
+         }
+         return inc.text.items;
+     }
+ 
+-    /// True while an incomplete UTF-8 byte sequence is held back waiting for the next token.
++    /// A character is still split across tokens, so streaming waits for the rest.
+     pub fn pending(inc: *const Incremental) bool {
+-        return inc.held.items.len > 0;
++        return inc.tokens.items.len > 0 and inc.read < inc.tokens.items.len;
+     }
+ };
+ 

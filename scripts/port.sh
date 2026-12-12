@@ -10,8 +10,8 @@
 # The pool is zig/patches/0008's single POOL setting (config.sh; start.sh gives both ranks TF_DS_POOL, TF_DS_WINDOW and
 # rank 1's --pool from it): KV_SHARD=1 cuts that same pool into one part a Spark, and with POOL empty port_map derives
 # the pool sharding needs (2,101,248 at the 1,048,576 window).
-# docs/PORT-RECIPE.md lists each setting, its engine name (checked against the engine branch port/series-pair-370daf0),
-# and the deploy and rollback steps; docs/FORK-DEPLOY.md how the fork checkout on gx10-a is updated and rolled back.
+# docs/configuration.md (spill v2 and KV sharding) lists each setting, its engine name (checked against the engine
+# branch port/series-pair-370daf0), and the deploy and rollback steps.
 # Kept to bash 3.2 syntax so that scripts/port_test.sh runs on a Mac too.
 
 # ---------------------------------------------------------------- the settings
@@ -46,7 +46,8 @@
 #                1,062 MiB a rank against 1,783 MiB replicated), for 1-4% decode. Needs a pool of two owner parts each
 #                holding a whole CONTEXT window. Default 0 (off). Set explicitly (KV_SHARD or TF_DS_KV_SHARD), a setup it
 #                cannot run on refuses; a fork default of 1 is turned off with a warning there instead
-# KV_SHARD_DECODE: fetch (the reference: the owner sends the rows decode picks) or owner (owner-computed decode);
+# KV_SHARD_DECODE: fetch (the reference: the owner sends the rows decode picks), owner (owner-computed decode) or
+#                auto (each round picks fetch or owner from TF_DS_KV_SHARD_COST's cost model, zig/patches/0022);
 #                empty: the engine's default (fetch)
 # KV_SHARD_CARRY: 1 (default): a kept conversation whose part is full is carried into the other part, and live streams
 #                move to make room (TF_DS_KV_SHARD_CARRY); 0: every hit stays in its part
@@ -90,6 +91,8 @@ SPILL_MIN_TOKENS="${SPILL_MIN_TOKENS:-${TF_DS_SPILL_MIN_TOKENS:-8192}}"
 SPILL_STAGING_MIB="${SPILL_STAGING_MIB:-${TF_DS_SPILL_STAGING_MIB:-128}}"
 SPILL_TURNS="${SPILL_TURNS:-${TF_SPILL_TURNS:-4}}"
 SPILL_FLUSH_MS="${SPILL_FLUSH_MS:-${TF_SPILL_FLUSH_MS:-60000}}"
+SPILL_TTL_H="${SPILL_TTL_H:-${TF_DS_SPILL_TTL_H:-0}}"
+SPILL_MEM_FLOOR_GIB="${SPILL_MEM_FLOOR_GIB:-${TF_DS_SPILL_MEM_FLOOR_GIB:-0}}"
 SPILL_WEIGHTS_SHA="${SPILL_WEIGHTS_SHA:-1}"
 MODEL_QUANT="${MODEL_QUANT:-}"
 KV_SHARD="${KV_SHARD:-${TF_DS_KV_SHARD:-$PORT_SHARD_DEFAULT}}"
@@ -169,7 +172,7 @@ port_validate() {
       KV_SHARD=0
     fi
   fi
-  [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD_DECODE" =~ ^(fetch|owner)$ ]] || die "KV_SHARD_DECODE is fetch, owner or empty, not $KV_SHARD_DECODE"
+  [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD_DECODE" =~ ^(fetch|owner|auto)$ ]] || die "KV_SHARD_DECODE is fetch, owner, auto or empty, not $KV_SHARD_DECODE"
   [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD" == 1 ]] || warn "KV_SHARD_DECODE=$KV_SHARD_DECODE does nothing without KV_SHARD=1"
   [[ "$KV_SHARD_CARRY" =~ ^[01]$ ]] || die "KV_SHARD_CARRY is 0 or 1, not $KV_SHARD_CARRY"
   [[ "$KV_SHARD_TWINS" =~ ^[01]$ ]] || die "KV_SHARD_TWINS is 0 or 1, not $KV_SHARD_TWINS"
@@ -204,6 +207,8 @@ port_validate() {
     elif [[ ! "$WORKER_SPILL_DIR" =~ ^(/|\$HOME/)[A-Za-z0-9._/-]+$ ]]; then port_spill_default_off "WORKER_SPILL_DIR '$WORKER_SPILL_DIR' is not an absolute path (or \$HOME/...) of A-Z a-z 0-9 . _ / - only"; fi
   fi
   if port_spill_on; then
+    port_num "$SPILL_TTL_H" && awk -v n="$SPILL_TTL_H" 'BEGIN {exit !(n >= 0 && n <= 87600)}' || die "SPILL_TTL_H is 0 to 87600 hours"
+    port_num "$SPILL_MEM_FLOOR_GIB" && awk -v n="$SPILL_MEM_FLOOR_GIB" 'BEGIN {exit !(n >= 0 && n <= 1024)}' || die "SPILL_MEM_FLOOR_GIB is 0 to 1024 GiB"
     [[ "$SPILL_FLUSH_MS" =~ ^[0-9]{1,9}$ ]] || die "SPILL_FLUSH_MS (TF_SPILL_FLUSH_MS) is a whole number of milliseconds, not $SPILL_FLUSH_MS"
     [[ "$SPILL_MIN_TOKENS" =~ ^[0-9]{1,9}$ ]] || die "SPILL_MIN_TOKENS is a token count, not $SPILL_MIN_TOKENS"
     (( 10#$SPILL_MIN_TOKENS % 2048 == 0 )) || warn "SPILL_MIN_TOKENS=$SPILL_MIN_TOKENS: kept points sit at 2,048-token boundaries, so it acts as the next multiple of 2048"
@@ -247,7 +252,7 @@ port_validate() {
 #   PORT_MAPPED_RE  the engine variable names set here: an exported variable of these names is not passed a second time
 # port_ident_map (called by start.sh once the image is there) fills PORT_IDENT_ENV, the spill tier's identity, and
 # port_weights_check PORT_RANK_SHA (each rank's own TF_DS_RANK_CACHE_SHA).
-# Engine names (docs/PORT-RECIPE.md has the table), checked 2026-10-22 against port/series-pair-370daf0:
+# Engine names (docs/configuration.md has the table), checked 2026-10-22 against port/series-pair-370daf0:
 #   rank 0 (server/cli.zig): --spill-dir, --spill-gib, --spill-min-free-gib, --spill-min-tokens, --spill-quota,
 #     TF_SPILL_TURNS, TF_SPILL_FLUSH_MS; TF_DS_SPILL_STAGING_MIB (native.spillSettings)
 #   rank 1 (tf-dsv41-lanes: spill_tier.Settings.follower): TF_DS_SPILL_DIR, TF_DS_SPILL_GIB, TF_DS_SPILL_MIN_FREE_GIB,
@@ -260,7 +265,7 @@ port_validate() {
 #   every rank's Model.open / kv_lanes.Settings: TF_DS_KV_SHARD, TF_DS_KV_SHARD_DECODE, TF_DS_KV_SHARD_CARRY,
 #     TF_DS_KV_SHARD_TWINS, TF_DS_KV_SHARD_CHECK (the pool and window are 0008's: start.sh, from POOL)
 PORT_MAPPED_BASE='TF_DS_POOL|TF_DS_WINDOW|TF_DS_KV_SHARD|TF_DS_KV_SHARD_DECODE|TF_SPILL_DIR|TF_SPILL_GIB|TF_SPILL_MIN_FREE_GIB|TF_SPILL_QUOTA'
-PORT_MAPPED_SPILL='TF_DS_SPILL_DIR|TF_DS_SPILL_GIB|TF_DS_SPILL_MIN_FREE_GIB|TF_DS_SPILL_MIN_TOKENS|TF_DS_SPILL_QUOTA|TF_DS_SPILL_STAGING_MIB|TF_SPILL_TURNS|TF_SPILL_FLUSH_MS|TF_DS_ENGINE_ID|TF_DS_RECIPE_PATCHES|TF_DS_MODEL_REVISION|TF_DS_RANK_CACHE_SHA|TF_DS_ENGRAM_REVISION'
+PORT_MAPPED_SPILL='TF_DS_SPILL_DIR|TF_DS_SPILL_GIB|TF_DS_SPILL_MIN_FREE_GIB|TF_DS_SPILL_MIN_TOKENS|TF_DS_SPILL_QUOTA|TF_DS_SPILL_STAGING_MIB|TF_SPILL_TURNS|TF_SPILL_FLUSH_MS|TF_DS_SPILL_TTL_H|TF_DS_SPILL_MEM_FLOOR_GIB|TF_DS_ENGINE_ID|TF_DS_RECIPE_PATCHES|TF_DS_MODEL_REVISION|TF_DS_RANK_CACHE_SHA|TF_DS_ENGRAM_REVISION'
 PORT_MAPPED_SHARD='TF_DS_KV_SHARD_CARRY|TF_DS_KV_SHARD_TWINS|TF_DS_KV_SHARD_CHECK'
 PORT_MAPPED_RE=$PORT_MAPPED_BASE
 port_map() {
@@ -284,6 +289,8 @@ port_map() {
                "TF_DS_SPILL_MIN_TOKENS=$(( 10#$SPILL_MIN_TOKENS ))" "TF_DS_SPILL_QUOTA=$share"
                "TF_DS_SPILL_STAGING_MIB=$(( 10#$SPILL_STAGING_MIB ))" "TF_SPILL_TURNS=$(( 10#$SPILL_TURNS ))"
                "TF_SPILL_FLUSH_MS=$(port_flush_ms)")
+    if port_gt0 "$SPILL_TTL_H"; then PORT_ENV+=("TF_DS_SPILL_TTL_H=$SPILL_TTL_H"); fi
+    if port_gt0 "$SPILL_MEM_FLOOR_GIB"; then PORT_ENV+=("TF_DS_SPILL_MEM_FLOOR_GIB=$SPILL_MEM_FLOOR_GIB"); fi
     PORT_MAPPED_RE+="|$PORT_MAPPED_SPILL"
   fi
   [[ -z "$RANK1_EXTRA_ENV" ]] || read -ra PORT_RANK1_ENV <<<"$RANK1_EXTRA_ENV"
@@ -429,6 +436,10 @@ port_identity() {
   [[ "$KV_SHARD" != 1 ]] || s+="/${KV_SHARD_DECODE:-fetch}/c${KV_SHARD_CARRY}t${KV_SHARD_TWINS}k$(( 10#$KV_SHARD_CHECK ))"
   # the folders as a checksum (one word, no paths in the label): another folder is another set of kept states
   if port_spill_on; then s+=",spill=$SPILL_GIB/$SPILL_FLOOR_GIB/$SPILL_QUOTA_GIB/$(( 10#$SPILL_MIN_TOKENS ))@$(port_dirs_sum)"; else s+=",spill=0"; fi
+  if port_spill_on; then
+    if port_gt0 "$SPILL_TTL_H"; then s+=",ttl=$SPILL_TTL_H"; fi
+    if port_gt0 "$SPILL_MEM_FLOOR_GIB"; then s+=",mem_floor=$SPILL_MEM_FLOOR_GIB"; fi
+  fi
   echo "$s"
 }
 

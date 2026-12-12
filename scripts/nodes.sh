@@ -362,6 +362,31 @@ await_memory() {
   done
 }
 
+# watermark_check: warns, for this Spark and the worker, when the kernel's high watermarks hold back WATERMARK_WARN_GIB
+# or more (issue #143: a vm.min_free_kbytes or vm.watermark_scale_factor raised for another recipe; mem_watermarks in
+# scripts/memavail.sh). MemAvailable then reads that much short, and the MIN_AVAIL_GIB check, the engine's load reserve
+# and memguard all read it: the symptom is "the default reserve will not load on a Spark with plenty of free memory".
+# A warning, not a refusal: the checks that follow still decide. Sets WATERMARK_RAISED[r]=1 for each rank it warned for,
+# so that their refusals can name it. A Spark it cannot read is skipped (its other checks report it). WATERMARK_WARN_GIB=0: off.
+WATERMARK_RAISED=()
+watermark_check() {
+  awk -v g="$WATERMARK_WARN_GIB" 'BEGIN {exit !(g > 0)}' || return 0
+  local r w where mf mf_gib wsf high low stock wsf_note
+  for r in 0 1; do
+    if (( r == 0 )); then where="this Spark"; w=$(mem_watermarks 2>/dev/null) || continue
+    else where=$(worker_host 1); w=$(worker 1 "$(declare -f mem_watermarks); mem_watermarks" 2>/dev/null) || continue; fi
+    read -r mf wsf high low stock <<<"$w"
+    [[ "$high" =~ ^[0-9]+$ && "$low" =~ ^[0-9]+$ ]] || continue
+    awk -v h="$high" -v g="$WATERMARK_WARN_GIB" 'BEGIN {exit !(h >= g * 1073741824)}' || continue
+    WATERMARK_RAISED[r]=1
+    mf_gib=""; [[ ! "$mf" =~ ^[0-9]+$ ]] || mf_gib=" ($(awk -v k="$mf" 'BEGIN {printf "%.1f", k / 1048576}') GiB)"
+    wsf_note=""; [[ "$wsf" == 10 ]] || wsf_note=", vm.watermark_scale_factor $wsf (stock: 10)"
+    warn "$where: vm.min_free_kbytes is $mf kB$mf_gib (stock for this memory: ~$stock kB)$wsf_note, and the kernel's high watermarks hold back $(awk -v b="$high" 'BEGIN {printf "%.1f", b / 2^30}') GiB: MemAvailable reads that much (up to $(awk -v b="$((high + low))" 'BEGIN {printf "%.1f", b / 2^30}') GiB) under what the Spark has free (issue #143). start.sh's MIN_AVAIL_GIB check, the engine's 12.2 GiB load reserve and memguard all read MemAvailable: the default reserve may not load on a Spark with plenty of free memory, and memguard may kill a rank that is fine. Do not lower the reserve or turn memguard off: reset the sysctl (sudo sysctl -w vm.min_free_kbytes=$stock${wsf_note:+ vm.watermark_scale_factor=10}) and remove it from /etc/sysctl.conf, /etc/sysctl.d/ and any deploy script (grep -rnE 'min_free_kbytes|watermark_scale_factor' /etc/sysctl.conf /etc/sysctl.d/); docs/memory-and-safety.md. WATERMARK_WARN_GIB=0 silences this"
+  done
+}
+# watermark_note <r>: a clause for a memory refusal or warning about rank r when watermark_check warned for it
+watermark_note() { [[ -z "${WATERMARK_RAISED[$1]:-}" ]] || echo "; its kernel watermarks are raised (vm.min_free_kbytes, warned above, issue #143): MemAvailable reads short there, reset the sysctl rather than lowering a reserve"; }
+
 # The memory guard (scripts/memguard.sh) on this Spark and on the worker, which gets a copy of the script.
 MEMGUARD_REMOTE_DIR='$HOME/.cache/dsv41-tensorfold'
 memguard_start() {

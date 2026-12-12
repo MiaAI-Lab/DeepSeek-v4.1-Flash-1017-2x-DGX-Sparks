@@ -54,3 +54,37 @@ mem_counting() {
       printf "%.1f %.1f %.0f\n", a / 1073741824, parked / 1073741824, parked
     }' "$mi" "$zi"
 }
+
+# The kernel's watermarks (issue #143). MemAvailable is MemFree less every zone's high watermark (and its lowmem
+# reserve), plus the page cache less up to the low watermarks again. The watermarks scale with vm.min_free_kbytes (low
+# ~1.25x, high ~1.5x of it once it is past ~0.5 GiB on a Spark) and vm.watermark_scale_factor: a 5 GiB min_free_kbytes
+# left by an earlier vLLM recipe holds back ~7.5 GiB, so MemAvailable reads several GiB short on a Spark with plenty free,
+# and every check that reads it (MIN_AVAIL_GIB here, the engine's load reserve, memguard) misreads the host. Stock on a
+# Spark: min_free_kbytes ~45000, watermark_scale_factor 10, high watermarks ~0.3 GiB in all.
+#
+# mem_watermarks [proc dir] [page bytes]: "<min_free_kbytes> <watermark_scale_factor> <high bytes> <low bytes> <stock
+# min_free_kbytes>" from <dir>/sys/vm/min_free_kbytes, <dir>/sys/vm/watermark_scale_factor, <dir>/zoneinfo and
+# <dir>/meminfo (the dir: MEM_PROC, else /proc; the page size: getconf PAGESIZE). high and low are the zones' high and low
+# watermarks summed (each zone's own `high` and `low` lines, not the per-CPU lists' `high:`); the stock value is the
+# kernel's boot-time default, int_sqrt(16 x lowmem kB), estimated from MemTotal (clamped to 128 .. 262144). An unreadable
+# sysctl prints "?". Prints nothing (and fails) when the zoneinfo has no watermark. Self-contained (start.sh sends it to
+# the worker over ssh).
+mem_watermarks() {
+  local p=${1:-${MEM_PROC:-/proc}} pg=${2:-} mf wsf
+  [ -n "$pg" ] || pg=$(getconf PAGESIZE 2>/dev/null)
+  case "$pg" in ''|*[!0-9]*) pg=4096 ;; esac
+  mf=$(cat "$p/sys/vm/min_free_kbytes" 2>/dev/null); case "$mf" in ''|*[!0-9]*) mf='?' ;; esac
+  wsf=$(cat "$p/sys/vm/watermark_scale_factor" 2>/dev/null); case "$wsf" in ''|*[!0-9]*) wsf='?' ;; esac
+  [ -r "$p/zoneinfo" ] || return 1
+  awk -v page="$pg" -v mf="$mf" -v wsf="$wsf" -v mfile="$p/meminfo" '
+    BEGIN { while ((getline row < mfile) > 0) { split(row, w, /[ \t]+/); if (w[1] == "MemTotal:") total = w[2] } }
+    { sub(/\r$/, "") }
+    $1 == "high" && $2 ~ /^[0-9]+$/ { high += $2; seen = 1 }
+    $1 == "low" && $2 ~ /^[0-9]+$/ { low += $2 }
+    END {
+      if (!seen) exit 1
+      stock = "?"
+      if (total > 0) { stock = int(sqrt(total * 16)); if (stock < 128) stock = 128; if (stock > 262144) stock = 262144 }
+      printf "%s %s %.0f %.0f %s\n", mf, wsf, high * page, low * page, stock
+    }' "$p/zoneinfo"
+}

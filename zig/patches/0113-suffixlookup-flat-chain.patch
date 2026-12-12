@@ -1,0 +1,175 @@
+# dsv41 drafter: SuffixLookup keeps one chain per n-gram instead of a list of positions
+# (port of TensorFold f358d377b, "SuffixLookup: flat chain index"). A lookup used to
+# fetch the n-gram's whole position list and read it backwards; each n-gram now keeps
+# its newest position in `head` and every position one `prev` link to the previous
+# position of the same n-gram, so a lookup walks a chain newest-first. `Params.max_scan`
+# bounds how many earlier positions one lookup compares (0: all of them), and
+# `Params.chain` keeps the list index as a test-only reference. Both indexes propose the
+# same continuations (same order, same match length); the test compares them over 3,000
+# tokens and pins the early-stop case. Adapted to this fork's single-buffer lookup (no
+# codec/prompt_len/joined planes): positions are plain context indices, and `none` is
+# maxInt(u32).
+diff --git a/zig/src/core/lanes/proposer.zig b/zig/src/core/lanes/proposer.zig
+index f49626e74..df51c2ed7 100644
+--- a/zig/src/core/lanes/proposer.zig
++++ b/zig/src/core/lanes/proposer.zig
+@@ -37,6 +37,10 @@ pub const Params = struct {
+     silence_rounds: i64 = 16,
+     window: usize = 4,
+     confident_match: i64 = 24,
++    /// Earlier positions of the query n-gram a lookup compares, newest first (0: all of them).
++    max_scan: usize = 0,
++    /// Chain index (newest pos + prev link) vs per-n-gram list; both give the same proposals.
++    chain: bool = true,
+ };
+ 
+ /// Continuations backed by enough matching context; silent for a while after a run of rejected proposals.
+@@ -44,6 +48,8 @@ pub const SuffixLookup = struct {
+     gpa: Allocator,
+     params: Params,
+     index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
++    head: std.AutoHashMapUnmanaged(Key, u32) = .empty, // chain: each n-gram's newest position
++    prev: std.ArrayList(u32) = .empty, // chain: a position's previous position of the same n-gram (none: maxInt)
+     indexed: usize = 0,
+     last_key: Key = undefined,
+     recent: std.ArrayList(i64) = .empty,
+@@ -68,6 +74,8 @@ pub const SuffixLookup = struct {
+     pub fn deinit(s: *SuffixLookup) void {
+         s.clearIndex();
+         s.index.deinit(s.gpa);
++        s.head.deinit(s.gpa);
++        s.prev.deinit(s.gpa);
+         s.recent.deinit(s.gpa);
+         s.out.deinit(s.gpa);
+     }
+@@ -97,6 +105,8 @@ pub const SuffixLookup = struct {
+         var it = s.index.valueIterator();
+         while (it.next()) |list| list.deinit(s.gpa);
+         s.index.clearRetainingCapacity();
++        s.head.clearRetainingCapacity();
++        s.prev.clearRetainingCapacity();
+     }
+ 
+     fn keyAt(s: *const SuffixLookup, context: []const u32, end: usize) Key {
+@@ -109,6 +119,18 @@ pub const SuffixLookup = struct {
+     fn extend(s: *SuffixLookup, context: []const u32) !void {
+         const n = s.params.ngram;
+         var position = @max(s.indexed, n - 1);
++        if (s.params.chain) {
++            if (s.prev.items.len < position) try s.prev.appendNTimes(s.gpa, none, position - s.prev.items.len);
++            try s.head.ensureUnusedCapacity(s.gpa, @intCast(context.len - @min(context.len, position)));
++            try s.prev.ensureTotalCapacity(s.gpa, context.len);
++            while (position < context.len) : (position += 1) {
++                const got = s.head.getOrPutAssumeCapacity(s.keyAt(context, position + 1));
++                s.prev.appendAssumeCapacity(if (got.found_existing) got.value_ptr.* else none);
++                got.value_ptr.* = @intCast(position);
++            }
++            s.indexed = context.len;
++            return;
++        }
+         while (position < context.len) : (position += 1) {
+             const got = try s.index.getOrPut(s.gpa, s.keyAt(context, position + 1));
+             if (!got.found_existing) got.value_ptr.* = .empty;
+@@ -117,6 +139,31 @@ pub const SuffixLookup = struct {
+         s.indexed = context.len;
+     }
+ 
++    const none = std.math.maxInt(u32);
++
++    /// An n-gram's earlier positions, newest first: the chain's links, or the list read backwards.
++    const Cursor = union(enum) {
++        chain: struct { at: u32, prev: []const u32 },
++        list: struct { left: []const u32 },
++
++        fn next(c: *Cursor) ?u32 {
++            switch (c.*) {
++                .chain => |*x| {
++                    if (x.at == none) return null;
++                    const at = x.at;
++                    x.at = x.prev[at];
++                    return at;
++                },
++                .list => |*x| {
++                    if (x.left.len == 0) return null;
++                    const at = x.left[x.left.len - 1];
++                    x.left = x.left[0 .. x.left.len - 1];
++                    return at;
++                },
++            }
++        }
++    };
++
+     fn matchLength(s: *const SuffixLookup, context: []const u32, end: usize) i64 {
+         const len: i64 = @intCast(context.len);
+         const e: i64 = @intCast(end);
+@@ -147,19 +194,22 @@ pub const SuffixLookup = struct {
+         }
+         try s.extend(context);
+         s.last_key = s.keyAt(context, s.indexed);
+-        const positions = (s.index.get(s.keyAt(context, context.len)) orelse return s.out.items).items;
+-        if (positions.len == 0) return s.out.items;
++        var cursor: Cursor = if (s.params.chain)
++            .{ .chain = .{ .at = s.head.get(s.keyAt(context, context.len)) orelse return s.out.items, .prev = s.prev.items } }
++        else
++            .{ .list = .{ .left = (s.index.get(s.keyAt(context, context.len)) orelse return s.out.items).items } };
+         var best_end: i64 = -1;
+         var best_len: i64 = 0;
+-        var i = positions.len;
+-        while (i > 0) {
+-            i -= 1;
+-            const end = positions[i] + 1;
++        var scanned: usize = 0;
++        while (cursor.next()) |at| {
++            const end: usize = @as(usize, at) + 1;
+             if (end >= context.len) continue;
++            if (s.params.max_scan != 0 and scanned == s.params.max_scan) break; // positions compared, newest first
++            scanned += 1;
+             const length = s.matchLength(context, end);
+             if (length > best_len) {
+                 best_len = length;
+-                best_end = end;
++                best_end = @intCast(end);
+                 if (length >= s.params.max_extension) break;
+             }
+         }
+@@ -203,3 +253,40 @@ test "suffix lookup copies the continuation after a repeated n-gram" {
+     try std.testing.expectEqualSlices(u32, &.{ 4, 5, 9 }, got);
+     try std.testing.expectEqual(@as(i64, 3), s.last_match);
+ }
++
++test "suffix lookup: the chain index proposes what the list index does, ask by ask; max_scan stops the walk early" {
++    const gpa = std.testing.allocator;
++    var chain = try SuffixLookup.init(gpa, .{ .ngram = 3, .min_match = 4 });
++    defer chain.deinit();
++    var list = try SuffixLookup.init(gpa, .{ .ngram = 3, .min_match = 4, .chain = false });
++    defer list.deinit();
++    var history: [3000]u32 = undefined;
++    var x: u32 = 12345;
++    for (&history, 0..) |*t, i| {
++        x = x *% 1103515245 +% 12345;
++        // a small vocabulary with repeated passages: copies of every length
++        t.* = if (i % 37 < 30) (x >> 16) % 9 else (x >> 16) % 64;
++    }
++    var asks: usize = 0;
++    var pos: usize = 8;
++    while (pos <= history.len) : (pos += 13) {
++        const got_chain = try chain.propose(history[0..pos], 32);
++        const got_list = try list.propose(history[0..pos], 32);
++        try std.testing.expectEqualSlices(u32, got_list, got_chain);
++        try std.testing.expectEqual(list.last_match, chain.last_match);
++        asks += 1;
++    }
++    try std.testing.expect(asks > 200);
++
++    var capped = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2, .max_scan = 1 });
++    defer capped.deinit();
++    var full = try SuffixLookup.init(gpa, .{ .ngram = 2, .min_match = 2 });
++    defer full.deinit();
++    const ctx = [_]u32{ 99, 5, 6, 1, 2, 7, 8, 1, 2, 5, 6, 1, 2 };
++    const capped_got = try capped.propose(&ctx, 2);
++    const full_got = try full.propose(&ctx, 2);
++    try std.testing.expectEqual(@as(i64, 2), capped.last_match); // only the newest occurrence compared
++    try std.testing.expectEqual(@as(i64, 4), full.last_match); // the older, longer occurrence wins
++    try std.testing.expectEqualSlices(u32, &.{ 5, 6 }, capped_got);
++    try std.testing.expectEqualSlices(u32, &.{ 7, 8 }, full_got);
++}

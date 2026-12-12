@@ -1,0 +1,140 @@
+# cuda: NCCL's 2.30 floor is checked before tensor-parallel rank setup, and TF_NCCL_LIB
+# picks the library by the loader's rule (ports of ashhart's TensorFold 59dfeeb0b and
+# vdalesandro's b357d5963). A library below 2.30.0 refuses with error.NcclVersion before
+# a communicator or unique id is made (2.28.9 can deadlock during startup window-cost
+# timing); the loaded version is logged with the floor. TF_NCCL_LIB names the library to
+# open: a path is kept as written, unset/empty/blank keep libnccl.so.2, and a control byte
+# is error.BadSetting. Adapted to this fork's lean nccl.zig (no TP config module, no
+# gradient-serving fixture): Library.pathFrom holds the rule, open() reads the process
+# environment through std.c.getenv, and the two call sites (families/dsv41/comm.zig
+# Comm.init, prompt2d.zig Fan.comm) check the version right after open. Tests cover the
+# four version cases and the path rule; root.zig's test block now imports nccl.
+diff --git a/zig/src/cuda/nccl.zig b/zig/src/cuda/nccl.zig
+index b0d527ce7..aba4ce59f 100644
+--- a/zig/src/cuda/nccl.zig
++++ b/zig/src/cuda/nccl.zig
+@@ -3,6 +3,14 @@
+ const std = @import("std");
+ const abi = @import("abi.zig");
+ 
++pub const minimum_version: c_int = 23000;
++
++/// NCCL's version as 10000 * major + 100 * minor + patch: tensor parallelism refuses below 2.30.0 before rank setup
++/// (2.28.9 can deadlock during startup window-cost timing).
++pub fn requireVersion(loaded: c_int) error{NcclVersion}!void {
++    if (loaded < minimum_version) return error.NcclVersion;
++}
++
+ pub const Result = c_int;
+ pub const Comm = ?*opaque {};
+ pub const UniqueId = extern struct { internal: [128]u8 };
+@@ -10,7 +18,7 @@ pub const UniqueId = extern struct { internal: [128]u8 };
+ pub const DataType = enum(c_int) { i8 = 0, u8 = 1, i32 = 2, u32 = 3, i64 = 4, u64 = 5, f16 = 6, f32 = 7, f64 = 8, bf16 = 9 };
+ pub const RedOp = enum(c_int) { sum = 0, prod = 1, max = 2, min = 3, avg = 4 };
+ 
+-pub const Error = error{ LibraryUnavailable, MissingSymbol, NcclFailed };
++pub const Error = error{ LibraryUnavailable, MissingSymbol, NcclFailed, NcclVersion, BadSetting };
+ 
+ const R = Result;
+ const D = abi.DevicePtr;
+@@ -35,8 +43,18 @@ pub const Library = struct {
+     lib: std.DynLib,
+     api: Api,
+ 
++    /// TF_NCCL_LIB's value as the library to open: a path is kept as written; unset, empty and blank keep
++    /// libnccl.so.2; a control byte is refused.
++    pub fn pathFrom(raw: ?[]const u8) Error![]const u8 {
++        const p = raw orelse return "libnccl.so.2";
++        if (std.mem.trim(u8, p, " \t\r\n").len == 0) return "libnccl.so.2";
++        for (p) |c| if (c < 0x20 or c == 0x7f) return error.BadSetting;
++        return p;
++    }
++
+     pub fn open() Error!Library {
+-        return openPath("libnccl.so.2");
++        const raw: ?[]const u8 = if (std.c.getenv("TF_NCCL_LIB")) |p| std.mem.span(p) else null;
++        return openPath(try pathFrom(raw));
+     }
+ 
+     pub fn openPath(path: []const u8) Error!Library {
+@@ -70,4 +88,44 @@ pub const Library = struct {
+         try self.check(self.api.ncclGetVersion(&v), "ncclGetVersion");
+         return v;
+     }
++
++    /// The loaded library's version, refused below `minimum_version` with the floor named in the log.
++    pub fn requireSupportedVersion(self: *const Library) Error!void {
++        const loaded = try self.version();
++        requireVersion(loaded) catch |err| {
++            std.log.err("NCCL {d}.{d}.{d} loaded; tensor parallelism requires at least {d}.{d}.{d}", .{
++                @divTrunc(loaded, 10000),
++                @mod(@divTrunc(loaded, 100), 100),
++                @mod(loaded, 100),
++                @divTrunc(minimum_version, 10000),
++                @mod(@divTrunc(minimum_version, 100), 100),
++                @mod(minimum_version, 100),
++            });
++            return err;
++        };
++    }
+ };
++
++test "NCCL minimum: 2.28.9 refuses" {
++    try std.testing.expectError(error.NcclVersion, requireVersion(22809));
++}
++
++test "NCCL minimum: 2.29.7 refuses" {
++    try std.testing.expectError(error.NcclVersion, requireVersion(22907));
++}
++
++test "NCCL minimum: 2.30.0 passes" {
++    try requireVersion(23000);
++}
++
++test "NCCL minimum: 2.30.7 passes" {
++    try requireVersion(23007);
++}
++
++test "TF_NCCL_LIB follows the loader's rule: a path is kept, blank keeps libnccl.so.2, a control byte is refused" {
++    try std.testing.expectEqualStrings("/fixture/nccl/libnccl.so.2", try Library.pathFrom("/fixture/nccl/libnccl.so.2"));
++    try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom(null));
++    try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom(""));
++    try std.testing.expectEqualStrings("libnccl.so.2", try Library.pathFrom(" \t"));
++    try std.testing.expectError(error.BadSetting, Library.pathFrom("libnccl.so.2\n"));
++}
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index 56573695e..b97664b05 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -26,6 +26,7 @@ pub const kernels = @import("kernels.zig");
+ pub const segments = @import("segments.zig");
+ 
+ test {
++    _ = nccl;
+     _ = @import("memory.zig");
+     _ = context_health;
+     _ = launch;
+diff --git a/zig/src/families/dsv41/comm.zig b/zig/src/families/dsv41/comm.zig
+index a591e49f0..10b6ae221 100644
+--- a/zig/src/families/dsv41/comm.zig
++++ b/zig/src/families/dsv41/comm.zig
+@@ -34,6 +34,7 @@ pub const Comm = struct {
+     pub fn init(link: Link, rank: u32, world: u32) !Comm {
+         var lib = try nccl.Library.open();
+         errdefer lib.close();
++        try lib.requireSupportedVersion(); // before rank setup: an older library can deadlock it
+         var id: nccl.UniqueId = undefined;
+         if (rank == 0) {
+             try lib.check(lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId");
+diff --git a/zig/src/families/dsv41/prompt2d.zig b/zig/src/families/dsv41/prompt2d.zig
+index 70bbf1293..43078c251 100644
+--- a/zig/src/families/dsv41/prompt2d.zig
++++ b/zig/src/families/dsv41/prompt2d.zig
+@@ -115,6 +115,7 @@ pub const Fan = struct {
+     pub fn comm(f: *const Fan, rank: u32, world: u32) !Comm {
+         var lib = try nccl.Library.open();
+         errdefer lib.close();
++        try lib.requireSupportedVersion(); // before rank setup: an older library can deadlock it
+         var id: nccl.UniqueId = undefined;
+         if (world > 1) {
+             if (rank == 0) {

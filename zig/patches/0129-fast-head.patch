@@ -1,0 +1,742 @@
+From cb184b9348b87210abf6670a0a1972a37b200018 Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:24:21 -0800
+Subject: [PATCH 1/2] dsv41: TF_DS_FAST_HEAD, each rank packs its half-vocab
+ top-K instead of the full logits AllGather (off by default)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A decode round's head AllGathered every row's full logits (R x vocab x f32,
+~25 MiB at 48 rows) to both ranks, but only a few candidates per row are ever
+used: greedy rows take the argmax, sampled rows read 0123's top candidates.
+With TF_DS_FAST_HEAD each rank instead packs its local top-k over its own
+half-vocab (k = 1 for a greedy round, k = min(64, (top_k + 1) & ~1) for a
+sampled host round), AllGathers the pairs (2 * k_pack f32 per rank per row)
+and the host merges them into the global top-k_pack: descending values, ties
+to the lower id, the device argmax's own tie order. The greedy round's merged
+top-1 is therefore the device's argmax token (greedy replies byte-identical),
+and a sampled round's merged list covers every stream's top_k, so its
+top_k/top_p/min_p draw is exactly 0123's (choose() only ever reads the first
+top_k sorted candidates; the merged global top-k_pack contains them).
+
+A row whose pack does not resolve (a NaN in it, or more than 512 tied
+candidates at the k-th value, a wider threshold than 0123's per-row fallback
+flag's >256) packs a sentinel: the round sends a head_fallback frame and both
+ranks finish the full head, so those rows draw from the full logits exactly
+as before. The frame's mode byte rides the .verify frame after the loop byte
+(wired unconditionally on both ranks), and the graph key counts the packed k
+on the last stretch alone (a probe's checks read the full logits, and the
+capture runs probe-less; the 2D split and world != 2 keep the full gather).
+
+Ported from patch 0077 of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+PR #152 (closed, unmerged) by @wufeng3689-star, with their kernel source
+(tf_ds_local_topk_pack_f32_kernel over the shared block256 max-candidate
+reduction tf_ds_block256_max_cand and the existing tf_ds_cand_before tie
+order). Two helpers from the same patch ride along, needed by the packed
+head alone: the shared tf_ds_block256_max_cand device reduction, and the
+host-side merge sampling.mergeRankTopK (with its unit test) — upstream they
+sat next to the speculative-sampling sampling, which this fork does not
+port. Adapted to this tree's round.zig
+(our Graphs.Key and stretch()'s gather section, no sh_fork), lanes.zig's
+verifyFn (our path/device-draw structure and follower frame loop, whose
+head_fallback pauses the read-ahead as the round's .verify does), and
+model.zig (verifyMode/roundFastHeadTopK/finishFullHead alongside verify,
+our env style).
+
+Co-authored-by: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+---
+ zig/kernels/cuda/dsv41_ops.cu       | 236 ++++++++++++++++++++++++++++
+ zig/src/families/dsv41/lanes.zig    |  95 +++++++----
+ zig/src/families/dsv41/model.zig    |  45 ++++++
+ zig/src/families/dsv41/ops.zig      |  19 +++
+ zig/src/families/dsv41/round.zig    |  32 +++-
+ zig/src/families/dsv41/sampling.zig |  45 ++++++
+ 6 files changed, 440 insertions(+), 32 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 3f4125b20..32d52414e 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -1180,3 +1180,239 @@ extern "C" __global__ void tf_ds_drop_slot_kernel(int* __restrict__ pick, float*
+         wts[idx] = 0.0f;
+     }
+ }
++
++static __device__ __forceinline__ void tf_ds_block256_max_cand(
++    float v, int idx, int t_id,
++    float* red_v, int* red_i, int* red_t,
++    float* out_v, int* out_i, int* out_t) {
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_xor_sync(0xffffffffu, v, off);
++        const int oi = __shfl_xor_sync(0xffffffffu, idx, off);
++        const int ot = __shfl_xor_sync(0xffffffffu, t_id, off);
++        if (tf_ds_cand_before(ov, oi, v, idx)) { v = ov; idx = oi; t_id = ot; }
++    }
++    if (lane == 0) {
++        red_v[warp] = v;
++        red_i[warp] = idx;
++        red_t[warp] = t_id;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        const float ninf = -__int_as_float(0x7f800000);
++        float wv = (lane < 8) ? red_v[lane] : ninf;
++        int wi = (lane < 8) ? red_i[lane] : 0x7fffffff;
++        int wt = (lane < 8) ? red_t[lane] : 0;
++        #pragma unroll
++        for (int off = 4; off > 0; off >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, wv, off);
++            const int oi = __shfl_xor_sync(0xffffffffu, wi, off);
++            const int ot = __shfl_xor_sync(0xffffffffu, wt, off);
++            if (tf_ds_cand_before(ov, oi, wv, wi)) { wv = ov; wi = oi; wt = ot; }
++        }
++        if (lane == 0) {
++            *out_v = wv;
++            *out_i = wi;
++            *out_t = wt;
++        }
++    }
++}
++
++
++// Fast 256-thread local half-vocab exact top-K packing (1 <= k <= 64, out_stride >= 2*k, multiple of 4 floats).
++// k == 1 (greedy) executes a single float4 pass + 1 block reduction (~15 us) and packs [val, id, 0, 0].
++extern "C" __global__ void __launch_bounds__(256)
++tf_ds_local_topk_pack_f32_kernel(const float* __restrict__ logits,
++                                 unsigned long long ld,
++                                 int n, int k, int id_offset, int out_stride,
++                                 float* __restrict__ out_pairs) {
++    __shared__ float cand_v[512];
++    __shared__ int cand_i[512];
++    __shared__ float red_v[8];
++    __shared__ int red_i[8];
++    __shared__ int red_t[8];
++    __shared__ unsigned int s_flag;
++    __shared__ unsigned int s_count;
++    __shared__ float s_tv;
++    __shared__ int s_ti;
++
++    const int tid = (int)threadIdx.x;
++    const float* row = logits + (unsigned long long)blockIdx.x * ld;
++    float* op = out_pairs + (unsigned long long)blockIdx.x * out_stride;
++    const float ninf = -__int_as_float(0x7f800000);
++    if (tid == 0) s_flag = 0u;
++    __syncthreads();
++
++    float bv = ninf;
++    int bi = 0x7fffffff;
++    bool has_nan = false;
++    const bool use_vec4 = (n >= 1024) && ((((uintptr_t)row) & 15u) == 0);
++    if (use_vec4) {
++        const int n4 = n >> 2;
++        const float4* row4 = (const float4*)row;
++        for (int i4 = tid; i4 < n4; i4 += 256) {
++            const float4 v4 = row4[i4];
++            const int base = i4 << 2;
++            const float vs[4] = { v4.x, v4.y, v4.z, v4.w };
++            #pragma unroll
++            for (int lane4 = 0; lane4 < 4; ++lane4) {
++                const float v = vs[lane4];
++                if (v != v) {
++                    has_nan = true;
++                } else {
++                    const int idx = base + lane4;
++                    if (tf_ds_cand_before(v, idx, bv, bi)) { bv = v; bi = idx; }
++                }
++            }
++        }
++        const int tail = n4 << 2;
++        for (int i = tail + tid; i < n; i += 256) {
++            const float v = row[i];
++            if (v != v) has_nan = true;
++            else if (tf_ds_cand_before(v, i, bv, bi)) { bv = v; bi = i; }
++        }
++    } else {
++        for (int i = tid; i < n; i += 256) {
++            const float v = row[i];
++            if (v != v) has_nan = true;
++            else if (tf_ds_cand_before(v, i, bv, bi)) { bv = v; bi = i; }
++        }
++    }
++
++    if (has_nan) atomicOr(&s_flag, 1u);
++    if (k == 1) {
++        float mv = ninf;
++        int mi = 0x7fffffff, mt = 0;
++        tf_ds_block256_max_cand(bv, bi, tid, red_v, red_i, red_t, &mv, &mi, &mt);
++        if (tid == 0) {
++            if (s_flag != 0u) {
++                op[0] = 0.0f;
++                op[1] = __uint_as_float(0xffffffffu);
++            } else {
++                op[0] = mv;
++                op[1] = __uint_as_float((unsigned int)(id_offset + mi));
++            }
++            op[2] = 0.0f;
++            op[3] = 0.0f;
++        }
++        return;
++    }
++
++    cand_v[tid] = bv;
++    cand_i[tid] = bi;
++    __syncthreads();
++    if (s_flag != 0u) {
++        if (tid == 0) { op[0] = 0.0f; op[1] = __uint_as_float(0xffffffffu); }
++        return;
++    }
++
++    for (int step = 0; step < k; ++step) {
++        float mv = ninf;
++        int mi = 0x7fffffff, mt = 0;
++        tf_ds_block256_max_cand(cand_v[tid], cand_i[tid], tid, red_v, red_i, red_t, &mv, &mi, &mt);
++        if (tid == 0) {
++            cand_v[mt] = ninf;
++            cand_i[mt] = 0x7fffffff;
++            if (step == k - 1) { s_tv = mv; s_ti = mi; }
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) { s_count = 0u; s_flag = 0u; }
++    __syncthreads();
++    const float tv = s_tv;
++    const int ti = s_ti;
++
++    if (use_vec4) {
++        const int n4 = n >> 2;
++        const float4* row4 = (const float4*)row;
++        for (int i4 = tid; i4 < n4; i4 += 256) {
++            const float4 v4 = row4[i4];
++            const int base = i4 << 2;
++            const float vs[4] = { v4.x, v4.y, v4.z, v4.w };
++            #pragma unroll
++            for (int lane4 = 0; lane4 < 4; ++lane4) {
++                const float v = vs[lane4];
++                const int idx = base + lane4;
++                if (v > tv || (v == tv && idx <= ti)) {
++                    const unsigned int pos = atomicAdd(&s_count, 1u);
++                    if (pos < 512u) { cand_v[pos] = v; cand_i[pos] = idx; }
++                    else atomicOr(&s_flag, 1u);
++                }
++            }
++        }
++        const int tail = n4 << 2;
++        for (int i = tail + tid; i < n; i += 256) {
++            const float v = row[i];
++            if (v > tv || (v == tv && i <= ti)) {
++                const unsigned int pos = atomicAdd(&s_count, 1u);
++                if (pos < 512u) { cand_v[pos] = v; cand_i[pos] = i; }
++                else atomicOr(&s_flag, 1u);
++            }
++        }
++    } else {
++        for (int i = tid; i < n; i += 256) {
++            const float v = row[i];
++            if (v > tv || (v == tv && i <= ti)) {
++                const unsigned int pos = atomicAdd(&s_count, 1u);
++                if (pos < 512u) { cand_v[pos] = v; cand_i[pos] = i; }
++                else atomicOr(&s_flag, 1u);
++            }
++        }
++    }
++    __syncthreads();
++
++    if (s_flag != 0u || s_count < (unsigned int)k) {
++        if (tid == 0) { op[0] = 0.0f; op[1] = __uint_as_float(0xffffffffu); }
++        return;
++    }
++
++    const int cnt = (int)s_count;
++    if (cnt <= 32) {
++        if (tid < 32) {
++            float cv = (tid < cnt) ? cand_v[tid] : ninf;
++            int ci = (tid < cnt) ? cand_i[tid] : 0x7fffffff;
++            for (int step = 0; step < k; ++step) {
++                float mv = cv;
++                int mi = ci;
++                int mt = tid;
++                #pragma unroll
++                for (int off = 16; off > 0; off >>= 1) {
++                    const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
++                    const int oi = __shfl_xor_sync(0xffffffffu, mi, off);
++                    const int ot = __shfl_xor_sync(0xffffffffu, mt, off);
++                    if (tf_ds_cand_before(ov, oi, mv, mi)) { mv = ov; mi = oi; mt = ot; }
++                }
++                if (tid == 0) {
++                    op[2 * step] = mv;
++                    op[2 * step + 1] = __uint_as_float((unsigned int)(id_offset + mi));
++                }
++                if (tid == mt) { cv = ninf; ci = 0x7fffffff; }
++            }
++        }
++        return;
++    }
++
++    for (int step = 0; step < k; ++step) {
++        float cv = (tid < cnt) ? cand_v[tid] : ninf;
++        int ci = (tid < cnt) ? cand_i[tid] : 0x7fffffff;
++        int ct = tid;
++        if (tid + 256 < cnt) {
++            const float v2 = cand_v[tid + 256];
++            const int i2 = cand_i[tid + 256];
++            if (tf_ds_cand_before(v2, i2, cv, ci)) { cv = v2; ci = i2; ct = tid + 256; }
++        }
++        float mv = ninf;
++        int mi = 0x7fffffff, mt = 0;
++        tf_ds_block256_max_cand(cv, ci, ct, red_v, red_i, red_t, &mv, &mi, &mt);
++        if (tid == 0) {
++            op[2 * step] = mv;
++            op[2 * step + 1] = __uint_as_float((unsigned int)(id_offset + mi));
++            cand_v[mt] = ninf;
++            cand_i[mt] = 0x7fffffff;
++        }
++        __syncthreads();
++    }
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index c5f08cfdc..6a6a77705 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -64,8 +64,9 @@ pub var logits_sha = false;
+ /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
+ /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
+ /// notes of round 2, is gone: a frame of it is BadFrame.) fill_slice (TF_DS_PREFILL_SLICE) is 13: layers [lo, hi) of a
+-/// chunk (SliceFrame). pass_keyed (TF_DS_T26_KEYED_DRAFT) is 14: a drafter pass with keyed noise.
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14 };
++/// chunk (SliceFrame). pass_keyed (TF_DS_T26_KEYED_DRAFT) is 14: a drafter pass with keyed noise. head_fallback
++/// (TF_DS_FAST_HEAD) is 15: a round's merged local top-K did not resolve, and both ranks finish the full head.
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14, head_fallback = 15 };
+ 
+ comptime {
+     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -1385,24 +1386,51 @@ pub const Lanes = struct {
+         try self.roundWins(windows, &ids, &wins);
+         var round_loop = m.loop != null;
+         for (windows) |w| round_loop = round_loop and w.stream.wantsLoop();
++        // TF_DS_FAST_HEAD: the path and the candidate bound read the windows alone, so they are known before the
++        // round: the frame carries the head's mode and both ranks pack their half-vocab top-K instead of gathering
++        // the full logits.
++        var rules: sampling.RoundRules = .{};
++        for (windows) |w| if (w.stream.sampling) |sm| rules.add(sm.temperature, sm.top_k);
++        const path = rules.path(m.ops.draw_rows != null);
++        // 0123: a host draw reads the GPU's top candidates (R*count values+ids) instead of R*vocab logits, unless a
++        // stream's top_k leaves no room for the margin or a row reports a fallback flag (NaN or >256 ties at the k-th)
++        var gpu_topk = path == .host_draw;
++        var max_cand: usize = 0;
++        var max_top_k: usize = 0;
++        if (gpu_topk) {
++            for (windows) |w| if (w.stream.sampling) |sm| {
++                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
++                    gpu_topk = false;
++                } else {
++                    max_cand = @max(max_cand, @min(m.vocab, sm.top_k + sampling.margin));
++                    max_top_k = @max(max_top_k, sm.top_k);
++                }
++            };
++        }
++        // TF_DS_FAST_HEAD: a greedy round packs 1 per rank (the merged top-1 is the round's token, ties to the lower
++        // id as the device's argmax breaks them); a sampled host round packs 0123's bound, even and <= 64, per rank
++        // (the merged top-k_pack covers every stream's top_k, so its top_k/top_p/min_p draw is the 0123 path's); the
++        // device-draw path and the 2D split keep the full logits.
++        const fast_head_k: u8 = if (m.fast_head_opt and m.eng.two == null and m.world == 2 and path != .device_draw)
++            (if (path == .greedy) 1 else if (gpu_topk and max_top_k > 0) @intCast(@min(64, (max_top_k + 1) & ~@as(usize, 1))) else 0)
++        else
++            0;
+         const t0 = m.now();
+         if (try self.begin(.verify)) {
+             try self.wire.int(gpa, u32, @intCast(windows.len));
+-            if (m.loop != null) try self.wire.int(gpa, u8, @intFromBool(round_loop));
++            try self.wire.int(gpa, u8, @intFromBool(round_loop));
++            try self.wire.int(gpa, u8, fast_head_k);
+             for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+             try self.flush();
+         }
+         const t1 = m.now();
+         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verify(rows, self.built.absorb[0..windows.len], round_loop);
++        try m.verifyMode(rows, self.built.absorb[0..windows.len], round_loop, fast_head_k);
+         const t2 = m.now();
+-        // every row greedy: the device's argmax (R tokens back); every sampled row one the kernel reproduces and
+-        // TF_DS_T27_DEVICE_DRAW on: the device's draw (R tokens back); else the logits for the host's draws
+-        var rules: sampling.RoundRules = .{};
+-        for (windows) |w| if (w.stream.sampling) |sm| rules.add(sm.temperature, sm.top_k);
+-        const path = rules.path(m.ops.draw_rows != null);
+         const n_rows = rows.ids.len;
++        // every row greedy: the device's argmax (R tokens back); every sampled row one the kernel reproduces and
++        // TF_DS_T27_DEVICE_DRAW on: the device's draw (R tokens back); else the round's candidates or the logits
+         var draw_tab: [round.max_rows]ops.DrawRow = undefined;
+         if (path == .device_draw) {
+             @memset(draw_tab[0..n_rows], .{ .seed = 0, .temp = 0, .top_p = 0, .min_p = 0, .pos = 0, .top_k = 0 });
+@@ -1414,23 +1442,24 @@ pub const Lanes = struct {
+             try m.setDraw(draw_tab[0..n_rows]);
+         }
+         defer m.draw_rows = 0;
+-        // 0123: a host draw reads the GPU's top candidates (R*count values+ids) instead of R*vocab logits, unless a
+-        // stream's top_k leaves no room for the margin or a row reports a fallback flag (NaN or >256 ties at the k-th)
+-        var gpu_topk = path == .host_draw;
+-        var max_cand: usize = 0;
+-        if (gpu_topk) {
+-            for (windows) |w| if (w.stream.sampling) |sm| {
+-                if (sm.top_k == 0 or sm.top_k + sampling.margin > sampling.max_candidates) {
+-                    gpu_topk = false;
+-                } else {
+-                    max_cand = @max(max_cand, @min(m.vocab, sm.top_k + sampling.margin));
+-                }
+-            };
+-        }
+-        const tokens: []const u32 = if (path == .host_draw) &.{} else try m.roundArgmax(n_rows);
++        var tokens: []const u32 = &.{};
+         var topc: ?Model.TopCandidates = null;
+         var logits: []const f32 = &.{};
+-        if (path == .host_draw) {
++        if (fast_head_k > 0) {
++            topc = try m.roundFastHeadTopK(n_rows, if (path == .greedy) 1 else @as(usize, fast_head_k));
++            if (topc == null) {
++                // a row's pack did not resolve (NaN or too many ties at the k-th value): this rank fills the full
++                // logits, tells the follower rank to do the same, and the rows draw from the full vocabulary as before
++                if (try self.begin(.head_fallback)) {
++                    try self.wire.int(gpa, u32, @intCast(n_rows));
++                    try self.flush();
++                }
++                try m.finishFullHead(n_rows);
++                logits = try m.roundLogits(n_rows);
++            }
++        } else if (path != .host_draw) {
++            tokens = try m.roundArgmax(n_rows);
++        } else {
+             if (gpu_topk and max_cand > 0) {
+                 const tc = try m.roundTopCandidates(n_rows, max_cand);
+                 var need_fb = false;
+@@ -1459,7 +1488,7 @@ pub const Lanes = struct {
+         for (windows, out, 0..) |w, *o, k| {
+             const row0 = self.built.wins[k].row;
+             for (0..w.rows()) |r| {
+-                if (path != .host_draw) {
++                if (tokens.len > 0) {
+                     o.sampled[r] = tokens[row0 + r];
+                 } else if (topc) |tc| {
+                     const off = (row0 + r) * tc.count;
+@@ -2298,6 +2327,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             12 => .fill_resume,
+             13 => .fill_slice,
+             14 => .pass_keyed,
++            15 => .head_fallback,
+             else => return error.BadFrame,
+         };
+         if (try r.int(u64) != step) return error.OutOfStep;
+@@ -2306,7 +2336,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
+         // (a round beside a part-run chunk leaves the read-ahead running, as rank 0's park does: Model.pauseAhead)
+         if (kind != .fill_chunk and kind != .fill_slice and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
+-            if (kind == .verify or kind == .pass) {
++            // (a head_fallback belongs to the round its .verify framed: it pauses the read-ahead as the round does)
++            if (kind == .verify or kind == .pass or kind == .head_fallback) {
+                 m.pauseAhead();
+             } else {
+                 m.joinAhead();
+@@ -2361,7 +2392,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             .verify => {
+                 const nw = try r.int(u32);
+                 if (nw == 0 or nw > max_streams) return error.BadFrame;
+-                const loop_on: bool = if (m.loop != null) (try r.int(u8)) != 0 else false;
++                const loop_on: bool = (try r.int(u8)) != 0;
++                const fast_head_k: u8 = try r.int(u8); // TF_DS_FAST_HEAD: the leader packed its half-vocab top-K this round
+                 var wins: [max_streams]Win = undefined;
+                 for (0..nw) |k| {
+                     wins[k] = try readWin(&r, gpa, &win_ids[k], kvf != null);
+@@ -2370,13 +2402,20 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                 }
+                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
+                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
+-                m.verify(rows, built.absorb[0..nw], loop_on) catch |err| try roundRefused(err);
++                m.verifyMode(rows, built.absorb[0..nw], loop_on, fast_head_k) catch |err| try roundRefused(err);
+                 if (m.prof) {
+                     follow_prof.rounds += 1;
+                     follow_prof.enqueue += m.t_enqueue;
+                     follow_prof.forward += m.t_forward;
+                 }
+             },
++            .head_fallback => {
++                // TF_DS_FAST_HEAD: the leader's merged local top-K did not resolve (NaN or too many ties at the k-th
++                // value): this rank finishes the full head too, and the round's rows draw from the full logits.
++                const rcount = try r.int(u32);
++                if (rcount == 0 or rcount > round.max_rows) return error.BadFrame;
++                m.finishFullHead(@intCast(rcount)) catch |err| try roundRefused(err);
++            },
+             .pass, .pass_keyed => {
+                 const n = try r.int(u32);
+                 const steps = try r.int(u32);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 9706f6d21..19f090340 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -23,6 +23,7 @@ const exl3_prefill = @import("exl3_prefill.zig");
+ const exl3_linear = @import("exl3_linear.zig");
+ const exl3_experts = @import("exl3_experts.zig");
+ const ops_mod = @import("ops.zig");
++const sampling = @import("sampling.zig");
+ const exact = @import("exact.zig");
+ const cublas = @import("cublas.zig");
+ const comm_mod = @import("comm.zig");
+@@ -214,6 +215,12 @@ pub const Model = struct {
+     // the filling prompt's image spans and their rows (setImages; cleared by fillBegin)
+     spans: std.ArrayList(prompt.Span) = .empty,
+     img_buf: ?cuda.DeviceBuffer = null,
++    // TF_DS_FAST_HEAD=1: the round's head packs each rank's local half-vocab top-K instead of gathering the full
++    // logits (PR #152); the merged top-K is exact (ties to the lower id, as the device's argmax breaks them), and a
++    // row that does not resolve (NaN or too many ties at the k-th) falls back to the full logits. Needs world == 2
++    // and no 2D split; the device-draw path keeps its full logits.
++    fast_head_opt: bool = false,
++    fast_head_host: [2 * round.max_rows * 2 * round.head_topk_k]f32 = undefined,
+     // profiling (lanes' --profile): the last round's forward and absorb, synchronized apart (ns)
+     prof: bool = false,
+     timer: ?*round.PhaseTimer = null, // a profile's GPU time by phase (eager rounds)
+@@ -245,6 +252,7 @@ pub const Model = struct {
+         m.* = undefined;
+         m.gpa = gpa;
+         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
++        m.fast_head_opt = if (std.c.getenv("TF_DS_FAST_HEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
+         const idx_split_env = std.c.getenv("TF_DS_IDX_SPLIT"); // every rank alike
+         prompt.idx_split = if (idx_split_env) |v| std.mem.eql(u8, std.mem.span(v), "1") else true;
+         prompt.idx_split_min_comp = if (idx_split_env != null) 0 else 65536;
+@@ -1624,11 +1632,19 @@ pub const Model = struct {
+     }
+ 
+     pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool, loop_on: bool) !void {
++        try m.verifyMode(rows, absorb, loop_on, 0);
++    }
++
++    /// verify with TF_DS_FAST_HEAD's packed local top-K: fast_head_k > 0 packs each rank's local half-vocab top-K
++    /// for the round's head instead of gathering the full logits (the round's tokens then come from
++    /// roundFastHeadTopK's merge, and finishFullHead fills the logits when a row's pack does not resolve).
++    pub fn verifyMode(m: *Model, rows: round.Rows, absorb: []const bool, loop_on: bool, fast_head_k: u8) !void {
+         if (!m.aheadParked()) m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
+         const e = &m.eng;
+         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
+         const t0 = m.now();
+         m.rd.loop_on = loop_on;
++        m.rd.fast_head_k = fast_head_k;
+         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+         if (m.prof) {
+             m.t_enqueue = m.now() - t0;
+@@ -1734,6 +1750,35 @@ pub const Model = struct {
+         return .{ .vals = m.top_vals_host[0 .. R * count], .ids = m.top_ids_host[0 .. R * count], .fallback = m.top_fb_host[0..R], .count = count };
+     }
+ 
++    /// TF_DS_FAST_HEAD: the round's per-rank packed local top-K merged on the host (each row's `k_pack` candidates,
++    /// descending value with ties to the lower id — the device's argmax order). null when a row's pack carries the
++    /// sentinel (a NaN, or more ties at the k-th value than the pack holds): the caller finishes the full logits
++    /// (finishFullHead) and draws from them. The merge resolves every row or returns null, so there is no per-row
++    /// fallback flag.
++    pub fn roundFastHeadTopK(m: *Model, R: usize, k_pack: usize) !?TopCandidates {
++        const d = m.ctx.d;
++        const kp = @min(k_pack, round.head_topk_k);
++        const stride = round.headPackStride(kp);
++        try m.stream.synchronize();
++        try d.check(d.api.cuMemcpyDtoHAsync_v2(&m.fast_head_host, m.rd.hg, 2 * R * stride * 4, m.stream.handle), "cuMemcpyDtoHAsync");
++        try m.stream.synchronize();
++        for (0..R) |r| {
++            const ok = sampling.mergeRankTopK(m.fast_head_host[r * stride ..][0 .. 2 * kp], m.fast_head_host[(R + r) * stride ..][0 .. 2 * kp], kp, m.top_vals_host[r * kp ..][0..kp], m.top_ids_host[r * kp ..][0..kp]);
++            if (!ok) return null;
++        }
++        return .{ .vals = m.top_vals_host[0 .. R * kp], .ids = m.top_ids_host[0 .. R * kp], .fallback = &[_]u32{}, .count = kp };
++    }
++
++    /// TF_DS_FAST_HEAD's fallback: this rank's full head columns gathered into rd.logits as the round ran without the
++    /// packed head (after roundFastHeadTopK returned null; the follower is told to do the same).
++    pub fn finishFullHead(m: *Model, R: usize) !void {
++        const e = &m.eng;
++        const hn = e.w.head.n; // a rank's vocabulary half (the packed head runs world == 2, no 2D split)
++        try e.gatherF32(m.rd.hl, m.rd.hg, R * hn);
++        for (0..e.world) |k| try e.ops.copyRows(e.s, m.rd.hg + k * R * hn * 4, hn * 4, m.rd.logits + k * hn * 4, e.world * hn * 4, hn * 4, R);
++        try m.stream.synchronize();
++    }
++
+     /// The round's logits, R rows of the vocabulary, on the host (after verify).
+     pub fn roundLogits(m: *Model, R: usize) ![]const f32 {
+         const d = m.ctx.d;
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 80147fc29..238c67a37 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -67,6 +67,7 @@ pub const Ops = struct {
+     swiglu_limit: cuda.Function,
+     zero_slot_wt: cuda.Function,
+     drop_slot: cuda.Function,
++    local_topk_pack_f32: cuda.Function,
+     prune: ?expert_prune.Mode = null, // TF_DS_T13_EXPERT_PRUNE and _EXPERT_CAP, read at load
+     prune_fn: ?cuda.Function = null, // looked up only when the switch is on
+     keyed_noise: ?cuda.Function = null, // TF_DS_T26_KEYED_DRAFT, looked up only when on
+@@ -113,6 +114,7 @@ pub const Ops = struct {
+             .swiglu_limit = try fm.function("tf_ds_swiglu_limit_kernel"),
+             .zero_slot_wt = try fm.function("tf_ds_zero_slot_wt_kernel"),
+             .drop_slot = try fm.function("tf_ds_drop_slot_kernel"),
++            .local_topk_pack_f32 = try fm.function("tf_ds_local_topk_pack_f32_kernel"),
+             .prune = prune,
+             .prune_fn = if (prune != null) try fm.function("tf_ds_expert_prune_kernel") else null,
+             .keyed_noise = if (envOn(keyed_env)) try fm.function("tf_ds_keyed_noise_kernel") else null,
+@@ -529,6 +531,23 @@ pub const Ops = struct {
+         a.add(@as(c_int, @intCast(slot_idx)));
+         try go(o.drop_slot, s, blocks(rows, 256), 256, &a);
+     }
++
++    /// TF_DS_FAST_HEAD: one row's local half-vocab exact top-`k` (1 <= k <= 64) packed as (value, bits-of-id) f32
++    /// pairs at out_pairs[row, out_stride] — the half of the merge sampling.mergeRankTopK does. A NaN, or more ties
++    /// at the k-th value than the pack holds, writes the sentinel id (0xffffffff) for the merge to refuse.
++    pub fn localTopkPackF32(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, k: usize, id_offset: usize, out_stride: usize, rows: usize, out_pairs: u64) !void {
++        if (rows == 0 or k == 0) return;
++        std.debug.assert(k <= 64 and k <= n and out_stride >= 2 * k and out_stride % 4 == 0);
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(@as(u64, ld));
++        a.add(@as(c_int, @intCast(n)));
++        a.add(@as(c_int, @intCast(k)));
++        a.add(@as(c_int, @intCast(id_offset)));
++        a.add(@as(c_int, @intCast(out_stride)));
++        a.add(out_pairs);
++        try go(o.local_topk_pack_f32, s, rows, 256, &a);
++    }
+ };
+ 
+ test "launch geometry of the development launchers" {
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 641c57799..c13d043c5 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -40,6 +40,14 @@ const Caches = prompt.Caches;
+ 
+ /// kernels.ROUND_ROWS (TF_DS_ROUND_ROWS unset: TF_DS_DECODE_ROWS, 16): a round's rows at most.
+ pub const max_rows = 48; // the most rows any round-row setting (Engine.round_rows) gives a round
++
++/// TF_DS_FAST_HEAD (PR #152): a round's head packs each rank's own vocabulary half's top k (k <= head_topk_k) as
++/// (value, bits-of-id) f32 pairs instead of gathering the full logits; the host merges the two ranks' packs
++/// (sampling.mergeRankTopK). headPackStride is the packed floats per row: a pair is 8 bytes, k <= 1 pads to 4.
++pub const head_topk_k: usize = 64;
++pub fn headPackStride(k: usize) usize {
++    return if (k <= 1) 4 else 2 * k;
++}
+ /// The served round-row bound when TF_DS_ROUND_ROWS is unset (kernels.DECODE_ROWS); the four-node lane serves 48.
+ pub const default_rows = 16;
+ /// graph.py BUCKET_MIN (TF_DS_BUCKET_MIN unset).
+@@ -196,6 +204,8 @@ pub const Round = struct {
+     hl: u64, // fp32 [R, columns]
+     hg: u64, // fp32 [world, R, columns]
+     logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
++    head_local_topk: u64 = 0, // fp32 [world, R, 2 * head_topk_k]: TF_DS_FAST_HEAD's gathered per-rank local top-K packs
++    fast_head_k: u8 = 0, // TF_DS_FAST_HEAD: this round's packed local top-K per rank (0: the full-vocab logits gather)
+     taps: u64, // bf16 [R, taps * D]
+     // Per-request recurrent-loop flag for the dual-graph capture: carried in Graphs.Key.mode bit 7.
+     loop_on: bool = true,
+@@ -421,6 +431,8 @@ pub const Round = struct {
+         rd.hl = try a.take(R * w.head.n * 4);
+         rd.hg = try a.take(e.world * R * hh * 4);
+         rd.logits = try a.take(R * e.world * hh * 4);
++        rd.head_local_topk = try a.take(e.world * max_rows * 2 * head_topk_k * 4);
++        rd.fast_head_k = 0;
+         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
+         // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
+         rd.wo_suh = try gpa.alloc(u64, w.layers.len);
+@@ -1526,7 +1538,7 @@ pub const Graphs = struct {
+     gpa: std.mem.Allocator,
+     lru: graph_cache.Lru(Key, Entry),
+ 
+-    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, mode: u8 = 0 }; // mode: the round's shard.Mode (auto's choice)
++    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, mode: u8 = 0, head_k: u8 = 0 }; // mode: the round's shard.Mode (auto's choice); head_k: TF_DS_FAST_HEAD's packed local top-K of the last stretch (0: the full logits gather)
+     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
+ 
+     pub fn init(gpa: std.mem.Allocator, cap: usize) Graphs {
+@@ -1680,7 +1692,10 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
+         if (graphs) |g| {
+             const stretch_loops = if (rd.loop_on) (if (e.loop) |lp| (li <= lp.core_start and lp.core_end <= end) else false) else false;
+             const mode_key: u8 = @intFromEnum(rd.smode) | (@as(u8, @intFromBool(stretch_loops)) << 7);
+-            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = mode_key }, e, rd, ch, cs, rings, &cy, li, end);
++            // TF_DS_FAST_HEAD rides the last stretch's head alone (a probe's checks read the full logits, and the
++            // capture runs probe-less), so the key counts the packed k there only
++            const head_k: u8 = if (end == w.layers.len and probe == null and e.two == null and e.world == 2) rd.fast_head_k else 0;
++            try g.run(.{ .rows = @intCast(R), .bucket = rd.bucket, .stretch = sn, .mode = mode_key, .head_k = head_k }, e, rd, ch, cs, rings, &cy, li, end);
+         } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
+         try rd.clock(e, Round.clock_tail);
+         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
+@@ -1851,9 +1866,18 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+     try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn}, &.{.f32});
+     try Probe.check(probe, .head_cols, w.layers.len, rd.hl);
+     const hh = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn; // a rank's vocabulary half (2D: both pairs' quarters)
+-    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
++    // TF_DS_FAST_HEAD: the ranks pack their local top-K and the host merges the packs (Model.roundFastHeadTopK reads
++    // rd.hg's); a row whose pack does not resolve falls back to the full logits (Model.finishFullHead)
++    const fast_head = rd.fast_head_k > 0 and e.two == null and e.world == 2 and probe == null;
++    if (fast_head) {
++        const stride = headPackStride(rd.fast_head_k);
++        try e.ops.localTopkPackF32(e.s, rd.hl, hn, hn, rd.fast_head_k, @as(usize, e.comm.rank) * hn, stride, R, rd.head_local_topk);
++        try e.gatherF32(rd.head_local_topk, rd.hg, R * stride);
++    } else if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
+     try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
+-    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
++    if (!fast_head) {
++        for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
++    }
+     try rd.mark(e, .head);
+     try Probe.check(probe, .logits, w.layers.len, rd.logits);
+     if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
+diff --git a/zig/src/families/dsv41/sampling.zig b/zig/src/families/dsv41/sampling.zig
+index 9dda6f6a7..3613e4504 100644
+--- a/zig/src/families/dsv41/sampling.zig
++++ b/zig/src/families/dsv41/sampling.zig
+@@ -390,3 +390,48 @@ test "sampleCandidates matches sampleRow identically" {
+         try std.testing.expectEqual(try sampleRow(&row, pos, s), try sampleCandidates(v[0..w], ids[0..w], pos, s));
+     }
+ }
++
++/// Merges rank-0 and rank-1 packed local top-K arrays (`2 * k_pack` floats each: `(val, uint_as_float(id))`).
++/// Returns `false` if either rank wrote the NaN/overflow sentinel (`0xffffffffu`).
++pub fn mergeRankTopK(r0: []const f32, r1: []const f32, k_pack: usize, out_vals: []f32, out_ids: []i64) bool {
++    const k = @min(k_pack, @min(out_vals.len, out_ids.len));
++    if (k == 0) return true;
++    const id0_0: u32 = @bitCast(r0[1]);
++    const id1_0: u32 = @bitCast(r1[1]);
++    if (id0_0 == 0xffff_ffff or id1_0 == 0xffff_ffff) return false;
++    var a0: usize = 0;
++    var a1: usize = 0;
++    for (0..k) |j| {
++        const v0: f32 = if (a0 < k_pack) r0[2 * a0] else -std.math.inf(f32);
++        const id0: u32 = if (a0 < k_pack) @bitCast(r0[2 * a0 + 1]) else 0xffff_ffff;
++        const v1: f32 = if (a1 < k_pack) r1[2 * a1] else -std.math.inf(f32);
++        const id1: u32 = if (a1 < k_pack) @bitCast(r1[2 * a1 + 1]) else 0xffff_ffff;
++        if (v0 > v1 or (v0 == v1 and id0 < id1)) {
++            out_vals[j] = v0;
++            out_ids[j] = @intCast(id0);
++            a0 += 1;
++        } else {
++            out_vals[j] = v1;
++            out_ids[j] = @intCast(id1);
++            a1 += 1;
++        }
++    }
++    return true;
++}
++
++test "mergeRankTopK merges sorted halves with tie-breaking and sentinel detection" {
++    const pack = struct {
++        fn id(v: u32) f32 {
++            return @bitCast(v);
++        }
++    }.id;
++    const r0 = [_]f32{ 5.0, pack(10), 4.0, pack(20), 3.0, pack(30), 1.0, pack(40) };
++    const r1 = [_]f32{ 5.0, pack(100), 4.5, pack(101), 4.0, pack(5), 2.0, pack(102) };
++    var vals: [4]f32 = undefined;
++    var ids: [4]i64 = undefined;
++    try std.testing.expect(mergeRankTopK(&r0, &r1, 4, &vals, &ids));
++    try std.testing.expectEqualSlices(f32, &.{ 5.0, 5.0, 4.5, 4.0 }, &vals);
++    try std.testing.expectEqualSlices(i64, &.{ 10, 100, 101, 5 }, &ids);
++    const bad = [_]f32{ 0.0, pack(0xffff_ffff), 0.0, pack(0), 0.0, pack(0), 0.0, pack(0) };
++    try std.testing.expect(!mergeRankTopK(&bad, &r1, 4, &vals, &ids));
++}
+-- 
+2.56.1
+

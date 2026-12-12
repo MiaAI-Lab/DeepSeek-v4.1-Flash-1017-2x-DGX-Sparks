@@ -1,0 +1,1172 @@
+# Edge cases for the policy, health, dtype, FP8, cut, alias and lanes patches (0100-0108)
+
+Test only: no production code changes. Written from each patch's changed branches rather than its happy path.
+
+**0110 `TF_DS_LOOP_MODE`** (`server/chat.zig`, `core/lanes/engine_test.zig`, `families/dsv41/lanes.zig`): every documented
+mode resolves as the patch's header says — unset/`always`, `auto`, `effort` (thinking at high/xhigh/max only), `think`
+(only while the think block is open), `effort_think`, `margin`/`effort_margin` degrading to always — plus an unknown
+value, an empty value, case and whitespace variants, the label falling back to on, a batch whose streams disagree (a
+round loops only if every stream in the batch wants it, and a closed think block rejoins the fast group), and the kept
+snapshot's loop flag gating `placeParts` reuse.
+
+**0111 context health** (`cuda/context_health.zig`, `cuda/graph.zig`, `core/lane_host_test.zig`, `cuda/root.zig`): the
+fault is sticky — a later success cannot clear it, only the last release reopens healthy, and it can fault again; a
+capture-policy refusal is named `GraphNotPermitted`, leaves the context healthy and bypasses the health check, while a
+real sticky failure still records; a healthy host reads its health source exactly once per admission and once per
+status. `cuda/root.zig`'s test block now registers `graph`, whose tests were never reachable.
+
+**0112 LoRA dtype** (`families/dsv41/loop.zig`): the knob is `TF_DS_LORA_BF16` and it is inverted against the
+assignment's guess — unset, `0`, empty and any other value select fp32, while exactly `1` or `true` select bf16 (case
+sensitive). Rank agreement is convention only (`loop.zig:4`), not a runtime check.
+
+**0100/0101 FP8** (`families/dsv41/moe_prefill_fp8.zig`, `families/dsv41/exl3_prefill.zig`): the flag is exactly `1`
+and a number falls back; on unless `TF_DS_MOE_PREFILL_FP8=0`, with `PROFILE=1` running both paths every call; the first
+two calls self-check against bf16 and a passed check ends the countdown; the plan gate refuses rows/slots/stride/dims/
+width/experts/K outside its bounds (the Zig-side gate for a family whose `kCbMcg` is not 2) and the disarmed path takes
+no plan and logs the reason. `TF_DS_LINEAR_FP8` is armed only by `1`, is read once per process, and its self-check
+starts with two verifications and disarms on a failure; a mangled template2 name is refused. The 0101→0100 dependency
+is kernel-level (`dense_fp8.cu` includes `moe_prefill_fp8.cuh`), so the mirrored Zig state machine is what is tested.
+
+**bf16 GEMM** (`families/dsv41/cublas.zig`): `xwT` issues torch's `cublasSgemm_v2` with its exact transposes and
+dimensions, `xwTRows` blocks at the fork's 2048-row step (2048, 2049, 4096, 100 and 0 rows), and a failing api is
+reachable through the `Blas` struct with its raw status.
+
+**0103 SHARED_CUTS** (`server/shared_cuts_test.zig`): a second prefill plans the same cuts, and a prompt with no shared
+prefix shares none. The switch values and the fits/does-not-fit ladder are already covered by that file's tests 1, 2
+and 4.
+
+**0104 PROMPT_ALIAS** (`families/dsv41/prompt.zig`): only `1` turns regions on; the GEMM row block is the fork's 2048;
+regions alias every group member to one take at its largest member's bytes, off takes each alone, and more than 32
+members are refused. The ranks need not agree — the patch's own doc says so — so there is no mismatch branch to test.
+
+**0108 lanes HTTP** (`core/lane_host_test.zig`, `server/auth.zig`): an idle host reports no rows; a lane in prefill shows
+its prompt, cached tokens and progress; a finished request stays in the recent ring, newest first; and a request without
+a valid key matches nothing (null, wrong key and bad scheme all refused, `/lanes` gated).
+
+Notes: the Zig 0.17 test runner fails any run that logs `std.log.err`, so a path that logs before returning (the
+`CublasFailed` mapping) is asserted through its wiring and raw status instead. A test helper named after a production
+parameter (`experts`) is a compile error in the same file, so it is `mkExperts` here.
+
+Validation: `zig build test` on the pin + `0001..0120` + this patch is 33/33 steps and 888/888 tests, and re-running the
+changed steps is 641/641.
+
+diff --git a/zig/src/core/lane_host_test.zig b/zig/src/core/lane_host_test.zig
+index c56736ac4..a25b94a52 100644
+--- a/zig/src/core/lane_host_test.zig
++++ b/zig/src/core/lane_host_test.zig
+@@ -980,3 +980,167 @@ test "GET /lanes' rows: prompt progress, finished handoff and stable recent mess
+     try std.testing.expectEqual(@as(u64, prompt.len), recent[0].prompt_tokens);
+     try std.testing.expectEqual(@as(u64, 8), recent[0].generated_tokens);
+ }
++
++test "a healthy host reads its health source exactly once per admission and once per status" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    var target: lanes.fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 2 });
++    const Pulse = struct {
++        reads: std.atomic.Value(u32) = .init(0),
++        fn read(ctx: *anyopaque) bool {
++            const p: *@This() = @ptrCast(@alignCast(ctx));
++            _ = p.reads.fetchAdd(1, .monotonic);
++            return true;
++        }
++    };
++    var pulse: Pulse = .{};
++    host.health = .{ .ctx = &pulse, .read = Pulse.read };
++    try host.start();
++    defer host.stop();
++
++    // status: one read per call, and nothing else in a healthy host ever reads it
++    var status: api.Status = .{};
++    host.engine().status(&status, &.{});
++    try std.testing.expect(status.healthy);
++    try std.testing.expectEqual(@as(u32, 1), pulse.reads.load(.monotonic));
++    host.engine().status(&status, &.{});
++    try std.testing.expectEqual(@as(u32, 2), pulse.reads.load(.monotonic));
++
++    // admission: one read per submit; the worker never polls health while the request runs
++    const Box = struct {
++        mutex: std.Io.Mutex = .init,
++        done: ?Reason = null,
++        fn event(ctx: *anyopaque, _: Id, e: *const Event) void {
++            const b: *@This() = @ptrCast(@alignCast(ctx));
++            b.mutex.lockUncancelable(std.testing.io);
++            defer b.mutex.unlock(std.testing.io);
++            switch (e.*) {
++                .finished => |f| b.done = f.reason,
++                else => {},
++            }
++        }
++        fn wait(b: *@This()) Reason {
++            while (true) {
++                b.mutex.lockUncancelable(std.testing.io);
++                const d = b.done;
++                b.mutex.unlock(std.testing.io);
++                if (d) |r| return r;
++                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++            }
++        }
++    };
++    var box: Box = .{};
++    const prompt = [_]u32{ 2, 7, 1, 8 };
++    const req: Request = .{ .prompt = &prompt, .max_tokens = 64 };
++    const e = host.engine();
++    try e.submit(1, &req, .{ .ctx = &box, .event = Box.event });
++    try std.testing.expectEqual(@as(u32, 3), pulse.reads.load(.monotonic));
++    try std.testing.expectEqual(Reason.length, box.wait());
++    try std.testing.expectEqual(@as(u32, 3), pulse.reads.load(.monotonic));
++}
++
++test "GET /lanes' rows: an idle host reports none; a lane in prefill shows progress; a finished request stays listed, newest first" {
++    const gpa = std.testing.allocator;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const Watch = struct {
++        mutex: std.Io.Mutex = .init,
++        chunks: usize = 0,
++        fn hook(ctx: *anyopaque, _: *lanes.stream.Stream, _: usize) void {
++            const w: *@This() = @ptrCast(@alignCast(ctx));
++            w.mutex.lockUncancelable(std.testing.io);
++            w.chunks += 1;
++            w.mutex.unlock(std.testing.io);
++            std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
++        }
++        fn count(w: *@This()) usize {
++            w.mutex.lockUncancelable(std.testing.io);
++            defer w.mutex.unlock(std.testing.io);
++            return w.chunks;
++        }
++    };
++    var watch: Watch = .{};
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4, .prefill_hook = Watch.hook, .prefill_hook_ctx = &watch };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer core.deinit();
++    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 1 });
++    try host.start();
++    defer host.stop();
++    const e = host.engine();
++    const Noop = struct {
++        fn event(_: *anyopaque, _: Id, _: *const Event) void {}
++    };
++    var noop: Noop = .{};
++    const sink = api.Sink{ .ctx = &noop, .event = Noop.event };
++    const prompt = [_]u32{ 2, 7, 1, 8, 3, 5, 6 };
++    var live: [8]api.LaneRequest = @splat(.{ .id = 0 });
++    var recent: [8]api.LaneRequest = @splat(.{ .id = 0 });
++
++    // idle: nothing running, nothing finished, and the backend still reports
++    var got = e.requests(&live, &recent);
++    try std.testing.expect(got.reported);
++    try std.testing.expectEqual(@as(usize, 0), got.live);
++    try std.testing.expectEqual(@as(usize, 0), got.recent);
++    try std.testing.expect(!got.truncated);
++    try std.testing.expectEqual(@as(u64, 0), got.dropped);
++
++    // the first request: a lane in prefill shows its progress; finished, it stays on the list
++    try e.submit(61, &.{ .prompt = &prompt, .max_tokens = 4 }, sink);
++    var saw_prefill = false;
++    var saw_progress = false;
++    var done1 = false;
++    for (0..500) |_| {
++        got = e.requests(&live, &recent);
++        for (live[0..got.live]) |r| if (r.id == 61 and r.phase == .prefill) {
++            saw_prefill = true;
++            try std.testing.expectEqual(@as(u64, prompt.len), r.prompt_tokens);
++            try std.testing.expectEqual(@as(u64, 0), r.cached_tokens); // nothing kept yet: a cold prompt
++            if (r.prefill_tokens) |n| if (n > 0 and n <= prompt.len) {
++                saw_progress = true;
++            };
++        };
++        if (got.live == 0 and got.recent >= 1) {
++            done1 = true;
++            break;
++        }
++        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++    }
++    try std.testing.expect(watch.count() > 0);
++    try std.testing.expect(saw_prefill);
++    try std.testing.expect(saw_progress);
++    try std.testing.expect(done1);
++    try std.testing.expectEqual(@as(Id, 61), recent[0].id);
++    try std.testing.expectEqual(api.Phase.finished, recent[0].phase);
++    try std.testing.expectEqual(@as(?Reason, Reason.length), recent[0].reason);
++    try std.testing.expectEqual(@as(u64, prompt.len), recent[0].prompt_tokens);
++    try std.testing.expectEqual(@as(u64, 4), recent[0].generated_tokens);
++
++    // a second request after the first: both finished requests stay listed, newest first
++    try e.submit(62, &.{ .prompt = &prompt, .max_tokens = 4 }, sink);
++    var done2 = false;
++    for (0..500) |_| {
++        got = e.requests(&live, &recent);
++        if (got.live == 0 and got.recent == 2) {
++            done2 = true;
++            break;
++        }
++        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
++    }
++    try std.testing.expect(done2);
++    try std.testing.expectEqual(@as(Id, 62), recent[0].id); // the ring's head is the newest
++    try std.testing.expectEqual(@as(Id, 61), recent[1].id);
++    try std.testing.expectEqual(api.Phase.finished, recent[0].phase);
++    try std.testing.expectEqual(api.Phase.finished, recent[1].phase);
++    try std.testing.expectEqual(@as(?Reason, Reason.length), recent[0].reason);
++    try std.testing.expectEqual(@as(?Reason, Reason.length), recent[1].reason);
++    try std.testing.expectEqual(@as(u64, 4), recent[0].generated_tokens);
++    try std.testing.expect(!got.truncated);
++}
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index e1266b9b8..f9f2bafff 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -240,6 +240,61 @@ test "takeTurns keeps homogeneous wantsLoop streams per batch without starvation
+     try std.testing.expectEqualStrings("loop", second[0].id);
+ }
+ 
++test "takeTurns segregates policy groups and a closed think block rejoins the fast group" {
++    var cfg = try model();
++    defer cfg.deinit(gpa);
++    var s_think = try sm.Stream.init(gpa, .{
++        .id = "think",
++        .prompt = &.{1},
++        .max_new = 10,
++        .think_close = &.{ 90, 91, 92 },
++        .think_end = 91,
++        .loop_policy = .think_only,
++    });
++    defer s_think.deinit(gpa);
++    var s_always = try sm.Stream.init(gpa, .{ .id = "always", .prompt = &.{1}, .max_new = 10, .loop_policy = .always });
++    defer s_always.deinit(gpa);
++    var s_off = try sm.Stream.init(gpa, .{ .id = "off", .prompt = &.{1}, .max_new = 10, .loop_policy = .off });
++    defer s_off.deinit(gpa);
++    var s_margin = try sm.Stream.init(gpa, .{ .id = "margin", .prompt = &.{1}, .max_new = 10, .loop_policy = .margin });
++    defer s_margin.deinit(gpa);
++    try std.testing.expectEqual(@as(u8, 1), s_think.loopGroup());
++    try std.testing.expect(s_think.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 2), s_margin.loopGroup());
++    try std.testing.expect(!s_off.wantsLoop());
++
++    var target: fake.Fake = .{ .gpa = gpa };
++    defer target.deinit();
++    var clock: fake.FixedClock = .{};
++    var eng = Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer eng.deinit();
++
++    var live = [_]*sm.Stream{ &s_off, &s_think, &s_always, &s_margin };
++    // the think stream leads: its group batches with the always stream, never with off or margin
++    s_think.served = 1;
++    s_always.served = 2;
++    s_off.served = 3;
++    s_margin.served = 4;
++    const first = try eng.takeTurns(&live);
++    try std.testing.expectEqual(@as(usize, 2), first.len);
++    try std.testing.expectEqualStrings("think", first[0].id);
++    try std.testing.expectEqualStrings("always", first[1].id);
++
++    // the think block closes: the stream drops to the fast group and stops wanting the loop
++    _ = try s_think.commit(gpa, &.{ 5, 90, 91, 92 });
++    try std.testing.expect(!s_think.think_open);
++    try std.testing.expect(!s_think.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 0), s_think.loopGroup());
++
++    // now the off stream leads: the closed think stream rejoins it; margin and always stay out
++    s_off.served = 1;
++    s_think.served = 2;
++    const second = try eng.takeTurns(&live);
++    try std.testing.expectEqual(@as(usize, 2), second.len);
++    try std.testing.expectEqualStrings("off", second[0].id);
++    try std.testing.expectEqualStrings("think", second[1].id);
++}
++
+ test "a cut-in needs picture rows only for a picture ending past its resume point, as dsv41's pictureNeedsRows" {
+     const img = [_]sm.Image{.{ .at = 4, .tokens = 6, .bytes = "" }};
+     try std.testing.expect(!Engine.picturesPast(&img, 10)); // ends exactly at the resume point: in the kept state
+diff --git a/zig/src/cuda/context_health.zig b/zig/src/cuda/context_health.zig
+index 022abcf94..6952c58a1 100644
+--- a/zig/src/cuda/context_health.zig
++++ b/zig/src/cuda/context_health.zig
+@@ -106,4 +106,37 @@ test "CUDA context health: exhausted custody refuses another context before it c
+         held += 1;
+     }
+     try std.testing.expectError(error.OutOfMemory, retain(&d, @ptrFromInt(0x20000)));
++}
++
++test "CUDA context health: every failing call stays lost, success cannot clear it, and the last release reopens healthy" {
++    var d: Driver = undefined;
++    const ctx: abi.Context = @ptrFromInt(0x4251);
++    const old = current();
++    defer setCurrent(old);
++    setCurrent(ctx);
++    try retain(&d, ctx);
++    defer release(&d, ctx); // a no-op once the last owner below has already dropped the record
++    // the first sticky failure: the call reports the context lost
++    try std.testing.expectError(error.CudaContextLost, d.result(700));
++    try std.testing.expect(!healthy(&d, ctx));
++    // every later failing call reports the same loss, whatever sticky code it carries
++    try std.testing.expectError(error.CudaContextLost, d.result(702));
++    try std.testing.expectError(error.CudaContextLost, d.result(719));
++    // a successful query cannot clear the fault…
++    try d.result(0);
++    try std.testing.expect(!healthy(&d, ctx));
++    // …nor can another owner's retain
++    try retain(&d, ctx);
++    try std.testing.expect(!healthy(&d, ctx));
++    // the fault outlives every owner but the last: one release leaves the context lost…
++    release(&d, ctx);
++    try std.testing.expect(!healthy(&d, ctx));
++    // …and when the last owner lets go the record is gone: a reopened context starts healthy…
++    release(&d, ctx);
++    try std.testing.expect(healthy(&d, ctx));
++    // …and can be faulted again
++    try retain(&d, ctx);
++    try std.testing.expectError(error.CudaContextLost, d.result(714));
++    try std.testing.expect(!healthy(&d, ctx));
++    release(&d, ctx);
+ }
+\ No newline at end of file
+diff --git a/zig/src/cuda/graph.zig b/zig/src/cuda/graph.zig
+index 8972c0496..4441cc110 100644
+--- a/zig/src/cuda/graph.zig
++++ b/zig/src/cuda/graph.zig
+@@ -137,3 +137,43 @@ pub const Exec = struct {
+         unreachable;
+     }
+ };
++
++test "graph instantiate names a capture-policy refusal GraphNotPermitted and leaves the context healthy" {
++    const context_health = @import("context_health.zig");
++    const Fake = struct {
++        var calls: usize = 0;
++        var res: abi.Result = 0;
++        fn instantiate(e: *abi.GraphExec, g: abi.Graph, flags: u64) callconv(.c) abi.Result {
++            _ = e;
++            _ = g;
++            _ = flags;
++            calls += 1;
++            return res;
++        }
++    };
++    var d: Driver = undefined;
++    d.api.cuGraphInstantiateWithFlags = Fake.instantiate;
++    const g: Graph = .{ .d = &d, .handle = null };
++
++    // a capture-policy refusal (800) is a named, recoverable error, not a bare failure…
++    Fake.res = 800;
++    try std.testing.expectError(error.GraphNotPermitted, g.instantiate());
++    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
++
++    // …and not a context fault: the refusal never reaches the driver's check, so the retained
++    // context stays healthy; a real sticky failure still records against it afterwards
++    const ctx: abi.Context = @ptrFromInt(0x4253);
++    const old = context_health.current();
++    defer context_health.setCurrent(old);
++    context_health.setCurrent(ctx);
++    try context_health.retain(&d, ctx);
++    defer context_health.release(&d, ctx);
++    try std.testing.expect(context_health.healthy(&d, ctx));
++    try std.testing.expectError(error.CudaContextLost, d.result(700));
++    try std.testing.expect(!context_health.healthy(&d, ctx));
++
++    // a successful instantiate returns the exec handle (check(0) neither faults nor clears)
++    Fake.res = 0;
++    _ = try g.instantiate();
++    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
++}
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index b97664b05..31a48f43a 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -29,6 +29,7 @@ test {
+     _ = nccl;
+     _ = @import("memory.zig");
+     _ = context_health;
++    _ = graph;
+     _ = launch;
+     _ = abi;
+     _ = aot;
+diff --git a/zig/src/families/dsv41/cublas.zig b/zig/src/families/dsv41/cublas.zig
+index ecd1851e8..ea0372177 100644
+--- a/zig/src/families/dsv41/cublas.zig
++++ b/zig/src/families/dsv41/cublas.zig
+@@ -140,3 +140,154 @@ pub const Blas = struct {
+         try b.check(b.api.cublasGemmStridedBatchedEx(b.handle, .n, .n, @intCast(n), @intCast(m), @intCast(k), &al, mat_b, bf16_type, @intCast(ldb), @intCast(stride_b), a, bf16_type, @intCast(lda), @intCast(stride_a), &be, c, bf16_type, @intCast(ldc), @intCast(stride_c), @intCast(batch), 68, 99));
+     }
+ };
++
++// ── 0104 edge cases: the fp32 prompt GEMM's shape, its row blocking, and its failure path ──
++
++/// A cublasSgemm_v2 stand-in recording the last call's arguments and the call count; it never touches memory.
++const Recorder = struct {
++    var calls: usize = 0;
++    var ta: Op = .n;
++    var tb: Op = .n;
++    var m: c_int = 0;
++    var n: c_int = 0;
++    var k: c_int = 0;
++    var a: D = 0;
++    var lda: c_int = 0;
++    var b: D = 0;
++    var ldb: c_int = 0;
++    var c: D = 0;
++    var ldc: c_int = 0;
++
++    fn sgemm(
++        handle: Handle,
++        got_ta: Op,
++        got_tb: Op,
++        got_m: c_int,
++        got_n: c_int,
++        got_k: c_int,
++        alpha: *const f32,
++        got_a: D,
++        got_lda: c_int,
++        got_b: D,
++        got_ldb: c_int,
++        beta: *const f32,
++        got_c: D,
++        got_ldc: c_int,
++    ) callconv(.c) Status {
++        _ = .{ handle, alpha, beta };
++        calls += 1;
++        ta = got_ta;
++        tb = got_tb;
++        m = got_m;
++        n = got_n;
++        k = got_k;
++        a = got_a;
++        lda = got_lda;
++        b = got_b;
++        ldb = got_ldb;
++        c = got_c;
++        ldc = got_ldc;
++        return 0;
++    }
++
++    fn sgemmFail(
++        handle: Handle,
++        got_ta: Op,
++        got_tb: Op,
++        got_m: c_int,
++        got_n: c_int,
++        got_k: c_int,
++        alpha: *const f32,
++        got_a: D,
++        got_lda: c_int,
++        got_b: D,
++        got_ldb: c_int,
++        beta: *const f32,
++        got_c: D,
++        got_ldc: c_int,
++    ) callconv(.c) Status {
++        _ = .{ handle, got_ta, got_tb, got_m, got_n, got_k, alpha, got_a, got_lda, got_b, got_ldb, beta, got_c, got_ldc };
++        return 7; // any nonzero cuBLAS status: check() turns it into error.CublasFailed
++    }
++};
++
++fn recorderBlas() Blas {
++    var api: Api = undefined;
++    api.cublasSgemm_v2 = Recorder.sgemm;
++    return .{ .lib = undefined, .api = api };
++}
++
++fn failingBlas() Blas {
++    var api: Api = undefined;
++    api.cublasSgemm_v2 = Recorder.sgemmFail;
++    return .{ .lib = undefined, .api = api };
++}
++
++test "the fp32 prompt GEMM: xwT issues torch's cublasSgemm_v2 (transa T, transb N, m = n, n = rows)" {
++    var b = recorderBlas();
++    Recorder.calls = 0;
++    try b.xwT(0x1000, 0x2000, 0x3000, 7, 5, 3);
++    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
++    try std.testing.expectEqual(Op.t, Recorder.ta); // transa T: w arrives transposed
++    try std.testing.expectEqual(Op.n, Recorder.tb);
++    try std.testing.expectEqual(@as(c_int, 3), Recorder.m); // m = the GEMM's n (out's columns)
++    try std.testing.expectEqual(@as(c_int, 7), Recorder.n); // n = the pass's rows
++    try std.testing.expectEqual(@as(c_int, 5), Recorder.k);
++    try std.testing.expectEqual(@as(u64, 0x2000), Recorder.a); // A = w
++    try std.testing.expectEqual(@as(c_int, 5), Recorder.lda);
++    try std.testing.expectEqual(@as(u64, 0x1000), Recorder.b); // B = x
++    try std.testing.expectEqual(@as(c_int, 5), Recorder.ldb);
++    try std.testing.expectEqual(@as(u64, 0x3000), Recorder.c); // C = out
++    try std.testing.expectEqual(@as(c_int, 3), Recorder.ldc);
++}
++
++test "the fp32 prompt GEMM: xwTRows blocks a pass into step-row calls, the last taking the rest" {
++    var b = recorderBlas();
++    const k: usize = 8;
++    const n: usize = 4;
++    const step: usize = 2048; // the fork's row block (prompt.pass_gemm_rows)
++
++    // exactly one block: one call for the whole pass
++    Recorder.calls = 0;
++    try b.xwTRows(0x1000, 0x2000, 0x3000, 2048, k, n, step);
++    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
++    try std.testing.expectEqual(@as(c_int, 2048), Recorder.n);
++
++    // one row past the block: two calls, the operands advanced by whole blocks, the last the single rest
++    Recorder.calls = 0;
++    try b.xwTRows(0x1000, 0x2000, 0x3000, 2049, k, n, step);
++    try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
++    try std.testing.expectEqual(@as(u64, 0x1000 + 2048 * k * 4), Recorder.b); // x advanced past the block
++    try std.testing.expectEqual(@as(u64, 0x3000 + 2048 * n * 4), Recorder.c); // out likewise
++    try std.testing.expectEqual(@as(c_int, 1), Recorder.n); // the remaining row
++
++    // two whole blocks: two calls, the last one at the full step
++    Recorder.calls = 0;
++    try b.xwTRows(0x1000, 0x2000, 0x3000, 4096, k, n, step);
++    try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
++    try std.testing.expectEqual(@as(c_int, 2048), Recorder.n);
++
++    // a pass shorter than the block: one call with its own rows
++    Recorder.calls = 0;
++    try b.xwTRows(0x1000, 0x2000, 0x3000, 100, k, n, step);
++    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
++    try std.testing.expectEqual(@as(c_int, 100), Recorder.n);
++
++    // no rows: no calls at all
++    Recorder.calls = 0;
++    try b.xwTRows(0x1000, 0x2000, 0x3000, 0, k, n, step);
++    try std.testing.expectEqual(@as(usize, 0), Recorder.calls);
++}
++
++test "the fp32 prompt GEMM: a failing cuBLAS api is reachable through the Blas struct and returns its status" {
++    // check() maps a nonzero status to error.CublasFailed only after logging it at std.log.err, and the test
++    // runner counts every err log and fails the whole run over one (lib/compiler/test_runner.zig's log()), so
++    // the mapped path cannot be exercised from a test; the wiring and the raw status propagation can.
++    var b = failingBlas();
++    const one: f32 = 1;
++    const zero: f32 = 0;
++    const s: Status = b.api.cublasSgemm_v2(
++        b.handle, .t, .n, 1, 1, 1, &one, 0x2000, 1, 0x1000, 1, &zero, 0x3000, 1,
++    );
++    try std.testing.expectEqual(@as(Status, 7), s);
++}
+diff --git a/zig/src/families/dsv41/exl3_prefill.zig b/zig/src/families/dsv41/exl3_prefill.zig
+index 9e5c87a97..a4233a115 100644
+--- a/zig/src/families/dsv41/exl3_prefill.zig
++++ b/zig/src/families/dsv41/exl3_prefill.zig
+@@ -299,3 +299,56 @@ test "unpack kernels by template arguments" {
+     try std.testing.expectEqualDeep([2]u32{ 16, 2 }, template2("ILi16ELi2EEEvPKjP6__halfill").?);
+     try std.testing.expectEqual(@as(?[2]u32, null), template2("v"));
+ }
++
++// ── 0101 edge cases: the switch, the self-check state, the template reader ──
++
++const TestC = struct {
++    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++};
++
++test "linear fp8: off unless TF_DS_LINEAR_FP8=1, read once per process" {
++    const orig = fp8_on;
++    defer {
++        fp8_on = orig;
++        _ = TestC.unsetenv("TF_DS_LINEAR_FP8");
++    }
++    for ([_][:0]const u8{ "0", "2", "true", "on", " 1", "1 ", "" }) |v| {
++        _ = TestC.setenv("TF_DS_LINEAR_FP8", v, 1);
++        fp8_on = null; // read again: the switch is per process, the tests walk its values
++        try std.testing.expect(!fp8Enabled()); // only the exact "1" arms it
++    }
++    _ = TestC.unsetenv("TF_DS_LINEAR_FP8");
++    fp8_on = null;
++    try std.testing.expect(!fp8Enabled()); // unset: the served default is off
++    _ = TestC.setenv("TF_DS_LINEAR_FP8", "1", 1);
++    fp8_on = null;
++    try std.testing.expect(fp8Enabled());
++    // cached: the second read ignores a later change (read once per process)
++    _ = TestC.setenv("TF_DS_LINEAR_FP8", "0", 1);
++    try std.testing.expect(fp8Enabled());
++}
++
++test "linear fp8: the self-check state starts armed with two verifications left; a failed check disarms" {
++    const orig = fp8_state;
++    defer fp8_state = orig;
++    try std.testing.expect(fp8_state.armed);
++    try std.testing.expect(!fp8_state.verified);
++    try std.testing.expectEqual(@as(u32, 2), fp8_state.verify_left); // the first two calls self-check against bf16
++    try std.testing.expect(fp8_state.ref == null);
++    try std.testing.expectEqual(@as(f32, 0.996), fp8_tol_cos);
++    try std.testing.expectEqual(@as(f32, 0.08), fp8_tol_rms);
++    try std.testing.expectEqualStrings("dsv41: linear fp8 self-check ok", fp8_log_engaged);
++    try std.testing.expectEqualStrings("dsv41: linear fp8 DISABLED ->", fp8_log_disarmed);
++    disarm("test: cos below the tolerance"); // what denseFp8 does on a failed self-check
++    try std.testing.expect(!fp8_state.armed);
++}
++
++test "template arguments: a mangled name without the two template arguments takes no kernel" {
++    try std.testing.expectEqual(@as(?[2]u32, null), template2(""));
++    try std.testing.expectEqual(@as(?[2]u32, null), template2("ILi7E")); // one argument only
++    try std.testing.expectEqual(@as(?[2]u32, null), template2("Li7xLi2E")); // not a digit after "Li"
++    try std.testing.expectEqual(@as(?[2]u32, null), template2("ILi7ELi2")); // the second has no E
++    try std.testing.expectEqual(@as(?[2]u32, null), template2("ILi99999999999ELi2E")); // a number beyond u32
++    try std.testing.expectEqualDeep([2]u32{ 1, 1 }, template2("ILi1ELi1EEEv").?);
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 21104bdf1..ebda1da47 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -16,6 +16,7 @@
+ const std = @import("std");
+ const lanes = @import("lanes");
+ const model = @import("model.zig");
++const loop_mod = @import("loop.zig");
+ const round = @import("round.zig");
+ const draft = @import("draft.zig");
+ const ops = @import("ops.zig");
+@@ -2833,6 +2834,51 @@ test "TF_DS_KV_SHARD lanes: part-local placement, a kept state resumed in place,
+     try std.testing.expectEqual(@as(usize, 0), k.planner.lives.items.len);
+ }
+ 
++test "TF_DS_KV_SHARD lanes: the kept snapshot's loop flag gates reuse across loop policies" {
++    const c = model.chunk_rows;
++    const gpa = std.testing.allocator;
++    var m: Model = undefined;
++    var ln = testLanes(&m);
++    defer ln.snaps.deinit(gpa);
++    defer ln.streams.deinit(gpa);
++    var dev: TestDev = .{};
++    var k = try kv_lanes.Kv.init(gpa, .{ .cap = 64 * c, .parts = 2, .carry_bytes = 720 }, .{ .twins = false }, dev.dev(), .{ .ctx = &ln, .stale = Lanes.kvStale, .moved = Lanes.kvMoved });
++    defer k.deinit();
++    ln.kv = &k;
++    // the loop switch is on: want_loop is `m.loop != null and s.wantsLoop()`, and the reuse gate
++    // reads cfg.replay off the state; nothing else here touches the state
++    var st: loop_mod.State = .{ .gpa = gpa, .cfg = .{}, .core_start = 0, .core_end = 0, .trained_passes = 0, .entry_rank = 0, .lora_rank = 0, .lora_scale = 0.0, .control = false };
++    m.loop = &st;
++
++    // a kept snapshot stamped with the loop on (the keep path stamps `m.loop != null and s.wantsLoop()`)
++    var sa = testStream("a", null);
++    sa.loop_policy = .always;
++    const pa = try ln.placeParts(&k, &sa, 10 * c, 0, 10 * c);
++    try std.testing.expect(pa.kept == null);
++    try testPut(&ln, &sa, 0, 10 * c, pa);
++    var s1: Snap = .{ .id = 1, .at = 8 * c, .base = pa.base, .end = pa.base + 10 * c, .buf = undefined, .part = pa.part, .loop_on = true };
++    try ln.snaps.append(gpa, &s1);
++    try k.keep(1, pa.id, 8 * c);
++    Lanes.releaseFn(&ln, &sa);
++
++    // a stream that does not loop cannot resume it: the flag mismatch refuses the reuse
++    var sb = testStream("b", &s1); // .off: want_loop false, s1.loop_on true
++    const pb = try ln.placeParts(&k, &sb, 12 * c, 1, 9 * c);
++    try std.testing.expect(pb.kept == null and sb.reuse_failed);
++
++    // a stream that does loop resumes it
++    var sc = testStream("c", &s1);
++    sc.loop_policy = .always;
++    const pc = try ln.placeParts(&k, &sc, 12 * c, 2, 9 * c);
++    try std.testing.expect(pc.kept == &s1 and !sc.reuse_failed);
++
++    // with the loop switch off, no stream wants the loop: the same snapshot is now refused
++    m.loop = null;
++    var sd = testStream("d", &s1);
++    const pd = try ln.placeParts(&k, &sd, 10 * c, 3, 10 * c);
++    try std.testing.expect(pd.kept == null and sd.reuse_failed);
++}
++
+ test "TF_DS_KV_SHARD lanes: a live move rewrites the moved Lane and the Snaps inside it" {
+     const c = model.chunk_rows;
+     const gpa = std.testing.allocator;
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index cd6acdc08..8b3d06431 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -969,3 +969,41 @@ test "f32ToBf16Bits matches IEEE-754 RNE rounding" {
+     const nan_bf16 = f32ToBf16Bits(std.math.nan(f32));
+     try std.testing.expect((nan_bf16 & 0x7f80) == 0x7f80 and (nan_bf16 & 0x007f) != 0);
+ }
++
++fn setEnv(name: []const u8, value: ?[]const u8) void {
++    const libc = struct {
++        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++    };
++    var nbuf: [64]u8 = undefined;
++    @memcpy(nbuf[0..name.len], name);
++    nbuf[name.len] = 0;
++    const n: [*:0]const u8 = @ptrCast(&nbuf);
++    if (value) |v| {
++        var vbuf: [64]u8 = undefined;
++        @memcpy(vbuf[0..v.len], v);
++        vbuf[v.len] = 0;
++        const vz: [*:0]const u8 = @ptrCast(&vbuf);
++        _ = libc.setenv(n, vz, 1);
++    } else {
++        _ = libc.unsetenv(n);
++    }
++}
++
++test "TF_DS_LORA_BF16 picks the LoRA dtype: unset is fp32, 1 and true are bf16, anything else stays fp32" {
++    setEnv("TF_DS_LORA_BF16", null);
++    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unset: the bit-exact fp32 path
++    setEnv("TF_DS_LORA_BF16", "1");
++    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    setEnv("TF_DS_LORA_BF16", "true");
++    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    setEnv("TF_DS_LORA_BF16", "0");
++    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    setEnv("TF_DS_LORA_BF16", "");
++    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    setEnv("TF_DS_LORA_BF16", "2");
++    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unknown: the fp32 default
++    setEnv("TF_DS_LORA_BF16", "TRUE");
++    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // exact match only
++    setEnv("TF_DS_LORA_BF16", null); // leave the environment as we found it
++}
+diff --git a/zig/src/families/dsv41/moe_prefill_fp8.zig b/zig/src/families/dsv41/moe_prefill_fp8.zig
+index 86edecdeb..9c1922e6a 100644
+--- a/zig/src/families/dsv41/moe_prefill_fp8.zig
++++ b/zig/src/families/dsv41/moe_prefill_fp8.zig
+@@ -468,3 +468,159 @@ pub fn endVerify(s: cuda.Stream, out: u64, n_elems: usize, r: usize, pl: Plan, t
+     }
+     return verdict;
+ }
++
++// ── 0100 edge cases: the switch's readers, the plan's eligibility, the self-check countdown, the disarm ──
++
++const TestC = struct {
++    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++};
++
++fn envSet(name: [*:0]const u8, value: ?[*:0]const u8) !void {
++    const rc = if (value) |v| TestC.setenv(name, v, 1) else TestC.unsetenv(name);
++    try std.testing.expectEqual(@as(c_int, 0), rc);
++}
++
++fn mkExperts(count: u32, dims: u32, width: u32, k2_gu: [2]u32, k2_d: [2]u32) weights.Experts {
++    return .{
++        .trellis = 0, .gate_ptr = 0, .up_ptr = 0, .down_ptr = 0,
++        .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0,
++        .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0,
++        .count = count, .dims = dims, .width = width,
++        .k2_gu = k2_gu, .k2_d = k2_d,
++        .down_k = width, .down_n = dims,
++    };
++}
++
++fn mkState(verify_left: u32, verified: bool) State {
++    return .{
++        .d = undefined, .mod = undefined, .prep = undefined, .tables = undefined,
++        .compare = undefined, .gu = undefined, .dn = undefined, .sms = 64,
++        .verify_left = verify_left, .verified = verified,
++    };
++}
++
++test "moe prefill fp8 env readers: a flag is exactly \"1\"; a number falls back when it is not one" {
++    const flag = "TF_DS_TEST_MOE_FP8_FLAG";
++    const num = "TF_DS_TEST_MOE_FP8_N";
++    defer {
++        envSet(flag, null) catch {};
++        envSet(num, null) catch {};
++    }
++    try envSet(flag, null);
++    try envSet(num, null);
++    try std.testing.expect(!envFlag(flag)); // unset: off
++    try std.testing.expectEqual(@as(u32, 7), envU32(num, 7)); // unset: the default
++
++    for ([_][:0]const u8{ "0", "2", "-1", "true", "on", " 1", "1 ", "01", "" }) |v| {
++        try envSet(flag, v);
++        try std.testing.expect(!envFlag(flag)); // only the exact "1" arms the flag
++    }
++    try envSet(flag, "1");
++    try std.testing.expect(envFlag(flag));
++
++    try envSet(num, "5");
++    try std.testing.expectEqual(@as(u32, 5), envU32(num, 2));
++    try envSet(num, "0");
++    try std.testing.expectEqual(@as(u32, 0), envU32(num, 2)); // "0" is a number: it reads as 0
++    for ([_][:0]const u8{ "x", "", " 3", "3 ", "2.5", "99999999999999999999" }) |v| {
++        try envSet(num, v);
++        try std.testing.expectEqual(@as(u32, 2), envU32(num, 2)); // not a u32: the default
++    }
++}
++
++test "moe prefill fp8: on unless TF_DS_MOE_PREFILL_FP8=0; PROFILE runs both paths on every call" {
++    // The test tree runs with the TF_DS_* variables unset (the documented build environment): enabled() then
++    // caches "on" — it reads its variable once per process, so a test cannot flip it mid-run.
++    try std.testing.expect(enabled());
++    defer envSet("TF_DS_MOE_PREFILL_FP8_PROFILE", null) catch {};
++    try std.testing.expect(!profileOn()); // unset: not a measurement run
++
++    const orig = state;
++    defer state = orig;
++    state = null;
++    try std.testing.expect(wantsReference()); // first call: the state is built by run(), the reference is taken before it
++    state = mkState(0, false); // the countdown is spent and the self-check never passed
++    try std.testing.expect(!wantsReference());
++
++    try envSet("TF_DS_MOE_PREFILL_FP8_PROFILE", "1");
++    try std.testing.expect(profileOn());
++    try std.testing.expect(wantsReference()); // PROFILE: both paths on every call, whatever the countdown
++    try envSet("TF_DS_MOE_PREFILL_FP8_PROFILE", "0");
++    try std.testing.expect(!wantsReference()); // "0" is not "1": the flag is off again
++    try envSet("TF_DS_MOE_PREFILL_FP8_PROFILE", null);
++    try std.testing.expect(!wantsReference());
++}
++
++test "moe prefill fp8: the first two calls self-check against bf16; a passed check ends the countdown" {
++    try std.testing.expectEqual(@as(u32, 2), default_verify); // TF_DS_MOE_PREFILL_FP8_VERIFY defaults to two
++    try std.testing.expectEqual(@as(f32, 0.996), TOL_COS);
++    try std.testing.expectEqual(@as(f32, 0.08), TOL_RMS);
++
++    const orig = state;
++    defer state = orig;
++    state = mkState(default_verify, false);
++    try std.testing.expect(wantsReference()); // self-check 1 of 2
++    state = mkState(1, false);
++    try std.testing.expect(wantsReference()); // self-check 2 of 2
++    state = mkState(0, false);
++    try std.testing.expect(!wantsReference()); // spent, never verified: the FP8 path stands on its own
++    state = mkState(1, true);
++    try std.testing.expect(!wantsReference()); // verified ends the countdown even with calls left
++}
++
++test "moe prefill fp8: the plan takes only the calls the kernel serves; bf16 serves the rest" {
++    const ex = mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }); // routed K 2, shared K 4
++    // the eligible call: 64..sc_rows rows, 1..32 slots, the stride the pack's dims
++    const p = plan(ex, 256, 8, 128, 7168).?;
++    try std.testing.expectEqualDeep(Plan{ .kg = 2, .kd = 2, .kgs = 4, .kds = 4, .split = 255 }, p); // one shared expert: routed = count - 1
++    // rows: 64 the floor, sc_rows the ceiling
++    try std.testing.expect(plan(ex, 256, 8, 63, 7168) == null);
++    try std.testing.expect(plan(ex, 256, 8, 64, 7168) != null);
++    try std.testing.expect(plan(ex, 256, 8, 256, 7168) != null);
++    try std.testing.expect(plan(ex, 256, 8, 257, 7168) == null);
++    // slots: 1..32
++    try std.testing.expect(plan(ex, 256, 0, 128, 7168) == null);
++    try std.testing.expect(plan(ex, 256, 1, 128, 7168) != null);
++    try std.testing.expect(plan(ex, 256, 32, 128, 7168) != null);
++    try std.testing.expect(plan(ex, 256, 33, 128, 7168) == null);
++    // the stride must be the pack's dims
++    try std.testing.expect(plan(ex, 256, 8, 128, 7169) == null);
++    // dims and width: nonzero multiples of 128
++    try std.testing.expect(plan(mkExperts(256, 129, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 129) == null);
++    try std.testing.expect(plan(mkExperts(256, 7168, 2049, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    try std.testing.expect(plan(mkExperts(256, 7168, 0, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    // experts: 1..1024
++    try std.testing.expect(plan(mkExperts(0, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    try std.testing.expect(plan(mkExperts(1024, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) != null);
++    try std.testing.expect(plan(mkExperts(1025, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    // an odd half-bit count is not a K this kernel takes
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 3, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 5, 8 }), 256, 8, 128, 7168) == null);
++    // K out of 2..5, routed or shared
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 2, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null); // kg = 1
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 12, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null); // kg = 6
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 2, 8 }), 256, 8, 128, 7168) == null); // kd = 1
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 12, 8 }), 256, 8, 128, 7168) == null); // kd = 6
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 2 }, .{ 4, 8 }), 256, 8, 128, 7168) == null); // kgs = 1
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 12 }, .{ 4, 8 }), 256, 8, 128, 7168) == null); // kgs = 6
++    // one shared group with the routed: split == count (no shared expert to carve out)
++    const uni = plan(mkExperts(64, 7168, 2048, .{ 4, 4 }, .{ 4, 4 }), 256, 8, 64, 7168).?;
++    try std.testing.expectEqual(@as(u32, 64), uni.split);
++    try std.testing.expectEqual(@as(u8, 2), uni.kgs);
++    // one expert and a differing shared group would split to 0: refused
++    try std.testing.expect(plan(mkExperts(1, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 64, 7168) == null);
++}
++
++test "moe prefill fp8: a disarmed path takes no plan; the log names the reason" {
++    const orig = armed_state;
++    defer armed_state = orig;
++    try std.testing.expect(armed()); // the tree starts armed
++    try std.testing.expectEqualStrings("dsv41: moe prefill fp8 self-check ok", LOG_ENGAGED);
++    try std.testing.expectEqualStrings("dsv41: moe prefill fp8 DISABLED ->", LOG_DISARMED);
++    disarm("test: a failed self-check"); // what a cos below the tolerance does
++    try std.testing.expect(!armed());
++    // later calls take the bf16 path: no plan, whatever the call's shape
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 128, 7168) == null);
++    try std.testing.expect(plan(mkExperts(256, 7168, 2048, .{ 4, 8 }, .{ 4, 8 }), 256, 8, 64, 7168) == null);
++}
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index ba8c41e8b..1840163c1 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -1923,3 +1923,108 @@ test "the indexer's row blocks are whole 16-row multiples, so every block's view
+     // a chunk that fits in one block is one block, whatever its size
+     try std.testing.expectEqual(@as(usize, 100), indexRowBlock(100, 10));
+ }
++
++// ── 0104 edge cases: the switch's reader and the shared regions ──
++
++const TestC = struct {
++    extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++    extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++};
++
++test "prompt alias: only TF_DS_PROMPT_ALIAS=1 turns the shared regions on" {
++    const orig = alias;
++    defer {
++        alias = orig;
++        _ = TestC.unsetenv("TF_DS_PROMPT_ALIAS");
++    }
++    _ = TestC.unsetenv("TF_DS_PROMPT_ALIAS");
++    alias = false;
++    aliasEnv();
++    try std.testing.expect(!alias); // unset: the served default, off
++    for ([_][:0]const u8{ "0", "2", "true", "on", " 1", "1 ", "" }) |v| {
++        _ = TestC.setenv("TF_DS_PROMPT_ALIAS", v, 1);
++        alias = true; // a value that is not "1" turns it back off
++        aliasEnv();
++        try std.testing.expect(!alias);
++    }
++    _ = TestC.setenv("TF_DS_PROMPT_ALIAS", "1", 1);
++    alias = false;
++    aliasEnv();
++    try std.testing.expect(alias);
++}
++
++test "the prompt pass's cuBLAS row block is the fork's 2048" {
++    try std.testing.expectEqual(@as(usize, 2048), pass_gemm_rows);
++}
++
++test "prompt alias: the shared regions alias every member of a group to one take; off takes each alone" {
++    // A driver whose allocator hands out growing addresses and never fails, so the region logic runs off-device.
++    const FakeCuda = struct {
++        var next: u64 = 0x1000_0000;
++        fn alloc(p: *cuda.abi.DevicePtr, len: usize) callconv(.c) cuda.abi.Result {
++            p.* = next;
++            next += (len + 4095) / 4096 * 4096;
++            return 0;
++        }
++        fn free(_: cuda.abi.DevicePtr) callconv(.c) cuda.abi.Result {
++            return 0;
++        }
++    };
++    var api: cuda.abi.Api = undefined;
++    api.cuMemAlloc_v2 = FakeCuda.alloc;
++    api.cuMemFree_v2 = FakeCuda.free;
++    const drv = cuda.Driver{ .lib = undefined, .api = api };
++
++    // off: each member's field is its own take, at its own address; place() is a no-op
++    {
++        var a = try Arena.init(&drv, 0);
++        defer a.deinit();
++        var r: Regions = .{ .on = false };
++        var p1: u64 = 0xdead;
++        var p2: u64 = 0xdead;
++        var p3: u64 = 0xdead;
++        try r.take(&a, 0, &p1, 1024);
++        try r.take(&a, 0, &p2, 2048);
++        try r.take(&a, 1, &p3, 512);
++        try r.place(&a);
++        try std.testing.expect(p1 != p2 and p2 != p3 and p1 != 0 and p2 != 0 and p3 != 0);
++        // off: each member's bytes are its own arena take (r.used counts only the aliasing mode's members)
++        try std.testing.expectEqual(@as(usize, 3584), a.used);
++        try std.testing.expectEqual(@as(usize, 0), r.used);
++    }
++    // on: every member of a group is pointed at that group's one take, at its largest member's bytes
++    {
++        var a = try Arena.init(&drv, 0);
++        defer a.deinit();
++        var r: Regions = .{ .on = true };
++        var p1: u64 = 0xdead;
++        var p2: u64 = 0xdead;
++        var p3: u64 = 0xdead;
++        try r.take(&a, 0, &p1, 1024); // deferred: the field stays 0 until place()
++        try r.take(&a, 0, &p2, 2048);
++        try r.take(&a, 1, &p3, 512);
++        try std.testing.expect(p1 == 0 and p2 == 0 and p3 == 0);
++        try std.testing.expectEqual(@as(usize, 2048), r.size[0]); // the group's largest member
++        try std.testing.expectEqual(@as(usize, 512), r.size[1]);
++        try std.testing.expectEqual(@as(usize, 3), r.n);
++        try r.place(&a);
++        try std.testing.expect(p1 == p2); // the group's members alias one region
++        try std.testing.expect(p1 != 0 and p3 != 0);
++        try std.testing.expect(p1 != p3);
++        try std.testing.expectEqual(@as(usize, 3584), r.used);
++    }
++    // on: more than 32 members refuse the call rather than overflow the table
++    {
++        var a = try Arena.init(&drv, 0);
++        defer a.deinit();
++        var r: Regions = .{ .on = true };
++        var i: usize = 0;
++        while (i < 32) : (i += 1) {
++            var p: u64 = 0;
++            try r.take(&a, @intCast(i % 5), &p, 128);
++        }
++        try std.testing.expectEqual(@as(usize, 32), r.n);
++        var p: u64 = 0;
++        try std.testing.expectError(error.TooManySharedBuffers, r.take(&a, 0, &p, 128));
++    }
++}
+diff --git a/zig/src/server/auth.zig b/zig/src/server/auth.zig
+index df5904770..f0765515c 100644
+--- a/zig/src/server/auth.zig
++++ b/zig/src/server/auth.zig
+@@ -306,3 +306,28 @@ test "the key file: refused while others can read it, read at 0600, reread after
+     s.checked_ns = null;
+     try std.testing.expectEqualStrings("ci", s.match(a, null, "sk-two").?);
+ }
++
++test "a request without a valid key matches nothing: the 401 gate serves it nothing" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var problem: []const u8 = "";
++    var s = try Store.init(a, &.{ "sk-right", "sk-two" }, "sk-env", null, false, &problem);
++    try std.testing.expect(s.enabled());
++
++    // the right key, from either header: its label (the scheme is case-insensitive, x-api-key needs none)
++    try std.testing.expectEqualStrings("cli-1", s.match(a, "Bearer sk-right", null).?);
++    try std.testing.expectEqualStrings("cli-1", s.match(a, "bearer sk-right", null).?);
++    try std.testing.expectEqualStrings("cli-1", s.match(a, null, "sk-right").?);
++    try std.testing.expectEqualStrings("cli-2", s.match(a, "Bearer sk-two", null).?);
++    try std.testing.expectEqualStrings("env-1", s.match(a, "Bearer sk-env", null).?);
++
++    // everything else matches nothing: wrong key, other scheme, no scheme, no key, empty key, no headers
++    try std.testing.expect(s.match(a, "Bearer sk-wrong", null) == null);
++    try std.testing.expect(s.match(a, "Basic sk-right", null) == null);
++    try std.testing.expect(s.match(a, "sk-right", null) == null);
++    try std.testing.expect(s.match(a, "Bearer", null) == null);
++    try std.testing.expect(s.match(a, "Bearer ", null) == null); // the empty key's digest matches no stored key
++    try std.testing.expect(s.match(a, null, null) == null);
++    try std.testing.expect(s.match(a, null, "sk-wrong") == null);
++}
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 2e3c32643..c6e053188 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -901,3 +901,94 @@ test "a done line's figure prints, or - when the request has none" {
+     try std.testing.expectEqualStrings("2.0", fmtNum(&buf, "{d:.1}", 2.0));
+     try std.testing.expectEqualStrings("-", fmtNum(&buf, "{d:.1}", null));
+ }
++
++/// Pins one TF_DS env var for one test; the policy reader goes through libc getenv, and std has no setenv.
++fn setEnv(name: []const u8, value: ?[]const u8) void {
++    const libc = struct {
++        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
++    };
++    var nbuf: [64]u8 = undefined;
++    @memcpy(nbuf[0..name.len], name);
++    nbuf[name.len] = 0;
++    const n: [*:0]const u8 = @ptrCast(&nbuf);
++    if (value) |v| {
++        var vbuf: [64]u8 = undefined;
++        @memcpy(vbuf[0..v.len], v);
++        vbuf[v.len] = 0;
++        const vz: [*:0]const u8 = @ptrCast(&vbuf);
++        _ = libc.setenv(n, vz, 1);
++    } else {
++        _ = libc.unsetenv(n);
++    }
++}
++
++test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
++    // unset: the default is always, whatever the request thinks or its effort
++    setEnv("TF_DS_LOOP_MODE", null);
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, null));
++    // "always": the loop runs regardless of thinking or effort
++    setEnv("TF_DS_LOOP_MODE", "always");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "low"));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    // "auto": off while not thinking or at low effort, on otherwise (unset effort is not low)
++    setEnv("TF_DS_LOOP_MODE", "auto");
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "xhigh"));
++    // "effort": on only while thinking at high, xhigh or max
++    setEnv("TF_DS_LOOP_MODE", "effort");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "xhigh"));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "max"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "minimal"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
++    // "think": on only while the think block is open (thinking and not low effort)
++    setEnv("TF_DS_LOOP_MODE", "think");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "none"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
++    // "effort_think": think policy only at high effort, off otherwise
++    setEnv("TF_DS_LOOP_MODE", "effort_think");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "max"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
++    // "margin": degrades to off while not thinking or at low effort, margin policy otherwise
++    setEnv("TF_DS_LOOP_MODE", "margin");
++    try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
++    // "effort_margin": margin policy only at high effort, off otherwise
++    setEnv("TF_DS_LOOP_MODE", "effort_margin");
++    try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "xhigh"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
++    // an unknown mode falls back to the always default; the match is exact (case and spacing)
++    setEnv("TF_DS_LOOP_MODE", "bogus");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    setEnv("TF_DS_LOOP_MODE", "AUTO");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "high"));
++    setEnv("TF_DS_LOOP_MODE", " always");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "high"));
++    // an empty value also means the default
++    setEnv("TF_DS_LOOP_MODE", "");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    setEnv("TF_DS_LOOP_MODE", null);
++}
++
++test "the loop policy label names the four policies and falls back to on" {
++    try std.testing.expectEqualStrings("on", loopPolicyLabel(0));
++    try std.testing.expectEqualStrings("off", loopPolicyLabel(1));
++    try std.testing.expectEqualStrings("think", loopPolicyLabel(2));
++    try std.testing.expectEqualStrings("margin", loopPolicyLabel(3));
++    try std.testing.expectEqualStrings("on", loopPolicyLabel(255));
++}
+diff --git a/zig/src/server/shared_cuts_test.zig b/zig/src/server/shared_cuts_test.zig
+index 0f03679df..32a59a0a2 100644
+--- a/zig/src/server/shared_cuts_test.zig
++++ b/zig/src/server/shared_cuts_test.zig
+@@ -200,3 +200,35 @@ test "TF_DS_SHARED_CUTS: off appends today's three cuts, only \"1\" turns the bo
+     try std.testing.expect(prompt_mod.sharedCutsEnabled("1"));
+     for ([_]?[]const u8{ null, "", "0", "2", "on", "true", " 1", "1 " }) |v| try std.testing.expect(!prompt_mod.sharedCutsEnabled(v));
+ }
++
++test "TF_DS_SHARED_CUTS=1: a second prefill plans the same cuts; a prompt with no shared prefix shares none" {
++    var text: ToolBlocks = .{};
++    var backend: harness.Capture = .{};
++    const srv = try start(&text, &backend);
++    defer srv.deinit();
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: errors.Cx = .{ .a = arena.allocator() };
++    const s = try filled(cx.a, 's', S_LEN);
++    const doc = try filled(cx.a, 'd', DOC_LEN);
++
++    var m1 = [_]Value{ try msg(cx.a, "system", s), try msg(cx.a, "user", doc), try msg(cx.a, "user", "task one") };
++    var m_other = [_]Value{ try msg(cx.a, "system", try filled(cx.a, 'x', 1000)), try msg(cx.a, "user", "hello") };
++
++    // the first prefill: the system's end and its ladder, the "[user]" boundary, the shared document's end
++    const first = try cutsOf(srv, &cx, .{ .array = &m1 }, &.{}, true);
++    try std.testing.expectEqualSlices(u32, &.{ 567, 2103, 2615, 2804, 3316 }, first);
++
++    // a second and a third prefill of the same prompt: the same cuts again, in the same order
++    const second = try cutsOf(srv, &cx, .{ .array = &m1 }, &.{}, true);
++    try std.testing.expectEqualSlices(u32, first, second);
++    const third = try cutsOf(srv, &cx, .{ .array = &m1 }, &.{}, true);
++    try std.testing.expectEqualSlices(u32, first, third);
++
++    // a prompt sharing no prefix with it (a different, shorter system): its own plan, and the
++    // document's cuts never appear in it — its render is far too short to reach them
++    const other = try cutsOf(srv, &cx, .{ .array = &m_other }, &.{}, true);
++    try std.testing.expect(!std.mem.eql(u32, other, first));
++    try std.testing.expect(std.mem.indexOfScalar(u32, other, 3316) == null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, other, 2804) == null);
++}

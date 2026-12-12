@@ -1,0 +1,290 @@
+From 7db47bc0f6f0bcabfb192f9d15ce05dc2447c4f0 Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:22:06 -0800
+Subject: [PATCH] dsv41 loop: per-pass confidence probe and post-loop
+ confidence diagnostics (0142)
+
+Under TF_DS_LOOP_CONFIDENCE_DEBUG on a confidence-gated loop, every loop
+pass's core-exit hidden state gets the head and its gathered logits land
+in a per-pass scratch (Round.conf_pass_logits, [cfg.depth][round_rows,
+vocab] on the device, mirrored on the host): the gate's diagnostics now
+log each pass's min/mean confidence and the per-row curves (probe, post,
+pass0-3), the replayed round's post-loop confidences (the drawn tokens'
+actual confidence) with their delta over the probe confidences, and
+aggregates every 256 rounds (post_mean, delta_mean, rows_up, pass_means).
+
+The probe runs on the full-head path alone (a replay round's fast_head_k
+is 0), so a graph capture's kernel sequence stays deterministic per key.
+What the probe reads is the core-exit hidden state: LoopCD and the coda
+refine the final logits on top of the last pass, not these.
+---
+ zig/src/families/dsv41/lanes.zig | 113 ++++++++++++++++++++++++++++++-
+ zig/src/families/dsv41/model.zig |  29 ++++++++
+ zig/src/families/dsv41/round.zig |  26 +++++++
+ 3 files changed, 166 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index a70d0bbf8..6772ee759 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -567,6 +567,17 @@ pub const Lanes = struct {
+     evict_order: EvictOrder = .due, // TF_DS_EVICT_ORDER (0132): the kept states' victims' order (rank 0's placements)
+     conf_skips: u64 = 0, // TF_DS_LOOP's confidence gate (Track-2A): rounds skipped at T=1 (every row confident)
+     conf_replays: u64 = 0, //   ...and rounds replayed at full depth (a row's top-1 fell below the threshold)
++    // 0142: the gate's confidence metrics (TF_DS_LOOP_CONFIDENCE_DEBUG's aggregates, every 256 rounds): the
++    // replayed rounds' post-loop confidences (the drawn tokens' actual confidence), their delta over the probe
++    // confidences (did looping raise confidence at all), and each loop pass's core-exit probe curve
++    conf_post_sum: f64 = 0,
++    conf_post_n: u64 = 0,
++    conf_delta_sum: f64 = 0,
++    conf_delta_n: u64 = 0,
++    conf_rows_up: u64 = 0,
++    conf_pass_sum: [loop_mod.max_depth]f64 = @splat(0),
++    conf_pass_n: [loop_mod.max_depth]u64 = @splat(0),
++    conf_pass_min: [loop_mod.max_depth]f64 = @splat(std.math.inf(f64)),
+     rows: redraw.Rows = .{}, // the logits rows a redraw may read (structured output)
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+@@ -1538,8 +1549,9 @@ pub const Lanes = struct {
+         const V = m.vocab;
+         if (gate_probe) {
+             // the gate's decision goes out before either branch runs, so both ranks agree on the round's fate
+-            const conf_tau = m.loop.?.cfg.conf_threshold;
+-            const conf_dbg = m.loop.?.cfg.conf_debug;
++            const cfg = m.loop.?.cfg;
++            const conf_dbg = cfg.conf_debug;
++            const conf_tau = cfg.conf_threshold;
+             // a round's row confidences in row order; the diagnostics read every row, the production path
+             // stops at the first low one (gateStats' full_scan)
+             var confs: [round.max_rows]f64 = undefined;
+@@ -1570,11 +1582,88 @@ pub const Lanes = struct {
+                     conf_tau,
+                     if (gs.replay) "replay" else "skip",
+                 });
++                logRowConfs(self.conf_skips + self.conf_replays, "probe", n_rows, confs[0..n_rows]);
++            }
++            if (conf_dbg and gs.replay) {
++                // 0142: did looping raise the rows' confidence? The replayed round's final logits (LoopCD and
++                // the coda included) give the post-loop confidences the drawn tokens actually had; the per-pass
++                // probe gives each pass's core-exit curve — where the confidence saturates.
++                var post_confs: [round.max_rows]f64 = undefined;
++                var post_sum: f64 = 0.0;
++                var post_min = std.math.inf(f64);
++                var delta_sum: f64 = 0.0;
++                var rows_up: u64 = 0;
++                for (0..n_rows) |i| {
++                    post_confs[i] = rowConfidence(logits[i * V ..][0..V]);
++                    post_sum += post_confs[i];
++                    post_min = @min(post_min, post_confs[i]);
++                    const delta = post_confs[i] - confs[i];
++                    delta_sum += delta;
++                    if (post_confs[i] > confs[i]) rows_up += 1;
++                }
++                self.conf_post_sum += post_sum;
++                self.conf_post_n += n_rows;
++                self.conf_delta_sum += delta_sum;
++                self.conf_delta_n += n_rows;
++                self.conf_rows_up += rows_up;
++                std.log.info("dsv41-loop: confidence gate round {d}: post_min_conf={d:.4} post_mean_conf={d:.4} delta_mean={d:.4} rows_up={d}/{d}", .{
++                    self.conf_skips + self.conf_replays,
++                    post_min,
++                    post_sum / @as(f64, @floatFromInt(n_rows)),
++                    delta_sum / @as(f64, @floatFromInt(n_rows)),
++                    rows_up,
++                    n_rows,
++                });
++                logRowConfs(self.conf_skips + self.conf_replays, "post", n_rows, post_confs[0..n_rows]);
++                if (m.rd.conf_pass_probe) {
++                    const n_passes = cfg.depth;
++                    const pass_logits = try m.roundConfPassLogits(n_rows, n_passes);
++                    const stride = m.eng.round_rows * V;
++                    for (0..n_passes) |p| {
++                        var p_confs: [round.max_rows]f64 = undefined;
++                        var p_sum: f64 = 0.0;
++                        var p_min = std.math.inf(f64);
++                        for (0..n_rows) |i| {
++                            p_confs[i] = rowConfidence(pass_logits[p * stride + i * V ..][0..V]);
++                            p_sum += p_confs[i];
++                            p_min = @min(p_min, p_confs[i]);
++                        }
++                        self.conf_pass_sum[p] += p_sum;
++                        self.conf_pass_n[p] += n_rows;
++                        self.conf_pass_min[p] = @min(self.conf_pass_min[p], p_min);
++                        std.log.info("dsv41-loop: confidence gate round {d}: pass {d} min_conf={d:.4} mean_conf={d:.4}", .{
++                            self.conf_skips + self.conf_replays,
++                            p,
++                            p_min,
++                            p_sum / @as(f64, @floatFromInt(n_rows)),
++                        });
++                        var tag_buf: [8]u8 = undefined;
++                        const tag = std.fmt.bufPrint(&tag_buf, "pass{d}", .{p}) catch "pass?";
++                        logRowConfs(self.conf_skips + self.conf_replays, tag, n_rows, p_confs[0..n_rows]);
++                    }
++                }
+             }
+             const tot = self.conf_skips + self.conf_replays;
+             if (tot % 256 == 0) {
+                 const spct = 100.0 * @as(f64, @floatFromInt(self.conf_skips)) / @as(f64, @floatFromInt(tot));
+                 std.log.info("dsv41-loop: confidence gate stats: skips={d} replays={d} skip_pct={d:.1}% (threshold={d:.3})", .{ self.conf_skips, self.conf_replays, spct, conf_tau });
++                // 0142's aggregates on their own line (the 0140 lines keep their formats for the parser)
++                if (self.conf_delta_n > 0) {
++                    var pass_means: [loop_mod.max_depth]f64 = @splat(0);
++                    for (0..loop_mod.max_depth) |p| {
++                        if (self.conf_pass_n[p] > 0) pass_means[p] = self.conf_pass_sum[p] / @as(f64, @floatFromInt(self.conf_pass_n[p]));
++                    }
++                    std.log.info("dsv41-loop: confidence gate metrics: post_mean={d:.4} delta_mean={d:.4} rows_up={d}/{d} pass_means=[{d:.4},{d:.4},{d:.4},{d:.4}]", .{
++                        self.conf_post_sum / @as(f64, @floatFromInt(self.conf_post_n)),
++                        self.conf_delta_sum / @as(f64, @floatFromInt(self.conf_delta_n)),
++                        self.conf_rows_up,
++                        self.conf_delta_n,
++                        pass_means[0],
++                        pass_means[1],
++                        pass_means[2],
++                        pass_means[3],
++                    });
++                }
+             }
+         }
+         for (windows, out, 0..) |w, *o, k| {
+@@ -1625,6 +1714,26 @@ pub const Lanes = struct {
+         return 1.0 / sum;
+     }
+ 
++    /// 0142: the diagnostics' per-row confidence list ("[0.5123,0.6201,...]") for offline distribution
++    /// statistics (median/mode/histogram); max_rows bounds it, the buffer never truncates.
++    fn confList(confs: []const f64, buf: []u8) []const u8 {
++        var out: usize = 0;
++        out += (std.fmt.bufPrint(buf[out..], "[", .{}) catch return "?").len;
++        for (confs, 0..) |c, i| {
++            if (i > 0) out += (std.fmt.bufPrint(buf[out..], ",", .{}) catch return buf[0..out]).len;
++            out += (std.fmt.bufPrint(buf[out..], "{d:.4}", .{c}) catch return buf[0..out]).len;
++        }
++        out += (std.fmt.bufPrint(buf[out..], "]", .{}) catch return buf[0..out]).len;
++        return buf[0..out];
++    }
++
++    /// 0142: one diagnostic round's per-row confidences on their own line (the 0140 round line keeps its format).
++    fn logRowConfs(round_id: u64, tag: []const u8, n: usize, confs: []const f64) void {
++        var buf: [512]u8 = undefined;
++        const list = confList(confs[0..n], &buf);
++        std.log.info("dsv41-loop: confidence gate round {d}: {s}_confs rows={s}", .{ round_id, tag, list });
++    }
++
+     /// The gate's decision over a round's row confidences (0140): replay when any row falls below tau. With
+     /// full_scan (TF_DS_LOOP_CONFIDENCE_DEBUG) every row is read for the min/mean diagnostics; without it the
+     /// scan stops at the first low row — the production path's cost, and min/mean then cover only the rows read.
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index abcd5a0c8..265e462ca 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -191,6 +191,7 @@ pub const Model = struct {
+     ids64: []i64,
+     vocab: usize,
+     logits: []f32, // round.max_rows rows of logits on the host
++    conf_pass_host: []f32 = &.{}, // 0142: the per-pass confidence probe's logits ([cfg.depth][round_rows, vocab] on the host; empty unless the gated loop runs with TF_DS_LOOP_CONFIDENCE_DEBUG)
+     amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
+     amax_host: [round.max_rows]u32 = undefined,
+     top_vals: u64, // f32 [round.max_rows * 64]: GPU top candidates (roundTopCandidates)
+@@ -555,6 +556,11 @@ pub const Model = struct {
+         m.ids64 = try a.alloc(i64, chunk_rows);
+         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
++        // 0142: the per-pass confidence probe's host storage (only the diagnostics' configuration pays for it):
++        // [cfg.depth][round_rows, vocab], mirroring the device blocks round.zig's probe writes
++        if (m.loop) |lp| {
++            if (lp.cfg.gated and lp.cfg.conf_debug) m.conf_pass_host = try a.alloc(f32, lp.cfg.depth * o.round_rows * m.vocab);
++        }
+         if (mode != .off or window != pool) m.notePlan(mode, pl);
+         return m;
+     }
+@@ -1650,6 +1656,12 @@ pub const Model = struct {
+         const t0 = m.now();
+         m.rd.loop_on = loop_on;
+         m.rd.fast_head_k = fast_head_k;
++        // 0142: the per-pass confidence probe — a gated loop's rounds under TF_DS_LOOP_CONFIDENCE_DEBUG, on the
++        // full-head path alone (the gate's replay rounds always run fast_head_k = 0, so the flag is off only for
++        // fast-head rounds, which keep the packed head's kernel sequence the graph capture expects)
++        var conf_probe = false;
++        if (m.loop) |lp| conf_probe = lp.cfg.gated and lp.cfg.conf_debug;
++        m.rd.conf_pass_probe = loop_on and fast_head_k == 0 and conf_probe;
+         try round.forward(e, &m.rd, &m.ch, &m.caches, m.rings, if (m.eh) |*x| x else null, &.{}, rows, m.request_cap, null, if (m.graphs) |*g| g else null);
+         if (m.prof) {
+             m.t_enqueue = m.now() - t0;
+@@ -1817,6 +1829,23 @@ pub const Model = struct {
+         return m.logits[0 .. R * m.vocab];
+     }
+ 
++    /// 0142: the per-pass confidence probe's logits on the host: pass p's gathered head rows (R rows of the
++    /// vocabulary), one DtoH per pass, after the round's forward completed. The host view is
++    /// [n_passes][round_rows, vocab]: pass p's row r at p * round_rows * vocab + r * vocab.
++    pub fn roundConfPassLogits(m: *Model, R: usize, n_passes: usize) ![]const f32 {
++        const d = m.ctx.d;
++        try m.stream.synchronize();
++        const stride = m.eng.round_rows * m.vocab;
++        for (0..n_passes) |p| {
++            try d.check(d.api.cuMemcpyDtoH_v2(
++                m.conf_pass_host[p * stride ..].ptr,
++                m.rd.conf_pass_logits + @as(u64, @intCast(p * stride * 4)),
++                R * m.vocab * 4,
++            ), "cuMemcpyDtoH");
++        }
++        return m.conf_pass_host[0 .. n_passes * stride];
++    }
++
+     /// One row of the round's logits on the host, in logits[0..vocab] (a redraw after a round drawn on the device).
+     pub fn rowLogitsHost(m: *Model, row: usize) ![]const f32 {
+         const d = m.ctx.d;
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index c13d043c5..e4a11859b 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -209,6 +209,12 @@ pub const Round = struct {
+     taps: u64, // bf16 [R, taps * D]
+     // Per-request recurrent-loop flag for the dual-graph capture: carried in Graphs.Key.mode bit 7.
+     loop_on: bool = true,
++    // 0142: the per-pass confidence probe (TF_DS_LOOP_CONFIDENCE_DEBUG on a confidence-gated loop): every pass's
++    // core-exit hidden state gets the head, and the gathered logits land in conf_pass_logits ([cfg.depth][R, vocab]
++    // fp32, allocated only when the probe can run) for the gate's per-pass confidence curve. verifyMode sets the
++    // flag per round; the stretch reads it.
++    conf_pass_probe: bool = false,
++    conf_pass_logits: u64 = 0,
+     // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
+     wo_suh: []u64,
+     sink: tri_hc.Sink,
+@@ -431,6 +437,11 @@ pub const Round = struct {
+         rd.hl = try a.take(R * w.head.n * 4);
+         rd.hg = try a.take(e.world * R * hh * 4);
+         rd.logits = try a.take(R * e.world * hh * 4);
++        rd.conf_pass_logits = 0;
++        if (e.loop) |lp| {
++            // 0142: the probe's per-pass logit blocks (only the diagnostics' configuration pays for them)
++            if (lp.cfg.gated and lp.cfg.conf_debug) rd.conf_pass_logits = try a.take(lp.cfg.depth * R * e.world * hh * 4);
++        }
+         rd.head_local_topk = try a.take(e.world * max_rows * 2 * head_topk_k * 4);
+         rd.fast_head_k = 0;
+         rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
+@@ -1829,6 +1840,21 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
+                     try tri_basic.hcPost(t, gp, h, rd.post, rd.comb, h, e.world, R, d);
+                     pending = null;
+                 }
++                if (rd.conf_pass_probe) {
++                    // 0142: this pass's core-exit confidence probe — the head over the pass's hidden state, gathered
++                    // across ranks into the pass's block of conf_pass_logits. The final head recomputes xc/hl/hg after
++                    // the loop, so reusing them here is safe; the flag is only set on the full-head path (a replay
++                    // round's fast_head_k is 0), and the per-pass block stride is the engine's fixed round_rows, so
++                    // rounds of different row counts never overlap. What the probe reads is the core-exit hidden
++                    // state: LoopCD and the coda refine the final logits on top of the last pass, not these.
++                    const hn_p: usize = w.head.n;
++                    const hh_p: usize = if (e.two) |tw| tw.hw[0] + tw.hw[1] else hn_p;
++                    try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
++                    try prompt.grouped(e, ch, R, &.{w.head}, &.{rd.xc}, &.{d}, &.{rd.hl}, &.{hn_p}, &.{.f32});
++                    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn_p);
++                    const dst_p = rd.conf_pass_logits + @as(u64, @intCast(p)) * @as(u64, @intCast(e.round_rows * e.world * hh_p * 4));
++                    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh_p * 4, hh_p * 4, dst_p + k * hh_p * 4, e.world * hh_p * 4, hh_p * 4, R);
++                }
+                 if (lp.cfg.omega != 0.0) {
+                     if (lp.cfg.cd_ref == .first and p == 0) {
+                         try e.ops.copyRows(e.s, h, row_h, lp.rd_s_first, row_h, row_h, R);
+-- 
+2.56.1
+

@@ -1,0 +1,547 @@
+# 0101-linear-fp8.patch — FP8 E4M3 prompt GEMMs for dsv41's five MLA linear projections.
+# Port of zig/patches/0079-linear-fp8.patch from MykhailoTamarin/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+# (develop @ ddad77021, "+2.5-7.2% prefill"), renumbered and re-anchored for this fork: their prompt.zig hunk
+# assumed a different ws-initializer shape; here it adds .xq/.sa FP8 row buffers to this series' single-line
+# initializer (see the PR body). Applied by zig/Dockerfile with git apply; do not edit.
+#
+# TF_DS_LINEAR_FP8 (default OFF; =1 enables on both ranks): E4M3 quantization of xh plus per-row scales for the
+# prompt-phase MLA projections, via zig/kernels/cuda/dense_fp8.cu (ExLlamaV3-derived, MIT). Depends on 0100
+# (includes its moe_prefill_fp8.cuh and shares the self-check/disarm machinery). Self-checks vs bf16
+# (cos ~0.9998) and disarms on failure; not bit-identical to bf16.
+# Author: MykhailoTamarin (https://github.com/MykhailoTamarin); re-anchor for this fork by Archmonger.
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index a2b22d344..f328e3742 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -34,6 +34,7 @@ const kernels = [_]Kernel{
+     .{ .name = "dsv41_shard", .flags = torch_ops }, // ours: TF_DS_KV_SHARD's fetch and select byte movers (GLM 0118 port)
+     .{ .name = "dsv41_rdma", .src = "dsv41/rdma_gather", .flags = &.{"-O3"} }, // ours: the decode gathers' RDMA kernel pair
+     .{ .name = "moe_prefill_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 routed-MoE prefill (TF_DS_MOE_PREFILL_FP8)
++    .{ .name = "dense_fp8", .flags = &.{"-O3"} }, // ours: the FP8 E4M3 dense MLA projections (TF_DS_LINEAR_FP8)
+     .{ .name = "dsv41_port", .flags = torch_ops, .opt_in = true }, // ours: the GLM port's spill block staging (port_kernels.zig; fetch/select/union are dsv41_shard)
+ };
+ 
+diff --git a/zig/kernels/cuda/dense_fp8.cu b/zig/kernels/cuda/dense_fp8.cu
+new file mode 100644
+index 000000000..49c6f38fd
+--- /dev/null
++++ b/zig/kernels/cuda/dense_fp8.cu
+@@ -0,0 +1,277 @@
++// FP8 E4M3 dense (EXL3 MLA projection) prefill for the DeepSeek-V4.1 (dsv41) engine.
++//
++// The five MLA projections run the AOT Triton bf16 `_gemm` (X/W fp16, fused post-Hadamard + svh). This
++// kernel is the same arithmetic on E4M3 tensor cores (mma.sync m16n8k32.e4m3):
++//   xh        fp16 [M, K]  the engine's rot_in output (fp16(((x * suh) H) / sqrt(128)))
++//   W         EXL3 mul1 trellis, decoded by dq_dispatch (the same fp16 values every other EXL3 path uses)
++//   out[m,n]  = H(raw)[n] * (1/sqrt(128)) * sa[m] * svh[n],  raw = (xh / sa[m]) . W
++// The weight values themselves are in [-3.95, +3.95] (zero weight scaling needed), so B is the trellis
++// decoded straight to E4M3; A is quantized per row (max |xh| / 448) by tf_dense_fp8_quant.
++//
++// Structurally this is moe_prefill_fp8.cuh's dn_kernel_fp8 without the routing: one CTA is a 128-row x
++// 128-column output tile, a warp decodes its 16-column trellis tile once per k16 and feeds it to the 8
++// row blocks; the epilogue reuses the k-loop's smem as a 64-row fp32 tile and runs had_ff_post.
++//
++// Attribution: the trellis decode, Hadamard and MMA helpers are moe_prefill_fp8.cuh's (vLLM kit /
++// ExLlamaV3, MIT, Turboderp).
++
++#include "moe_prefill_fp8.cuh"
++
++namespace dsv41_tc {
++
++// One 128-row x 128-column tile: the dn_kernel_fp8 loop (3-stage k64 cp.async, 8 warps, 2 CTAs/SM).
++template <int BITS>
++__device__ __forceinline__ void dense_fp8_body(const uint32_t* __restrict__ words, int k, int n,
++                                               long s0, long s1,
++                                               const uint8_t* __restrict__ xq, const float* __restrict__ sa,
++                                               const half* __restrict__ svh, void* __restrict__ out,
++                                               int out_f32, long os, int m)
++
++{
++    constexpr int kTileB = 32 * BITS;      // bytes of one 16x16 trellis tile
++    constexpr int kRowB = 8 * kTileB;      // 8 tiles of one k16 row (128 columns)
++    constexpr int kStageB = 4 * kRowB;     // 4 k16 = one 64-element half-k-block
++    constexpr int kChunksRow = kRowB / 16;
++    constexpr int kMt = kMt2Fp8;           // 128 rows
++    constexpr int kStages = 3;
++    constexpr int kStageA = kMt * 64;      // 128 rows x 64 e4m3 bytes
++    constexpr int kA = kStages * kStageA;
++
++    extern __shared__ __align__(16) char smem[];
++    char* sA = smem;
++    char* sB = smem + kA;
++
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int row0 = blockIdx.x * kMt;
++    const int col0 = blockIdx.y * 128;
++    const int nrows = min(kMt, m - row0);
++    if (nrows <= 0) return;
++    const int mblocks = (nrows + 15) >> 4;
++    const int kblocks = k >> 6;            // 64-element half-k-blocks
++    const int nb = col0 >> 7;
++
++    auto load = [&](int hk, int stage) {
++        char* a_dst = sA + stage * kStageA;
++        #pragma unroll
++        for (int q = threadIdx.x; q < kMt * 4; q += kThreads) {
++            const int r = q >> 2;
++            const int c = q & 3;
++            if (r < nrows) cp_async(a_dst + a_off_fp8_hk(r, c), xq + (size_t) (row0 + r) * k + hk * 64 + c * 16);
++        }
++        char* b_dst = sB + stage * kStageB;
++        for (int q = threadIdx.x; q < 4 * kChunksRow; q += kThreads) {
++            const int kk = q / kChunksRow;
++            const int j = q - kk * kChunksRow;
++            const size_t src = (size_t) (hk * 4 + kk) * s0 + (size_t) nb * s1 + j * 4;
++            cp_async(b_dst + kk * kRowB + j * 16, words + src);
++        }
++    };
++
++    FragC acc[kMt / 16][2];
++    #pragma unroll
++    for (int mb = 0; mb < kMt / 16; ++mb) {
++        acc[mb][0] = {};
++        acc[mb][1] = {};
++    }
++
++    load(0, 0);
++    cp_async_fence();
++    if (kblocks > 1) load(1, 1);
++    cp_async_fence();
++
++    for (int hk = 0; hk < kblocks; ++hk) {
++        if (hk + 2 < kblocks) load(hk + 2, (hk + 2) % kStages);
++        cp_async_fence();
++        cp_async_wait<2>();
++        __syncthreads();
++        const int st = hk % kStages;
++        const char* a = sA + st * kStageA;
++        const char* b = sB + st * kStageB;
++        #pragma unroll
++        for (int k32 = 0; k32 < 2; ++k32) {
++            FragB fb0_lo, fb1_lo, fb0_hi, fb1_hi;
++            dq_dispatch<BITS, kCbMcg>(reinterpret_cast<const uint32_t*>(b + (2 * k32 + 0) * kRowB + warp * kTileB),
++                                      lane << 3, fb0_lo, fb1_lo);
++            const uint32_t d0_0 = pack_fragb_e4m3(fb0_lo);
++            const uint32_t d1_0 = pack_fragb_e4m3(fb1_lo);
++            dq_dispatch<BITS, kCbMcg>(reinterpret_cast<const uint32_t*>(b + (2 * k32 + 1) * kRowB + warp * kTileB),
++                                      lane << 3, fb0_hi, fb1_hi);
++            const uint32_t d0_1 = pack_fragb_e4m3(fb0_hi);
++            const uint32_t d1_1 = pack_fragb_e4m3(fb1_hi);
++            #pragma unroll
++            for (int mb = 0; mb < kMt / 16; ++mb) {
++                if (mb < mblocks) {
++                    uint32_t fa[4];
++                    ldsm4_u32(fa, a + a_off_fp8_hk(mb * 16 + (lane & 15), 2 * k32 + (lane >> 4)));
++                    // one n8 tile's two k16 halves: frag0/frag1 of a decoded tile are its two n8 columns
++                    ptx_mma_m16n8k32_e4m3(fa, d0_0, d0_1, acc[mb][0]);
++                    ptx_mma_m16n8k32_e4m3(fa, d1_0, d1_1, acc[mb][1]);
++                }
++            }
++        }
++        __syncthreads();
++    }
++    cp_async_wait<0>();
++
++    // Epilogue: raw -> smem (2 x 64-row halves), H(raw)/sqrt(128) * svh * sa[row] -> out.
++    float* C = reinterpret_cast<float*>(smem);
++    const half* __restrict__ svh4 = svh + col0 + 4 * lane;
++    #pragma unroll
++    for (int hm = 0; hm < 2; ++hm) {
++        if (hm * 4 >= mblocks) break;
++        if (hm) __syncthreads();
++        #pragma unroll
++        for (int dm = 0; dm < 4; ++dm) {
++            const int mb = hm * 4 + dm;
++            if (mb < mblocks) {
++                const int r0 = dm * 16 + (lane >> 2);
++                #pragma unroll
++                for (int nt = 0; nt < 2; ++nt) {
++                    const int c = warp * 16 + nt * 8 + (lane & 3) * 2;
++                    *reinterpret_cast<float2*>(C + r0 * kCpitch + c) = make_float2(acc[mb][nt][0], acc[mb][nt][1]);
++                    *reinterpret_cast<float2*>(C + (r0 + 8) * kCpitch + c) = make_float2(acc[mb][nt][2], acc[mb][nt][3]);
++                }
++            }
++        }
++        __syncthreads();
++        #pragma unroll 2
++        for (int i = 0; i < kRowsW2; ++i) {
++            const int rl = kRowsW2 * warp + i;
++            const int r = hm * 64 + rl;
++            if (r >= nrows) continue;
++            float4 v = had_ff_post(*reinterpret_cast<const float4*>(C + rl * kCpitch + 4 * lane), svh4, lane);
++            const float s = sa[row0 + r];
++            v.x *= s;
++            v.y *= s;
++            v.z *= s;
++            v.w *= s;
++            if (out_f32) {
++                *reinterpret_cast<float4*>(reinterpret_cast<float*>(out) + (size_t) (row0 + r) * os + col0 + 4 * lane) = v;
++            } else {
++                __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
++                __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
++                uint2 raw = make_uint2(*reinterpret_cast<uint32_t*>(&b01), *reinterpret_cast<uint32_t*>(&b23));
++                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t) (row0 + r) * os + col0 + 4 * lane) = raw;
++            }
++        }
++    }
++}
++
++}  // namespace dsv41_tc
++
++// The trellis-decode template argument is bits/value (l.k2 / 2): ours is 1 (mul1, 1 bit).
++#define TF_DENSE_ARGS const uint32_t* words, int k, int n, long s0, long s1, \
++    const uint8_t* xq, const float* sa, const half* svh, void* out, int out_f32, long os, int m
++#define TF_DENSE_ONE(BITS) \
++    extern "C" __global__ void __launch_bounds__(dsv41_tc::kThreads, 2) tf_dense_fp8_gemm_##BITS(TF_DENSE_ARGS) \
++    { dsv41_tc::dense_fp8_body<BITS>(words, k, n, s0, s1, xq, sa, svh, out, out_f32, os, m); }
++TF_DENSE_ONE(1)
++TF_DENSE_ONE(2)
++TF_DENSE_ONE(3)
++TF_DENSE_ONE(4)
++TF_DENSE_ONE(5)
++TF_DENSE_ONE(6)
++
++// xh fp16 [m, k] -> xq e4m3 [m, k] with one scale a row (max |xh| / 448). The bytes are stored in the
++// m16n8k32 A-fragment k-order perm_a_16 makes (as the FP8 MoE path stores its rotated inputs), so the GEMM's
++// ldmatrix finds the fragment without a shuffle. One warp a row, 128 columns an iteration.
++extern "C" __global__ void __launch_bounds__(256)
++tf_dense_fp8_quant(const __half* __restrict__ xh, int k, int m, uint8_t* __restrict__ xq, float* __restrict__ sa)
++{
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    const int row = blockIdx.x * 8 + warp;
++    if (row >= m) return;
++    const __half* x = xh + (size_t) row * k;
++    uint8_t* q = xq + (size_t) row * k;
++    float mx = 0.0f;
++    for (int i = lane * 4; i < k; i += 128) {
++        const uint2 raw = *reinterpret_cast<const uint2*>(x + i);
++        const half2_uint32 a(raw.x), b(raw.y);
++        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(__low2float(a.as_half2)), fabsf(__high2float(a.as_half2))),
++                             fmaxf(fabsf(__low2float(b.as_half2)), fabsf(__high2float(b.as_half2)))));
++    }
++    #pragma unroll
++    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
++    const float sc = fmaxf(mx * (1.0f / 448.0f), 1e-7f);
++    if (lane == 0) sa[row] = sc;
++    const float inv = 1.0f / sc;
++    for (int i = lane * 4; i < k; i += 128) {
++        const uint2 raw = *reinterpret_cast<const uint2*>(x + i);
++        const half2_uint32 a(raw.x), b(raw.y);
++        const float v0 = __low2float(a.as_half2) * inv;
++        const float v1 = __high2float(a.as_half2) * inv;
++        const float v2 = __low2float(b.as_half2) * inv;
++        const float v3 = __high2float(b.as_half2) * inv;
++        const uint16_t q0 = dsv41_tc::cvt_f16x2_e4m3x2(__floats2half2_rn(v0, v1));
++        const uint16_t q1 = dsv41_tc::cvt_f16x2_e4m3x2(__floats2half2_rn(v2, v3));
++        const uint32_t v = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
++#ifdef TF_DENSE_NATURAL_A
++        *reinterpret_cast<uint32_t*>(q + i) = v;
++#else
++        *reinterpret_cast<uint32_t*>(q + i) = dsv41_tc::perm_a_16(v, lane);
++#endif
++    }
++}
++
++// out[0] max |a-b| / max |b|, out[1] rms(a-b) / rms(b), out[2] non-finite, out[3] cos(a,b); a candidate, b reference.
++// is_f32: 1 fp32, 0 bf16. One block.
++extern "C" __global__ void __launch_bounds__(1024)
++tf_dense_fp8_compare(const void* __restrict__ a, const void* __restrict__ b, long long n, int is_f32, float* __restrict__ out)
++{
++    __shared__ double sm[7][32];
++    double mx = 0.0, mref = 0.0, sd = 0.0, sr = 0.0, bad = 0.0, sa = 0.0, sab = 0.0;
++    for (long long q = blockIdx.x * blockDim.x + threadIdx.x; q < n; q += (long long) gridDim.x * blockDim.x) {
++        double x, y;
++        if (is_f32) {
++            x = (double) static_cast<const float*>(a)[q];
++            y = (double) static_cast<const float*>(b)[q];
++        } else {
++            x = (double) __bfloat162float(static_cast<const __nv_bfloat16*>(a)[q]);
++            y = (double) __bfloat162float(static_cast<const __nv_bfloat16*>(b)[q]);
++        }
++        if (!isfinite(x) || !isfinite(y)) {
++            bad += (!isfinite(x) || isfinite(x) != isfinite(y)) ? 1.0 : 0.0;
++            continue;
++        }
++        const double d = fabs(x - y);
++        mx = fmax(mx, d);
++        mref = fmax(mref, fabs(y));
++        sd += d * d;
++        sr += y * y;
++        sa += x * x;
++        sab += x * y;
++    }
++    const int lane = threadIdx.x & 31;
++    const int warp = threadIdx.x >> 5;
++    #pragma unroll
++    for (int d = 16; d > 0; d >>= 1) {
++        mx = fmax(mx, __shfl_down_sync(0xffffffffu, mx, d));
++        mref += __shfl_down_sync(0xffffffffu, mref, d);
++        sd += __shfl_down_sync(0xffffffffu, sd, d);
++        sr += __shfl_down_sync(0xffffffffu, sr, d);
++        bad += __shfl_down_sync(0xffffffffu, bad, d);
++        sa += __shfl_down_sync(0xffffffffu, sa, d);
++        sab += __shfl_down_sync(0xffffffffu, sab, d);
++    }
++    if (lane == 0) {
++        sm[0][warp] = mx;
++        sm[1][warp] = mref;
++        sm[2][warp] = sd;
++        sm[3][warp] = sr;
++        sm[4][warp] = bad;
++        sm[5][warp] = sa;
++        sm[6][warp] = sab;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        double t[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
++        const int nw = blockDim.x >> 5;
++        for (int w = 0; w < nw; ++w) for (int j = 0; j < 7; ++j) t[j] += sm[j][w];
++        out[0] = (float) (t[0] / (t[1] > 0.0 ? t[1] : 1e-30));
++        out[1] = (float) sqrt(t[2] / (t[3] > 0.0 ? t[3] : 1e-30));
++        out[2] = (float) t[4];
++        out[3] = (float) (t[6] / sqrt((t[5] > 0.0 ? t[5] : 1e-30) * (t[3] > 0.0 ? t[3] : 1e-30)));
++    }
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index b969c47da..c5feadf55 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -35,6 +35,8 @@ pub const dsv41_torch: []const u8 = if (available) &Blob("fatbin_dsv41_torch").b
+ pub const dsv41_shard: []const u8 = if (available) &Blob("fatbin_dsv41_shard").bytes else &.{};
+ pub const dsv41_rdma: []const u8 = if (available) &Blob("fatbin_dsv41_rdma").bytes else &.{};
+ pub const moe_prefill_fp8: []const u8 = if (available) &Blob("fatbin_moe_prefill_fp8").bytes else &.{};
++/// The FP8 E4M3 dense MLA projections (dense_fp8.cu; TF_DS_LINEAR_FP8, default off).
++pub const dense_fp8: []const u8 = if (available) &Blob("fatbin_dense_fp8").bytes else &.{};
+ /// The GLM port's spill block staging (dsv41_port.cu; families/dsv41/port_kernels.zig). Opt in: embedded only by a
+ /// build with -Dport_kernels, else empty (Port.load: error.NoPortKernels).
+ pub const dsv41_port: []const u8 = if (available and options.has_dsv41_port) &Blob("fatbin_dsv41_port").bytes else &.{};
+diff --git a/zig/src/families/dsv41/exl3_prefill.zig b/zig/src/families/dsv41/exl3_prefill.zig
+index d912c9068..9e5c87a97 100644
+--- a/zig/src/families/dsv41/exl3_prefill.zig
++++ b/zig/src/families/dsv41/exl3_prefill.zig
+@@ -12,10 +12,50 @@ const weights = @import("weights.zig");
+ 
+ pub const DType = exl3_linear.DType;
+ 
++/// TF_DS_LINEAR_FP8 (default off): the five MLA projections on E4M3 tensor cores (dense_fp8.cu).
++pub const fp8_log_engaged = "dsv41: linear fp8 self-check ok";
++pub const fp8_log_disarmed = "dsv41: linear fp8 DISABLED ->";
++const fp8_tol_cos: f32 = 0.996;
++const fp8_tol_rms: f32 = 0.08;
++
++const Fp8State = struct {
++    armed: bool = true,
++    verified: bool = false,
++    verify_left: u32 = 2,
++    ref: ?cuda.DeviceBuffer = null,
++    ref_bytes: usize = 0,
++    stats: ?cuda.DeviceBuffer = null,
++};
++
++var fp8_on: ?bool = null;
++var fp8_state: Fp8State = .{};
++var fp8_d: ?*const cuda.Driver = null;
++
++/// True with TF_DS_LINEAR_FP8=1 (read once per process), false when the variable is unset or any other value.
++pub fn fp8Enabled() bool {
++    if (fp8_on == null) {
++        fp8_on = if (std.c.getenv("TF_DS_LINEAR_FP8")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    }
++    return fp8_on.?;
++}
++
++fn disarm(why: []const u8) void {
++    fp8_state.armed = false;
++    std.log.warn(fp8_log_disarmed ++ " {s}", .{why});
++}
++
+ pub const Kernels = struct {
+     module: cuda.Module,
+     rot_in: cuda.Function,
+     unpack: [17][3]?cuda.Function = @splat(@splat(null)),
++    dense: ?Dense = null,
++
++    pub const Dense = struct {
++        module: cuda.Module,
++        gemm: [6]cuda.Function,
++        quant: cuda.Function,
++        compare: cuda.Function,
++    };
+ 
+     /// linear.cu's cubin (the one with unpack_kernel): kernels found by name, since the anonymous namespace's hash
+     /// changes with every build.
+@@ -37,10 +77,36 @@ pub const Kernels = struct {
+             k.unpack[t[0]][t[1]] = try k.module.function(try std.mem.printSentinel(&buf, "{s}", .{name}, 0));
+         }
+         if (!found) return error.MissingKernel;
++        // the dense FP8 kernel (only loaded when the switch is on; an off serve touches nothing new)
++        if (fp8Enabled()) {
++            var m = try cuda.Module.load(d, cuda.kernels.dense_fp8);
++            errdefer m.unload();
++            k.dense = .{
++                .module = m,
++                .gemm = .{
++                    try m.function("tf_dense_fp8_gemm_1"),
++                    try m.function("tf_dense_fp8_gemm_2"),
++                    try m.function("tf_dense_fp8_gemm_3"),
++                    try m.function("tf_dense_fp8_gemm_4"),
++                    try m.function("tf_dense_fp8_gemm_5"),
++                    try m.function("tf_dense_fp8_gemm_6"),
++                },
++                .quant = try m.function("tf_dense_fp8_quant"),
++                .compare = try m.function("tf_dense_fp8_compare"),
++            };
++            fp8_d = d;
++        }
+         return k;
+     }
+ 
+     pub fn unload(k: *Kernels) void {
++        if (k.dense) |*dn| {
++            if (fp8_state.ref) |*rf| rf.free();
++            if (fp8_state.stats) |*st| st.free();
++            fp8_state = .{};
++            dn.module.unload();
++            k.dense = null;
++        }
+         k.module.unload();
+         k.* = undefined;
+     }
+@@ -95,13 +161,114 @@ fn dtypeBytes(t: DType) usize {
+ }
+ 
+ /// prefill.Workspace: one rotated input xh (fp16, at least M * K) and one W_q (fp16, at least K * N), each the
+-/// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
+-pub const Workspace = struct { xh: u64, w: u64, h: u64 };
++/// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()). With TF_DS_LINEAR_FP8
++/// also the E4M3 rows of xh (xq, at least M * K bytes) and their per-row scales (sa, fp32 M).
++pub const Workspace = struct { xh: u64, w: u64, h: u64, xq: u64 = 0, sa: u64 = 0 };
++
++/// _gemm-free dense FP8 path: xq, sa <- quantRows(xh); out <- denseGemm. False = this call cannot take it.
++fn denseFp8(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !bool {
++    const dn = k.dense orelse return false;
++    const d = fp8_d orelse return false;
++    const bits: usize = l.k2 / 2;
++    if (l.k2 % 2 != 0 or bits < 1 or bits > 6) return false;
++    if (l.k % 64 != 0 or l.n % 128 != 0) return false;
++    if (ws.xq == 0 or ws.sa == 0) return false;
++    const S = &fp8_state;
++    const dt: c_int = if (out_type == .fp32) 1 else 0;
++    const elem: usize = if (out_type == .fp32) 4 else 2;
++    const verify = S.verify_left > 0 and os == l.n;
++
++    if (verify) {
++        // the bf16 reference (the served path's output) for this call, in ref
++        if (S.ref == null or S.ref_bytes < m * l.n * elem) {
++            if (S.ref) |*rf| rf.free();
++            S.ref = try cuda.DeviceBuffer.alloc(d, m * l.n * elem);
++            S.ref_bytes = m * l.n * elem;
++        }
++        try unpack(k, t.stream, l, ws.w);
++        try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, S.ref.?.ptr, out_type, os, m, l.k, l.n);
++    }
++
++    // quantize the rotated rows (max |xh| / 448 a row) and run the E4M3 GEMM
++    {
++        var a: cuda.Args = .{};
++        a.add(ws.xh);
++        a.add(@as(c_int, @intCast(l.k)));
++        a.add(@as(c_int, @intCast(m)));
++        a.add(ws.xq);
++        a.add(ws.sa);
++        try cuda.launch.launch(dn.quant, .{ .grid = .{ .x = @intCast((m + 7) / 8) }, .block = .{ .x = 256 } }, t.stream, &a);
++    }
++    {
++        const f = dn.gemm[bits - 1];
++        const smem: u32 = @max(3 * (128 * 64 + 1024 * @as(u32, @intCast(bits))), 64 * 136 * 4) + 16;
++        try f.setAttribute(.max_dynamic_shared_size_bytes, @intCast(smem));
++        const st = exl3_linear.strides(l);
++        var a: cuda.Args = .{};
++        a.add(l.words);
++        a.add(@as(c_int, @intCast(l.k)));
++        a.add(@as(c_int, @intCast(l.n)));
++        a.add(@as(i64, st[0]));
++        a.add(@as(i64, st[1]));
++        a.add(ws.xq);
++        a.add(ws.sa);
++        a.add(l.svh);
++        a.add(out);
++        a.add(dt);
++        a.add(@as(i64, @intCast(os)));
++        a.add(@as(c_int, @intCast(m)));
++        try cuda.launch.launch(f, .{ .grid = .{ .x = tri.cdiv(m, 128), .y = @intCast(l.n / 128) }, .block = .{ .x = 256 }, .shared = smem }, t.stream, &a);
++    }
++
++    if (verify) {
++        if (S.stats == null) S.stats = try cuda.DeviceBuffer.alloc(d, 16);
++        {
++            var a: cuda.Args = .{};
++            a.add(out);
++            a.add(S.ref.?.ptr);
++            a.add(@as(i64, @intCast(m * l.n)));
++            a.add(dt);
++            a.add(S.stats.?.ptr);
++            try cuda.launch.launch(dn.compare, .{ .grid = .{ .x = 64 }, .block = .{ .x = 1024 } }, t.stream, &a);
++        }
++        try t.stream.synchronize();
++        var v: [4]f32 = undefined;
++        try S.stats.?.download(0, std.mem.asBytes(&v));
++        const ok = v[2] == 0 and v[3] >= fp8_tol_cos and v[1] <= fp8_tol_rms;
++        if (!ok) {
++            disarm(if (v[2] != 0) "non-finite output" else "self-check tolerance");
++            std.log.warn("dsv41: linear fp8 self-check failed: max_rel={e:.3} rms_rel={e:.3} cos={d:.6} nonfinite={d}", .{ v[0], v[1], v[3], v[2] });
++            S.verify_left = 0;
++            if (S.ref) |*rf| rf.free();
++            S.ref = null;
++            S.ref_bytes = 0;
++            return false;
++        }
++        if (!S.verified) {
++            S.verified = true;
++            std.log.info(fp8_log_engaged ++ ": max_rel={e:.3} rms_rel={e:.3} cos={d:.6} (m={d}, K={d}, N={d})", .{ v[0], v[1], v[3], m, l.k, l.n });
++        }
++        S.verify_left -= 1;
++        if (S.verify_left == 0) {
++            if (S.ref) |*rf| rf.free();
++            S.ref = null;
++            S.ref_bytes = 0;
++        }
++    }
++    return true;
++}
+ 
+ /// prefill.matmul without a bias (no DeepSeek-V4.1 linear has one): out [M, N] (row stride os elements) =
+ /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic.
+ pub fn matmul(k: *const Kernels, t: tri.Tri, ws: Workspace, l: weights.Linear, x: u64, x_dtype: DType, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize, m: usize) !void {
+     try rotIn(k, t.stream, x, x_dtype, ldx, l.suh, ws.xh, m, l.k);
++    if (fp8Enabled() and fp8_state.armed) {
++        const taken = denseFp8(k, t, ws, l, out, out_type, os, m) catch |e| blk: {
++            disarm(@errorName(e));
++            break :blk false;
++        };
++        if (taken) return;
++    }
+     try unpack(k, t.stream, l, ws.w);
+     try tri_markov.matmul(t, ws.xh, ws.w, ws.h, l.svh, null, out, out_type, os, m, l.k, l.n);
+ }
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 79b8c87a6..5c7af1c5c 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -449,7 +449,13 @@ pub const Chunk = struct {
+                 if (l.plain != 0) max_plain_n = @max(max_plain_n, l.n);
+             }
+         }
+-        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
++        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2), .xq = 0, .sa = 0 };
++        // TF_DS_LINEAR_FP8: the E4M3 rows of xh and their per-row scales, their own buffers (they coexist with xh,
++        // W_q and the bf16 self-check reference)
++        if (exl3_prefill.fp8Enabled()) {
++            ch.ws.xq = try a.take(cap * max_xk);
++            ch.ws.sa = try a.take(cap * 4);
++        }
+         ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
+         // a plain (mixed pack) linear's fp32 output: its bf16 result, then ops.toF32
+         ch.plain_tmp = try a.take(@max(cap * max_plain_n * 2, 1));

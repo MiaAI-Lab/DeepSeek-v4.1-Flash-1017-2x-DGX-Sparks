@@ -1,0 +1,230 @@
+From 55c6bdaea021664181dbe512dff6caee007c07ed Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:14:20 -0800
+Subject: [PATCH] dsv41 loop: TF_DS_LOOP_CONFIDENCE_DEBUG prints every gated
+ round's confidence diagnostic
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Rank 0 logs each gated round's row count, the round's minimum row confidence
+(with its row), the mean, the threshold and the decision (replay or skip) —
+enough to gather gate statistics per workload. The scan reads every row only
+with the toggle on; the production path still stops at the first low row
+(gateStats' full_scan). TF_DS_LOOP_CONFIDENCE_DEBUG parses 0/1/true/false
+strictly (a typo fails startup like the rest of the rework); set without
+TF_DS_LOOP=confidence-N it is dead config, warned at startup. The load line
+gains conf_debug={}.
+---
+ zig/src/families/dsv41/lanes.zig | 82 ++++++++++++++++++++++++++++----
+ zig/src/families/dsv41/loop.zig  | 49 ++++++++++++++++++-
+ 2 files changed, 120 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 57a16b6ae..76d0ba686 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -1539,18 +1539,18 @@ pub const Lanes = struct {
+         if (gate_probe) {
+             // the gate's decision goes out before either branch runs, so both ranks agree on the round's fate
+             const conf_tau = m.loop.?.cfg.conf_threshold;
+-            var needs_replay = false;
+-            for (0..n_rows) |i| {
+-                if (rowConfidence(logits[i * V ..][0..V]) < conf_tau) {
+-                    needs_replay = true;
+-                    break;
+-                }
+-            }
++            const conf_dbg = m.loop.?.cfg.conf_debug;
++            // a round's row confidences in row order; the diagnostics read every row, the production path
++            // stops at the first low one (gateStats' full_scan)
++            var confs: [round.max_rows]f64 = undefined;
++            std.debug.assert(n_rows <= round.max_rows);
++            for (0..n_rows) |i| confs[i] = rowConfidence(logits[i * V ..][0..V]);
++            const gs = gateStats(confs[0..n_rows], conf_tau, conf_dbg);
+             if (try self.begin(.confidence_step)) {
+-                try self.wire.int(gpa, u8, @intFromBool(needs_replay));
++                try self.wire.int(gpa, u8, @intFromBool(gs.replay));
+                 try self.flush();
+             }
+-            if (needs_replay) {
++            if (gs.replay) {
+                 // the round replays at full depth: the same rows and absorb set as the probe, now looping
+                 try m.verifyMode(rows, self.built.absorb[0..windows.len], true, 0);
+                 logits = try m.roundLogits(n_rows);
+@@ -1560,6 +1560,17 @@ pub const Lanes = struct {
+                 try m.mirrorPassRings(rows);
+                 self.conf_skips += 1;
+             }
++            if (conf_dbg) {
++                std.log.info("dsv41-loop: confidence gate round {d}: rows={d} min_conf={d:.4} (row {d}) mean_conf={d:.4} threshold={d:.3} decision={s}", .{
++                    self.conf_skips + self.conf_replays,
++                    n_rows,
++                    gs.min,
++                    gs.min_row,
++                    gs.mean,
++                    conf_tau,
++                    if (gs.replay) "replay" else "skip",
++                });
++            }
+             const tot = self.conf_skips + self.conf_replays;
+             if (tot % 256 == 0) {
+                 const spct = 100.0 * @as(f64, @floatFromInt(self.conf_skips)) / @as(f64, @floatFromInt(tot));
+@@ -1610,6 +1621,29 @@ pub const Lanes = struct {
+         return @exp(@as(f64, max1) - @log(sum));
+     }
+ 
++    /// The gate's decision over a round's row confidences (0140): replay when any row falls below tau. With
++    /// full_scan (TF_DS_LOOP_CONFIDENCE_DEBUG) every row is read for the min/mean diagnostics; without it the
++    /// scan stops at the first low row — the production path's cost, and min/mean then cover only the rows read.
++    const GateStats = struct { replay: bool, min: f64, min_row: usize, mean: f64 };
++    fn gateStats(confs: []const f64, tau: f32, full_scan: bool) GateStats {
++        var gs = GateStats{ .replay = false, .min = std.math.inf(f64), .min_row = 0, .mean = 0.0 };
++        var n_read: usize = 0;
++        for (confs, 0..) |c, i| {
++            n_read += 1;
++            if (c < gs.min) {
++                gs.min = c;
++                gs.min_row = i;
++            }
++            gs.mean += c;
++            if (c < @as(f64, tau)) {
++                gs.replay = true;
++                if (!full_scan) break;
++            }
++        }
++        if (n_read > 0) gs.mean /= @as(f64, @floatFromInt(n_read));
++        return gs;
++    }
++
+     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
+     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
+     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
+@@ -2736,6 +2770,36 @@ test "rowConfidence is the softmax's top-1 entry" {
+     try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.rowConfidence(&tail), 1e-7);
+ }
+ 
++test "gateStats decides on the rows' confidences and reports the min/mean over the rows read" {
++    // all confident: skip; min/mean cover every row
++    const ok = [_]f64{ 0.95, 0.91, 0.99 };
++    const s1 = Lanes.gateStats(&ok, 0.9, false);
++    try std.testing.expect(!s1.replay);
++    try std.testing.expectEqual(@as(usize, 1), s1.min_row);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.91), s1.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.91 + 0.99) / 3.0, s1.mean, 1e-12);
++    // one low row: replay; without the full scan the rows after the first low one are not read
++    const low = [_]f64{ 0.95, 0.50, 0.99 };
++    const s2 = Lanes.gateStats(&low, 0.9, false);
++    try std.testing.expect(s2.replay);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), s2.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.50) / 2.0, s2.mean, 1e-12); // only rows 0..1 were read
++    // with the full scan every row is read: the mean covers all three
++    const s3 = Lanes.gateStats(&low, 0.9, true);
++    try std.testing.expect(s3.replay);
++    try std.testing.expectEqual(@as(usize, 1), s3.min_row);
++    try std.testing.expectApproxEqAbs(@as(f64, 0.50), s3.min, 1e-12);
++    try std.testing.expectApproxEqAbs((0.95 + 0.50 + 0.99) / 3.0, s3.mean, 1e-12);
++    // a row exactly at the threshold is not low (the gate is "at or above"; 0.5 is exact in f32 and f64)
++    const exact = [_]f64{0.5};
++    try std.testing.expect(!Lanes.gateStats(&exact, 0.5, true).replay);
++    // empty: no replay, mean 0, min left at its sentinel
++    const s4 = Lanes.gateStats(&.{}, 0.9, true);
++    try std.testing.expect(!s4.replay);
++    try std.testing.expectEqual(@as(f64, 0.0), s4.mean);
++    try std.testing.expect(s4.min == std.math.inf(f64));
++}
++
+ test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
+     const gpa = std.testing.allocator;
+     var w: Wire = .{};
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 0a32a81bc..b4cd5cd4e 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -50,6 +50,7 @@ pub const EnvConfig = struct {
+     gated: bool = false, // TF_DS_LOOP=confidence-N: a looping round probes at T=1 and replays only when a row's confidence is low
+     conf_threshold: f32 = 0.9, // TF_DS_LOOP_CONFIDENCE_THRESHOLD: the gate's top-1 probability floor, in (0, 1]
+     conf_threshold_set: bool = false, // the threshold env var was set (a set-but-ungated threshold is dead config)
++    conf_debug: bool = false, // TF_DS_LOOP_CONFIDENCE_DEBUG: rank 0 logs every gated round's confidence diagnostic (0140)
+     mode: ?lanes.stream.LoopMode = null, // TF_DS_LOOP_MODE, parsed at startup (null = unset or empty = the default)
+     dir: ?[]const u8 = null,
+     omega: f32 = 0.0,
+@@ -86,6 +87,14 @@ pub const EnvConfig = struct {
+             cfg.conf_threshold = t;
+             cfg.conf_threshold_set = true;
+         }
++        if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_DEBUG")) |v| {
++            const s = std.mem.span(v);
++            if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
++                cfg.conf_debug = true;
++            } else if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false")) {
++                cfg.conf_debug = false;
++            } else return error.BadConfDebug; // strict like the rest of the rework: a typo fails startup, not silence
++        }
+         if (std.c.getenv("TF_DS_LOOP_DIR")) |v| {
+             const s = std.mem.span(v);
+             if (s.len > 0) cfg.dir = s;
+@@ -125,6 +134,9 @@ pub const EnvConfig = struct {
+             if (cfg.conf_threshold_set and !cfg.gated) {
+                 std.log.warn("dsv41-loop: TF_DS_LOOP_CONFIDENCE_THRESHOLD is set but TF_DS_LOOP is not confidence-N; the confidence gate is inactive", .{});
+             }
++            if (cfg.conf_debug and !cfg.gated) {
++                std.log.warn("dsv41-loop: TF_DS_LOOP_CONFIDENCE_DEBUG is set but TF_DS_LOOP is not confidence-N; the confidence diagnostics are inactive", .{});
++            }
+         }
+         return cfg;
+     }
+@@ -386,8 +398,8 @@ pub const State = struct {
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} gated={} conf_tau={d:.3} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, cfg.conf_threshold, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} gated={} conf_tau={d:.3} conf_debug={} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, cfg.conf_threshold, cfg.conf_debug, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -1116,6 +1128,39 @@ test "TF_DS_LOOP_CONFIDENCE_THRESHOLD parses a (0, 1] floor and refuses anything
+     setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
+ }
+ 
++test "TF_DS_LOOP_CONFIDENCE_DEBUG parses 0/1/true/false and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", null);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug); // unset: off
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "0");
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "false");
++    try std.testing.expect(!(try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1");
++    try std.testing.expect((try EnvConfig.fromEnv()).conf_debug);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "true");
++    try std.testing.expect((try EnvConfig.fromEnv()).conf_debug);
++    // strict like the rest of the rework: a typo, an empty value, or a number outside 0/1 fails startup
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "2");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "ture");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", " 1");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1 ");
++    try std.testing.expectError(error.BadConfDebug, EnvConfig.fromEnv());
++    // set but ungated: dead config (a warning at startup, not an error), like the threshold
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", "1");
++    const dead = try EnvConfig.fromEnv();
++    try std.testing.expect(dead.conf_debug);
++    try std.testing.expect(!dead.gated);
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", null); // leave the environment as we found it
++}
++
+ test "TF_DS_LOOP_MODE validates at startup and cross-checks the confidence gate" {
+     setEnv("TF_DS_LOOP", null);
+     setEnv("TF_DS_LOOP_MODE", null);
+-- 
+2.56.1
+

@@ -6,13 +6,19 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # WORKER_ENGRAM_DIR='$HOME/.cache/dsv41-tensorfold/engram-1bae0e10'     # on the worker: Engram's tables (~203 GB)
 # WORKER_CACHE_DIR='$HOME/.cache/dsv41-tensorfold/rank-cache-c178a012'  # on the worker: rank 1's weight file (~106 GB)
 # MEMGUARD_GIB=2.5            # memguard's floor (GiB of MemAvailable), held MEMGUARD_HOLD_S=4 s before a kill; MEMGUARD_HARD_GIB=1 kills at once. docs/memory-and-safety.md
+# TENSORFOLD_MEMORY_RESERVE_GIB=12.2  # the engine's load-time reserve (default: a tenth of memory, 12.2 GiB on a Spark). Do not
+#                             # lower it to make the weights fit (scripts/config.sh: a rank with a 10 GiB reserve froze its Spark).
+# If the default reserve will not load on a Spark with plenty of free memory, check vm.min_free_kbytes first: a raised value
+# (e.g. 5 GiB left by an older vLLM recipe; stock ~45000 kB) lowers MemAvailable by ~1.5x its value, and the load check,
+# start.sh's MIN_AVAIL_GIB and memguard all read MemAvailable. Reset it on both Sparks (issue #143, docs/memory-and-safety.md).
+# start.sh warns when a Spark's kernel watermarks hold back WATERMARK_WARN_GIB=1 GiB or more (0 turns the warning off).
 # EAQ_V1_1=1                   # 1: the experimental EAQ v1.1 mixed pack (BF16 indexer/compressor linears); 0 (default): EAQ v1
 # MODEL_ID=Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw   # the default checkpoint (EAQ v1; this repo's name and revision)
 # MODEL_REVISION=45ee5d0fd106c94a3d77f721e09cbb2f50e5a16b            # set both to what ~/.cache/huggingface/hub holds if you serve another copy
-# ABLIT=0                     # 1: matching Keys overlay on Mia EAQ 2.9 bpw; needs your HF token AND access below
+# ABLIT=0                     # 1: matching Keys overlay on Mia EAQ v1 or pinned v1.1; needs cached files or HF access below
 # HF_TOKEN=hf_...              # HF read token (or use hf auth login on the head); never commit your token
 # ABLIT=1 requires access: https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated
-# The ported engine features (docs/PORT-RECIPE.md, docs/spill-and-kv-sharding.md): OFF by default (the recipe as
+# The ported engine features (docs/configuration.md): OFF by default (the recipe as
 # before the port). Turn them on here: SPILL_GIB=64 KV_SHARD=1 is what the pair was validated with (POOL left empty is
 # then derived from CONTEXT: 2,101,248 at the 1M window). Set here, a spill folder that fails its checks on either
 # Spark refuses the start.
@@ -25,4 +31,33 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # KV_SHARD=1                  # each conversation's compressed KV once, on its owner Spark (0: off)
 # POOL=2101248                # total pool positions (zig/patches/0008); with KV_SHARD=1, empty: two owner parts of a CONTEXT
 #                             # window each, derived; the same POOL costs about half the KV memory a Spark sharded
-# KV_SHARD_DECODE=fetch       # fetch (reference) or owner (owner-computed decode); empty: the engine's default
+# KV_SHARD_DECODE=fetch       # fetch (reference), owner (owner-computed decode) or auto (each round by the
+                             # TF_DS_KV_SHARD_COST cost model, 0022); empty: the engine's default (fetch)
+
+# Optional long verbatim reasoning-loop guard (reasoning history is retained).
+# LOOP_GUARD=1
+# Optional spill-v2 protections, effective only with SPILL_GIB > 0; both default off.
+# SPILL_TTL_H=24
+# SPILL_MEM_FLOOR_GIB=3.5
+
+# Short request lanes:
+# TF_DS_SHORT_RESERVE_LANES=2 # Reserve lanes for short requests (e.g. 2 of 8)
+# TF_DS_SHORT_MAX_TOKENS=40960 # Max uncached prompt + max_tokens to qualify as short (default: 40960)
+
+# A short request cutting in while a long prompt is prefilling (issue #84, second half). Without these, a request that
+# arrives during a cold 196K-token pass waits for the whole pass (measured 118 s; PREFILL_INTERLEAVE_MS only serves
+# streams already decoding). With them it answers in ~1 s, steady decode is unchanged and the long pass is not slower;
+# TF_FILL_ROUNDS=32 keeps a decoding stream's share during the pass where PREFILL_INTERLEAVE_MS=2000 had it (16: the
+# long pass ~20% faster, the decoding stream ~40% slower during it). Turns STEP_AHEAD off. See docs/measurements.md.
+# TF_FILL_CHUNKS=1 TF_FILL_FIRST=1 TF_FILL_CUT_IN=8192 TF_FILL_ROUNDS=32
+
+# FP8 E4M3 prefill stack (zig/patches/0100, 0101): MoE FP8 is ON by default once merged; opt out or in:
+# TF_DS_MOE_PREFILL_FP8=0   # back to bf16 routed-MoE prompt experts
+# TF_DS_LINEAR_FP8=1        # FP8 MLA linear-projection prompt GEMMs (the authors measured +2.5-7.2% prefill)
+# Engram reads (scripts/config.sh): paced path by default since the ENGRAM_AIO PR;
+# ENGRAM_AIO=1              # opt back into Linux AIO reads (the engine's served setting)
+# NCCL prefill bundle (scripts/config.sh now exports these by default; override here if needed):
+# NCCL_CROSS_NIC=0
+# NCCL_MAX_NCHANNELS=8
+# NCCL_BUFFSIZE=1048576
+# NCCL_LL128_BUFFSIZE=262144

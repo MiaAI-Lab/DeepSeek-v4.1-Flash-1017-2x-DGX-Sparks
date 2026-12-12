@@ -1,0 +1,38 @@
+From: Nguyen Phan <nguyen@nguyenphan.org>
+Date: Mon, 10 Nov 2026 20:00:00 +0700
+Subject: [PATCH] dsv41: tell the pool which conversation a kept state belongs to
+
+Snaps gains `tag` (Lanes.snapTagFn) and the CUDA host passes it into the prompt cache's vtable,
+guarded with @hasField so an older Snaps struct (a caller that does not set it) still opens. The pool
+needs it to count a conversation's kept rows.
+---
+ zig/src/families/dsv41/native.zig | 4 +++-
+ zig/src/native/cuda.zig           | 4 ++++
+ 2 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -150,6 +150,8 @@ pub const Snaps = struct {
+     tail: u32 = 0,
+     /// Whether a kept state still restores (Lanes.usable): given with the spill tier only.
+     usable: ?*const fn (*anyopaque, *anyopaque, u32) bool = null,
++    /// Which conversation a kept state belongs to (Lanes.snapTagFn): the pool counts its rows per conversation.
++    tag: ?*const fn (*anyopaque, *anyopaque, u64) void = null,
+ };
+ 
+ /// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
+@@ -276,3 +278,3 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const L = lanes_mod.Lanes;
+-    var snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .tail = @intCast(st.m.cfg.window) };
++    var snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .tag = L.snapTagFn, .tail = @intCast(st.m.cfg.window) };
+     const window: ?usize = if (st.m.kvs != null or st.m.pool_cap != o.context) st.m.window_cap else null;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -463,1 +465,5 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
++            // which conversation a kept state belongs to (the pool's per-conversation rows: lanes/pool.zig)
++            if (@hasField(@TypeOf(sn), "tag")) {
++                if (sn.tag) |t| h.snap_vt.tag = t;
++            }
+             h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);

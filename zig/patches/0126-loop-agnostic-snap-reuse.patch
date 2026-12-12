@@ -1,0 +1,143 @@
+From fb37ecd74b5bfdb48c5b9163d0b2c826cb522090 Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:51:58 -0800
+Subject: [PATCH] dsv41: a loop-agnostic kept snapshot is reused across loop
+ policies
+
+A kept snapshot is stamped with the loop flag of the stream that made it
+(loop_on = m.loop != null and s.wantsLoop()), and a stream only resumes a
+snapshot whose flag matches what it wants. Under LOOP_MODE=effort_think a
+conversation that thinks at high effort (T>=2) keeps states stamped loop_on
+true, and the next turn at low effort (T=1) wants the loop off: the mismatch
+refuses the kept state and re-prefills the whole conversation, although every
+byte below the replay cut is identical for both policies.
+
+The replay cut at layers/2 stops pre-replay chunks strictly before the loop
+core, so on those chunks the core layers and the pass rings never execute; a
+resumed replay tail rebuilds [replay, len) fresh. A snapshot taken at a
+chunk boundary below the cut (at <= len - window, at % chunk_rows == 0) is
+therefore bit-identical across T=1 and T>=2. Model.loopAgnosticSnap() names
+that condition - loop off, or bounded replay on with core_start past
+layers/2 - and both reuse gates admit such a snapshot whatever the stream's
+policy says, keeping this fork's extra fill-tier check. The spill layout is
+unchanged: our pass rings are extra ring layers in the layout (Geometry.
+pass_rings), so the layout and digest already agree across policies; only
+the in-memory gates refused.
+
+Ported from patch 0074 of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+PR #152 (closed, unmerged) by @wufeng3689-star, adapted: upstream also
+shrinks the in-memory snapshots (lean snap) and re-encodes spill pass rings
+with a new plane kind; this fork's spill format models pass rings as extra
+ring layers instead, so only the reuse gate is ported.
+---
+ zig/src/families/dsv41/lanes.zig | 49 +++++++++++++++++++++++++++++---
+ zig/src/families/dsv41/model.zig |  9 ++++++
+ 2 files changed, 54 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index cdc1995d9..c5f08cfdc 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -806,7 +806,7 @@ pub const Lanes = struct {
+         const want_loop = self.m.loop != null and s.wantsLoop();
+         if (!(want_loop and !self.m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+-            if (self.usable(sn, len) and sn.loop_on == want_loop and sn.tier == self.fill_tier) src = sn else s.reuse_failed = true;
++            if (self.usable(sn, len) and (self.m.loopAgnosticSnap() or sn.loop_on == want_loop) and sn.tier == self.fill_tier) src = sn else s.reuse_failed = true;
+         };
+         // (lanes owns the clock, held_wait_ns from the first wait: the planner waits on it for a live stream that holds
+         // the state, as placeKept does, and for the streams over a hit's tail, planRoom)
+@@ -1198,7 +1198,7 @@ pub const Lanes = struct {
+         if (parted == null and !(want_loop and !m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
+-            if (self.usable(sn, len) and sn.loop_on == want_loop and sn.tier == tier) {
++            if (self.usable(sn, len) and (self.m.loopAgnosticSnap() or sn.loop_on == want_loop) and sn.tier == tier) {
+                 kept = sn;
+                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
+                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
+@@ -2914,6 +2914,11 @@ test "TF_DS_KV_SHARD lanes: the kept snapshot's loop flag gates reuse across loo
+     // reads cfg.replay off the state; nothing else here touches the state
+     var st: loop_mod.State = .{ .gpa = gpa, .cfg = .{}, .core_start = 0, .core_end = 0, .trained_passes = 0, .entry_rank = 0, .lora_rank = 0, .lora_scale = 0.0, .control = false };
+     m.loop = &st;
++    // loopAgnosticSnap() reads the checkpoint's layer count: give the fixture a real shape (the served
++    // T=2 configuration has 40 layers, core [24,36)). core_start 0 is not past layers/2, so the gate
++    // stays the kept state's own loop flag, as this test pins
++    m.eng.c = &m.cfg;
++    m.cfg.layers = 40;
+ 
+     // a kept snapshot stamped with the loop on (the keep path stamps `m.loop != null and s.wantsLoop()`)
+     var sa = testStream("a", null);
+@@ -2937,11 +2942,47 @@ test "TF_DS_KV_SHARD lanes: the kept snapshot's loop flag gates reuse across loo
+     const pc = try ln.placeParts(&k, &sc, 12 * c, 2, 9 * c);
+     try std.testing.expect(pc.kept == &s1 and !sc.reuse_failed);
+ 
+-    // with the loop switch off, no stream wants the loop: the same snapshot is now refused
++    // with the loop switch off, loopAgnosticSnap() is true (no loop state exists to disagree with): the kept
++    // snapshot is admitted like any other. Harmless in production — a keep stamps loop_on true only while
++    // m.loop != null, and the loop switch cannot change within a process (the fingerprint names the store)
+     m.loop = null;
+     var sd = testStream("d", &s1);
+     const pd = try ln.placeParts(&k, &sd, 10 * c, 3, 10 * c);
+-    try std.testing.expect(pd.kept == null and sd.reuse_failed);
++    try std.testing.expect(pd.kept == &s1 and !sd.reuse_failed);
++}
++
++test "lanes: a loop-agnostic kept state (bounded replay, core starts past the replay cut) is reused across loop policies" {
++    const c = model.chunk_rows;
++    const gpa = std.testing.allocator;
++    var m: Model = undefined;
++    var ln = testLanes(&m);
++    defer ln.snaps.deinit(gpa);
++    defer ln.streams.deinit(gpa);
++    var dev: TestDev = .{};
++    var k = try kv_lanes.Kv.init(gpa, .{ .cap = 64 * c, .parts = 2, .carry_bytes = 720 }, .{ .twins = false }, dev.dev(), .{ .ctx = &ln, .stale = Lanes.kvStale, .moved = Lanes.kvMoved });
++    defer k.deinit();
++    ln.kv = &k;
++    // the served T=2 configuration: 40 layers, bounded replay on, core [24,36) — core_start past layers/2, so
++    // loopAgnosticSnap() is true and a kept pre-replay state is reused whatever the stream's loop policy is
++    var st: loop_mod.State = .{ .gpa = gpa, .cfg = .{}, .core_start = 24, .core_end = 36, .trained_passes = 0, .entry_rank = 0, .lora_rank = 0, .lora_scale = 0.0, .control = false };
++    m.loop = &st;
++    m.eng.c = &m.cfg;
++    m.cfg.layers = 40;
++
++    var sa = testStream("a", null);
++    sa.loop_policy = .always;
++    const pa = try ln.placeParts(&k, &sa, 10 * c, 0, 10 * c);
++    try testPut(&ln, &sa, 0, 10 * c, pa);
++    var s1: Snap = .{ .id = 1, .at = 8 * c, .base = pa.base, .end = pa.base + 10 * c, .buf = undefined, .part = pa.part, .loop_on = true };
++    try ln.snaps.append(gpa, &s1);
++    try k.keep(1, pa.id, 8 * c);
++    Lanes.releaseFn(&ln, &sa);
++
++    // a stream that does NOT loop resumes the kept state: below the replay cut the two policies run identical
++    // bytes (the replay cut at layers/2 stops pre-replay chunks before the core; the replay tail rebuilds fresh)
++    var sb = testStream("b", &s1); // .off: want_loop false, s1.loop_on true
++    const pb = try ln.placeParts(&k, &sb, 12 * c, 1, 9 * c);
++    try std.testing.expect(pb.kept == &s1 and !sb.reuse_failed);
+ }
+ 
+ test "TF_DS_KV_SHARD lanes: a live move rewrites the moved Lane and the Snaps inside it" {
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index ebd772567..9706f6d21 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1093,6 +1093,15 @@ pub const Model = struct {
+         }
+     };
+ 
++    /// Whether pre-replay checkpoint snapshots (`at <= len - window`, `at % chunk_rows == 0`) are bit-identical
++    /// across T=1 and T>=2: true when loop is off, or when bounded replay stops pre-replay chunks at `layers / 2`
++    /// strictly before `lp.core_start` (so layers `[core_start..layers)` and `pass_rings` never execute on pre-replay
++    /// chunks and resumed replay tails rebuild `[replay, len)` fresh).
++    pub fn loopAgnosticSnap(m: *const Model) bool {
++        const lp = m.loop orelse return true;
++        return lp.cfg.replay and lp.core_start > m.eng.c.layers / 2;
++    }
++
+     /// The spill state descriptor of this rank, derived from the loaded layers (Caches.init's reading of them) and
+     /// checked against the live allocation: snapCopy's bytes, a ring per layer, every plane present. TF_DS_KV_SHARD:
+     /// owner_sharded, cut into the shard's parts (its codes and scales owner-only, at their part-local rows).
+-- 
+2.56.1
+

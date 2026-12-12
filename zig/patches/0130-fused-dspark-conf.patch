@@ -1,0 +1,254 @@
+From 37f4f0a7f86506ac28050773d1db3acfa70fce18 Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:27:28 -0800
+Subject: [PATCH 2/2] dsv41: TF_DS_FUSED_CONF, the drafter's confidence head
+ fused into one kernel and its head rows compacted to what the Markov loop
+ reads (off by default)
+
+A draft pass ran its confidence head as a chain of (2*N + 6) launches: a
+gatherRows per stream for the embedding rows the steps read, a toF32 per
+stream for the collapsed rows, two copyRows to build [xc | embs] and a
+cuBLAS xv over N * steps rows. And the drafter's head matmul always ran on
+every stream row (R = N * n), although the Markov loop reads only the first
+`steps` rows of each stream.
+
+With TF_DS_FUSED_CONF (PR #152's fused DSpark confidence head and compact
+heads, ported here) one kernel replaces the chain: a per-(stream, step)
+block accumulates the same f32 dot product of the bf16 rows (strided fmaf +
+tf_ds_block_reduce_sum, so the result can differ from cuBLAS's xv in the
+last ulp), and when `steps < n` a compact kernel first packs each stream's
+first `steps` bf16 rows into dr.x and the head runs on N * steps rows, with
+the Markov loop's stride following. The old chain stays in the else branch
+so OFF runs are bit-identical to the pre-patch drafter.
+
+Adaptations to our tree: the fused flag rides a Drafter field the model
+wires from the env (our switches read env in model.zig init); the compact
+head reuses dr.x (bf16 [R, d], dead after the layer loop, same dtype
+grouped() already reads); our stepsWith/noise call and PassGraphs keys are
+untouched (the fused decision is deterministic from the graph key plus the
+per-process env); gatherActF32/RDMA-bf16, fwht128_svh and the timing-table
+changes in the same upstream hunks are NOT ported.
+
+Ported from MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks#152
+(zig/patches 0074-0077 engine tree; dsv41_ops.cu + ops.zig + draft.zig
+hunks of 0077).
+
+Co-authored-by: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+---
+ zig/kernels/cuda/dsv41_ops.cu    | 44 ++++++++++++++++++++++++++++++++
+ zig/src/families/dsv41/draft.zig | 39 ++++++++++++++++++++--------
+ zig/src/families/dsv41/model.zig |  5 ++++
+ zig/src/families/dsv41/ops.zig   | 34 ++++++++++++++++++++++++
+ 4 files changed, 111 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 32d52414e..6149eef6f 100644
+--- a/zig/kernels/cuda/dsv41_ops.cu
++++ b/zig/kernels/cuda/dsv41_ops.cu
+@@ -1416,3 +1416,47 @@ tf_ds_local_topk_pack_f32_kernel(const float* __restrict__ logits,
+         __syncthreads();
+     }
+ }
++
++// Fused DSpark confidence head: replaces (2*N + 6) launches with 1 launch (grid = N * steps, block = 256).
++extern "C" __global__ void __launch_bounds__(256)
++tf_ds_dspark_conf_kernel(const __nv_bfloat16* __restrict__ xc,
++                         const __nv_bfloat16* __restrict__ markov_embed,
++                         const long long* __restrict__ out_tok,
++                         const float* __restrict__ confw,
++                         float* __restrict__ conf_out,
++                         int n_block, int steps, int D, int rank) {
++    const int row = (int)blockIdx.x;
++    const int s = row / steps;
++    const int j = row - s * steps;
++    const int tid = (int)threadIdx.x;
++
++    const __nv_bfloat16* xc_row = xc + (long long)(s * n_block + j) * D;
++    const long long tok = out_tok[(long long)s * (steps + 1) + j];
++    const __nv_bfloat16* emb_row = markov_embed + tok * rank;
++
++    float sum = 0.0f;
++    for (int d = tid; d < D; d += 256) {
++        sum = fmaf(__bfloat162float(xc_row[d]), confw[d], sum);
++    }
++    for (int k = tid; k < rank; k += 256) {
++        sum = fmaf(__bfloat162float(emb_row[k]), confw[D + k], sum);
++    }
++    const float total = tf_ds_block_reduce_sum(sum);
++    if (tid == 0) conf_out[row] = total;
++}
++
++// Compacts N streams first steps rows from [N, n_block, D] bf16 into [N * steps, D] bf16 (uint4 vectorized).
++extern "C" __global__ void __launch_bounds__(256)
++tf_ds_compact_rows_bf16_kernel(const __nv_bfloat16* __restrict__ src,
++                               __nv_bfloat16* __restrict__ dst,
++                               int n_block, int steps, int D) {
++    const int row = (int)blockIdx.x;
++    const int s = row / steps;
++    const int j = row - s * steps;
++    const int vec = D >> 3;
++    const uint4* sp = (const uint4*)(src + (long long)(s * n_block + j) * D);
++    uint4* dp = (uint4*)(dst + (long long)row * D);
++    for (int i = (int)threadIdx.x; i < vec; i += 256) {
++        dp[i] = sp[i];
++    }
++}
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 78e9ec1ed..d460596c1 100644
+--- a/zig/src/families/dsv41/draft.zig
++++ b/zig/src/families/dsv41/draft.zig
+@@ -239,6 +239,7 @@ pub const Drafter = struct {
+     conf_in: u64, // fp32 [max_rows, D + rank]
+     confw: u64, // fp32 [D + rank]: the head's weight widened (conf.float())
+     conf: u64, // fp32 [max_rows]
++    fused: bool = false, // TF_DS_FUSED_CONF (0132): the fused confidence kernel and the compacted head rows (model wires it)
+     // absorbs: the taps rows (one item's or the items' cat), main_proj's rows, main_x, each stage's wkv rows, the
+     // keys' normed rows (kv_norm_rope's out, not read), positions and ring rows
+     at: u64,
+@@ -561,27 +562,43 @@ pub const Drafter = struct {
+         // the head on every row (this rank's columns: the Markov loop scores them without a gather)
+         try tri_basic.collapse(t, h, pre, dr.xc, R, d);
+         try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
+-        try prompt.grouped(e, ch, R, &.{e.w.head}, &.{dr.xn}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
++        // TF_DS_FUSED_CONF (0132): when the loop reads fewer rows than the streams carry, compact each stream's
++        // first `steps` rows into dr.x and run the head on N * steps rows; the Markov stride follows l_stride
++        const fused = dr.fused and probe == null and e.two == null;
++        const compact_head = fused and steps < n;
++        const head_rows: usize = if (compact_head) N * steps else R;
++        const l_stride: usize = if (compact_head) steps else n;
++        const head_in: u64 = blk: {
++            if (!compact_head) break :blk dr.xn;
++            try e.ops.compactRowsBf16(e.s, dr.xn, dr.x, n, steps, d, N);
++            break :blk dr.x;
++        };
++        try prompt.grouped(e, ch, head_rows, &.{e.w.head}, &.{head_in}, &.{d}, &.{dr.local}, &.{e.w.head.n}, &.{.f32});
+         try Probe.check(probe, .local, S, dr.local);
+         // the Markov loop: out [N, steps + 1], each stream's last token first
+         const ts = steps + 1;
+         var g: MarkovGather = .{ .e = e, .dst = dr.mg };
+         var nt: NoiseTap = .{ .e = e, .dr = dr, .n = N };
+         const noise: ?tri_markov.Tap = if (noisy) .{ .ctx = &nt, .run = NoiseTap.run } else null;
+-        try dr.mk.stepsWith(t, dr.local, dr.out, ts, N, n, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, noise);
++        try dr.mk.stepsWith(t, dr.local, dr.out, ts, N, l_stride, steps, dr.msc, .{ .ctx = &g, .run = MarkovGather.run }, noise);
+         try Probe.check(probe, .markov, S, dr.out);
+         // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
+         const rank = c.markov_rank;
+-        const w = d + rank;
+-        try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
+-        for (0..N) |i| {
+-            try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
+-            try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
++        if (fused) {
++            // TF_DS_FUSED_CONF (0132): one kernel replaces the gatherRows / toF32 / copyRows / cuBLAS-xv chain
++            try e.ops.dsparkConf(e.s, dr.xc, dr.ds.markov_embed, dr.out, dr.confw, dr.conf, n, steps, d, rank, N);
++        } else {
++            const w = d + rank;
++            try e.d.check(e.d.api.cuMemsetD8Async(ch.invalid, 0, 4, e.s.handle), "cuMemsetD8Async");
++            for (0..N) |i| {
++                try e.ops.gatherRows(e.s, dr.ds.markov_embed, c.vocab, dr.out + i * ts * 8, dr.embs + i * steps * rank * 2, rank * 2, steps, ch.invalid);
++                try e.ops.toF32(e.s, dr.xc + i * n * d * 2, dr.xcf + i * steps * d * 4, steps * d);
++            }
++            try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
++            try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
++            try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
++            try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+         }
+-        try e.ops.toF32(e.s, dr.embs, dr.ef, N * steps * rank);
+-        try e.ops.copyRows(e.s, dr.xcf, d * 4, dr.conf_in, w * 4, d * 4, N * steps);
+-        try e.ops.copyRows(e.s, dr.ef, rank * 4, dr.conf_in + d * 4, w * 4, rank * 4, N * steps);
+-        try e.blas.xv(dr.conf_in, dr.confw, dr.conf, N * steps, w);
+     }
+ 
+     /// pre_mix of _stages_fused: hc_pre2 of the streams h with the pending gathered partials posted in (into the spare
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 19f090340..f8e016ca6 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -221,6 +221,9 @@ pub const Model = struct {
+     // and no 2D split; the device-draw path keeps its full logits.
+     fast_head_opt: bool = false,
+     fast_head_host: [2 * round.max_rows * 2 * round.head_topk_k]f32 = undefined,
++    // TF_DS_FUSED_CONF=1: the drafter fuses its confidence head into one kernel and, when the Markov loop reads
++    // fewer rows than the streams carry, compacts the head's input to N * steps rows (PR #152)
++    fused_draft_opt: bool = false,
+     // profiling (lanes' --profile): the last round's forward and absorb, synchronized apart (ns)
+     prof: bool = false,
+     timer: ?*round.PhaseTimer = null, // a profile's GPU time by phase (eager rounds)
+@@ -253,6 +256,7 @@ pub const Model = struct {
+         m.gpa = gpa;
+         if (std.c.getenv("TF_DS_REPLAY_FLOOR")) |v| prompt.replay_floor = std.mem.eql(u8, std.mem.span(v), "1"); // every rank alike
+         m.fast_head_opt = if (std.c.getenv("TF_DS_FAST_HEAD")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
++        m.fused_draft_opt = if (std.c.getenv("TF_DS_FUSED_CONF")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false; // every rank alike
+         const idx_split_env = std.c.getenv("TF_DS_IDX_SPLIT"); // every rank alike
+         prompt.idx_split = if (idx_split_env) |v| std.mem.eql(u8, std.mem.span(v), "1") else true;
+         prompt.idx_split_min_comp = if (idx_split_env != null) 0 else 65536;
+@@ -492,6 +496,7 @@ pub const Model = struct {
+         if (o.drafts) {
+             m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
+             m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
++            m.dr.?.fused = m.fused_draft_opt;
+             if (o.graphs) {
+                 m.pgraphs = draft.PassGraphs.init(gpa);
+                 m.dr.?.graphs = &m.pgraphs.?;
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 238c67a37..f40e2107c 100644
+--- a/zig/src/families/dsv41/ops.zig
++++ b/zig/src/families/dsv41/ops.zig
+@@ -68,6 +68,8 @@ pub const Ops = struct {
+     zero_slot_wt: cuda.Function,
+     drop_slot: cuda.Function,
+     local_topk_pack_f32: cuda.Function,
++    dspark_conf: cuda.Function,
++    compact_rows_bf16: cuda.Function,
+     prune: ?expert_prune.Mode = null, // TF_DS_T13_EXPERT_PRUNE and _EXPERT_CAP, read at load
+     prune_fn: ?cuda.Function = null, // looked up only when the switch is on
+     keyed_noise: ?cuda.Function = null, // TF_DS_T26_KEYED_DRAFT, looked up only when on
+@@ -115,6 +117,8 @@ pub const Ops = struct {
+             .zero_slot_wt = try fm.function("tf_ds_zero_slot_wt_kernel"),
+             .drop_slot = try fm.function("tf_ds_drop_slot_kernel"),
+             .local_topk_pack_f32 = try fm.function("tf_ds_local_topk_pack_f32_kernel"),
++            .dspark_conf = try fm.function("tf_ds_dspark_conf_kernel"),
++            .compact_rows_bf16 = try fm.function("tf_ds_compact_rows_bf16_kernel"),
+             .prune = prune,
+             .prune_fn = if (prune != null) try fm.function("tf_ds_expert_prune_kernel") else null,
+             .keyed_noise = if (envOn(keyed_env)) try fm.function("tf_ds_keyed_noise_kernel") else null,
+@@ -548,6 +552,36 @@ pub const Ops = struct {
+         a.add(out_pairs);
+         try go(o.local_topk_pack_f32, s, rows, 256, &a);
+     }
++
++    /// Fused DSpark confidence head (0132): one launch replaces the gatherRows/toF32/copyRows/cuBLAS-xv chain.
++    pub fn dsparkConf(o: *const Ops, s: cuda.Stream, xc: u64, markov_embed: u64, out_tok: u64, confw: u64, conf_out: u64, n_block: usize, steps: usize, d: usize, rank: usize, n_streams: usize) !void {
++        if (n_streams == 0 or steps == 0) return;
++        var a: cuda.Args = .{};
++        a.add(xc);
++        a.add(markov_embed);
++        a.add(out_tok);
++        a.add(confw);
++        a.add(conf_out);
++        a.add(@as(c_int, @intCast(n_block)));
++        a.add(@as(c_int, @intCast(steps)));
++        a.add(@as(c_int, @intCast(d)));
++        a.add(@as(c_int, @intCast(rank)));
++        try go(o.dspark_conf, s, n_streams * steps, 256, &a);
++    }
++
++    /// Compacts N streams' first `steps` rows from [N, n_block, d] bf16 into [N * steps, d] bf16 (0132).
++    pub fn compactRowsBf16(o: *const Ops, s: cuda.Stream, src: u64, dst: u64, n_block: usize, steps: usize, d: usize, n_streams: usize) !void {
++        if (n_streams == 0 or steps == 0) return;
++        std.debug.assert(d % 8 == 0);
++        var a: cuda.Args = .{};
++        a.add(src);
++        a.add(dst);
++        a.add(@as(c_int, @intCast(n_block)));
++        a.add(@as(c_int, @intCast(steps)));
++        a.add(@as(c_int, @intCast(d)));
++        try go(o.compact_rows_bf16, s, n_streams * steps, 256, &a);
++    }
++
+ };
+ 
+ test "launch geometry of the development launchers" {
+-- 
+2.56.1
+

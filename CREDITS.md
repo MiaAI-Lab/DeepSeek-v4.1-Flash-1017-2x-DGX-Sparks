@@ -41,6 +41,7 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   (commit [`0430154`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/pull/37/commits/0430154e85ed00702a76989f7ba83282eb3eefd8)); carried as sent, renumbered.
 - **`zig/patches/0049-first-draft-depth.patch`** (a stream's first drafts after its prompt take the head's depth) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #104](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/104), ported from his own engine line onto the pinned engine.
 - **`zig/patches/0050-draft-calibration.patch`** (`TF_DS_T25_DRAFT_CAL`, the per-stream draft calibration) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #105](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/105), ported from his own engine line onto the pinned engine.
+- **`zig/patches/0134-draft-cal-first-round-weight.patch`** (a cold stream's first `TF_DS_T25_DRAFT_CAL` verify folds in at the weight) is Fix A of [issue #146](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/issues/146) by **Giorgio De Trane ([Gdetrane](https://github.com/Gdetrane))**, who diagnosed the shared-round stall and measured the fix on a GB10 pair; ported with tests by Mark Bakhit ([Archmonger](https://github.com/Archmonger)).
 - **`zig/patches/0051-prompt-rows.patch`** (`TF_DS_PROMPT_WINDOW_ROWS` and `TF_DS_PROMPT_GEMM_ROWS`) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #106](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/106), ported from his own engine line onto the pinned engine.
 - **`zig/patches/0064-dsml-opener-short-payload.patch`** (a tool-call block too short to hold the DSML block it opens with is no
   longer cut as one) was authored by **Hector Isaza** ([hecisaza](https://github.com/hecisaza)), first as `0053` of the 4-Spark recipe in
@@ -66,6 +67,10 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   **[making](https://github.com/making)** in
   [issue #40](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold/issues/40) there; ported to
   this engine by **Hector Isaza** ([hecisaza](https://github.com/hecisaza)).
+- **`zig/patches/0091-prefill-slice.patch`** (`TF_DS_PREFILL_SLICE`, the layer-sliced prompt prefill) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #107](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/107), ported from his own engine line onto the pinned engine.
+- **`zig/patches/0092-expert-prune-cap.patch`** (`TF_DS_T13_EXPERT_PRUNE`, `TF_DS_T13_EXPERT_CAP` and `TF_DS_T15_PLACE_BOUND`; the default rule behind `TF_DS_T13_EXPERT_PRUNE=1`, p85k, is [Jay Leaton](https://github.com/jayleaton)'s rule) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #108](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/108), ported from his own engine line onto the pinned engine.
+- **`zig/patches/0093-keyed-draft.patch`** (`TF_DS_T26_KEYED_DRAFT`, the keyed draft noise) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #109](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/109), ported from his own engine line onto the pinned engine.
+- **`zig/patches/0094-device-draw.patch`** (`TF_DS_T27_DEVICE_DRAW`, the on-device draw of sampled rows) was authored by **Lukasz Raczylo** ([lukaszraczylo](https://github.com/lukaszraczylo)) in [pull request #110](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks/pull/110), ported from his own engine line onto the pinned engine.
 - **`tools/claims/0046-server-get-delete-body-discard.sh`** (checks that patch on a running server) was written by **Hector Isaza**
   ([hecisaza](https://github.com/hecisaza)) with the verify step of [inference-agent-kit](https://github.com/hecisaza/inference-agent-kit), in
   [hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold](https://github.com/hecisaza/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold)
@@ -180,8 +185,7 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
 - Taken from the GLM-5.3-Flash recipe, with the model name and the native server's reply fields changed:
   `tools/client.py`, `tools/toolcheck.py` and `tools/needle.py` by Mia's AI Lab; `tools/end_of_turn.py` by
   **[Alexbob0](https://github.com/Alexbob0)**; `tools/anthropiccheck.py` by **Eduardo Florencio**
-  ([eduffd](https://github.com/eduffd)); `docs/hermes-agent.md`, the Hermes Agent setup, by **Steve Darlow**
-  ([@kerpopule](https://github.com/kerpopule)); `scripts/zig_flags.py` (the serve flags checked against
+  ([eduffd](https://github.com/eduffd)); `scripts/zig_flags.py` (the serve flags checked against
   `tensorfold-native capabilities --json`), `scripts/publish-image.sh` and the registry pull in `scripts/prepare.sh`, and the
   issue and pull request templates and `FUNDING.yml` in `.github`, by Mia's AI Lab.
 - **`zig/patches/0001-c7-indexer-split.patch`** is a change to BertholomusAI's engine written by Mia's AI Lab for this recipe (Apache-2.0),
@@ -246,7 +250,8 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
   which `0013` ports as `core/spill/store_test.zig`, and twelve fix commits to `0110` there, from `269dc92` to
   [`f32226b`](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold/pull/124/commits/f32226b3cc5f443117d6d2411b1f2433c52f33a6)
   (the read-ahead's preallocated buffers), which the port of `0110` carries. The recipe side (`scripts/port.sh`, `scripts/port_test.sh`,
-  `scripts/port-patches.sh`, the spill folder checks and ownership in `start.sh` / `stop.sh`, `docs/PORT-RECIPE.md`) was written
+  `scripts/port-patches.sh`, the spill folder checks and ownership in `start.sh` / `stop.sh`, the spill and KV sharding
+  section of `docs/configuration.md`) was written
   for this recipe by wojo, after the GLM recipe's spill settings (`SPILL_GIB`, `SPILL_DIR`, the `/spill` mount; Mia's AI Lab and wojo).
 - **`zig/patches/0023-server-prepare-memory.patch`** (rank 0's memory when several long prompts are prepared at once,
   `TENSORFOLD_PREPARE_FLOOR_GIB`), a fix to the base engine rather than a part of the port, was authored by **Robert
@@ -285,3 +290,5 @@ License 2.0 ([`LICENSE`](LICENSE)); [`NOTICE`](NOTICE) carries the notices that 
 
 "DeepSeek" belongs to DeepSeek; "DGX Spark" and "GB10" belong to NVIDIA. This recipe is not affiliated with or endorsed
 by DeepSeek, NVIDIA, the TensorFold authors or BertholomusAI.
+- **`zig/patches/0095-dsv41-recurrent-loop.patch`** (`TF_DS_LOOP`, `TF_DS_LOOP_DIR`, `TF_DS_LOOP_CD_OMEGA`, off by default): the recurrent-depth loop adapter (`R5-A@300` / `R4-B'@200`), `LoopCD-Hidden` spec and LiveCodeBench v6 harness were authored by **Jason Titus** ([jasontitus](https://github.com/jasontitus)) in [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval); ported into TensorFold's Zig/CUDA engine and calibrated (`omega=0.15`) for EXL3 2.9-bpw at 1M context on 2x DGX Spark by **Mike** ([Mikehutu](https://github.com/Mikehutu)); adapted to the fork's prefill-slice `sliceRun` tree for Tier C.
+

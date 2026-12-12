@@ -1,0 +1,117 @@
+# dsv41 spill: carry the loop's per-pass rings in the state layout (0095 + spill)
+#
+# Follow-up to 0095 (opt-in recurrent-depth loop). With TF_DS_LOOP>1 and SPILL_GIB>0 the engine refused to boot:
+#   tensorfold: the spill state layout does not match the loaded model or its allocation (an engine bug)
+# (error.SpillLayoutMismatch from Model.spillLayout, native.zig openPair). 0095's snapBytes()/snapCopy() pack
+# (depth-1) pass rings for the core layers, but spill v2's StateLayout had exactly one ring plane per layer, so
+# l.small_bytes != m.snapBytes().
+#
+# Fix: Geometry gains pass_rings; StateLayout.init appends that many ring planes after the layers' rings, with
+# layer indices shapes.len + i (pi-major, li-minor over core_start..core_end, matching snapCopy's order).
+# SpillDev.slotPlane maps a ring plane with layer >= rings.len back to lp.pass_rings[pi][core_start + j].
+# max_planes grows 112 -> 304 (4 block planes per 8 sources + 64 layers + 3 passes over 64 core layers + 2 raw
+# stores per 8 sources). Loop off: pass_rings stays 0, so planes, sizes and digest are unchanged.
+#
+# The loop's pass rings are replicated (never owner_only), like every layer ring.
+#
+# Applies on top of 0095 (and 0096/0097). Test: spill_state's "a loop layout carries the passes' rings ..." covers
+# plane order/sizes/digest and the 3-pass guard.
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index 9fc36dfc5..e43e3bfc1 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -993,7 +993,14 @@ pub const Model = struct {
+         pub fn slotPlane(dv: SpillDev, p: spill.Plane, slot: usize) u64 {
+             const m = dv.m;
+             const base: u64 = switch (p.kind) {
+-                .ring => m.rings[p.layer],
++                .ring => blk: {
++                    if (@as(usize, p.layer) < m.rings.len) break :blk m.rings[p.layer];
++                    const lp = m.loop orelse break :blk 0;
++                    const core = lp.core_end - lp.core_start;
++                    const i = @as(usize, p.layer) - m.rings.len;
++                    if (core == 0 or i / core >= lp.cfg.depth - 1) break :blk 0;
++                    break :blk lp.pass_rings[i / core][lp.core_start + i % core];
++                },
+                 .raw_kv => m.caches.raw_kv[p.layer],
+                 .raw_score => m.caches.raw_score[p.layer],
+                 .comp_codes, .comp_scales, .idx_codes, .idx_scales => 0,
+@@ -1052,7 +1059,9 @@ pub const Model = struct {
+             s.* = .{ .ratio = if (kv) lay.ratio else 0, .kv = kv, .idx = kv and lay.idx_wk != null, .raw = kv and lay.ratio > 1 };
+         }
+         const sh = m.caches.shard;
+-        const raw = try spill.StateLayout.init(shapes[0..layers.len], spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows), if (sh != null) .owner_sharded else .replicated);
++        var geo = spill.Geometry.of(m.eng.c, chunk_rows, prompt.ring_extra, prompt.raw_rows);
++        if (m.loop) |lp| geo.pass_rings = (lp.cfg.depth - 1) * (lp.core_end - lp.core_start);
++        const raw = try spill.StateLayout.init(shapes[0..layers.len], geo, if (sh != null) .owner_sharded else .replicated);
+         const l = if (sh) |x| try raw.withParts(x.part) else raw;
+         if (l.small_bytes != m.snapBytes() or m.rings.len != layers.len) return error.SpillLayoutMismatch;
+         const dv: SpillDev = .{ .m = @constCast(m) };
+diff --git a/zig/src/families/dsv41/spill_state.zig b/zig/src/families/dsv41/spill_state.zig
+index b9a2b3a39..a70fd1587 100644
+--- a/zig/src/families/dsv41/spill_state.zig
++++ b/zig/src/families/dsv41/spill_state.zig
+@@ -19,8 +19,9 @@ const Config = @import("config.zig").Config;
+ /// The native spill state format (bumped with any change to the plane order, the encoding or the digest input).
+ pub const format_version: u32 = 1;
+ /// Planes a layout holds at most: 4 block planes for each of up to 8 kv sources, a ring for each of up to 64 layers
+-/// and 2 raw stores for each of up to 8 sources.
+-pub const max_planes = 4 * 8 + 64 + 2 * 8;
++/// plus a pass ring for each of up to 3 extra passes over up to 64 core layers (0095's recurrent loop), and 2 raw
++/// stores for each of up to 8 sources.
++pub const max_planes = 4 * 8 + 4 * 64 + 2 * 8;
+ /// Layers a layout describes at most (Caches' arrays).
+ pub const max_layers = 64;
+ /// Pool slots the generations track (draft.max_streams; model.zig checks it).
+@@ -83,6 +84,9 @@ pub const Geometry = struct {
+     raw_rows: usize,
+     head_dim: usize,
+     index_head_dim: usize,
++    /// 0095's recurrent loop: the per-pass ring planes after the layers' rings (pi-major, li-minor over the core
++    /// layers). 0 without the loop; the planes are ring-kind with layer indices past `shapes.len`.
++    pass_rings: usize = 0,
+ 
+     pub fn of(c: *const Config, block_tokens: usize, ring_extra: usize, raw_rows: usize) Geometry {
+         return .{ .block_tokens = block_tokens, .window = c.window, .ring_extra = ring_extra, .raw_rows = raw_rows, .head_dim = c.head_dim, .index_head_dim = c.index_head_dim };
+@@ -152,6 +156,8 @@ pub const StateLayout = struct {
+         }
+         const ring_rows: u32 = @intCast(g.ringRows());
+         for (0..shapes.len) |i| try l.add(.{ .kind = .ring, .layer = @intCast(i), .row = hd * 2, .rows = ring_rows, .dtype = .bf16 });
++        if (g.pass_rings > 3 * max_layers) return error.BadLayout;
++        for (0..g.pass_rings) |i| try l.add(.{ .kind = .ring, .layer = @intCast(shapes.len + i), .row = hd * 2, .rows = ring_rows, .dtype = .bf16 });
+         for (shapes, 0..) |s, i| if (s.raw) {
+             try l.add(.{ .kind = .raw_kv, .layer = @intCast(i), .row = hd * 4, .rows = @intCast(g.raw_rows), .dtype = .f32 });
+             try l.add(.{ .kind = .raw_score, .layer = @intCast(i), .row = hd * 4, .rows = @intCast(g.raw_rows), .dtype = .f32 });
+@@ -792,6 +798,32 @@ test "the layout digest is stable, covers the geometry and the owner layout" {
+     try std.testing.expectError(error.BadLayout, StateLayout.init(s, Geometry.of(&c, 2048, 16, 64), .replicated));
+ }
+ 
++test "a loop layout carries the passes' rings after the layers' rings (0095's loop with spill)" {
++    var why: config.Why = .{};
++    const c = try config.parse(std.testing.allocator, config.test_config, &why);
++    var shapes: [max_layers]LayerShape = undefined;
++    const sh = try shapesOf(&c, &shapes);
++    const base = try StateLayout.init(sh, Geometry.of(&c, 2048, 16, 64), .replicated);
++    var g = Geometry.of(&c, 2048, 16, 64);
++    g.pass_rings = 2 * 12; // depth 3 over 12 core layers
++    const l = try StateLayout.init(sh, g, .replicated);
++    const rb = base.smallPlanes()[0].slotBytes();
++    try std.testing.expectEqual(base.n_small + 24, l.n_small);
++    try std.testing.expectEqual(base.small_bytes + 24 * rb, l.small_bytes);
++    // snapCopy's order: every layer's ring, then the passes' rings (pi-major, li-minor), then the raw stores
++    for (0..24) |i| {
++        try std.testing.expectEqual(Kind.ring, l.smallPlanes()[sh.len + i].kind);
++        try std.testing.expectEqual(@as(u16, @intCast(sh.len + i)), l.smallPlanes()[sh.len + i].layer);
++        try std.testing.expectEqual(rb, l.smallPlanes()[sh.len + i].slotBytes());
++    }
++    try std.testing.expectEqual(Kind.raw_kv, l.smallPlanes()[sh.len + 24].kind);
++    try std.testing.expect(!std.mem.eql(u8, &base.digest(), &l.digest()));
++    // beyond the loop's three extra passes is refused
++    var g2 = Geometry.of(&c, 2048, 16, 64);
++    g2.pass_rings = 3 * max_layers + 1;
++    try std.testing.expectError(error.BadLayout, StateLayout.init(sh, g2, .replicated));
++}
++
+ /// Shared test counters (FakeDev is passed by value).
+ const Counts = struct { records: usize = 0, copies: usize = 0, fail_at: ?usize = null };
+ 

@@ -1,0 +1,85 @@
+From 5c4c9831e122d64a7d96c86f30d1c5b457f5952e Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:28:32 -0800
+Subject: [PATCH] server: a content list's text parts join with blank lines on
+ the text path too (issue #16)
+
+normalizeImages joined a message's content parts with "\n\n" when the request held a picture anywhere
+(the image path, after the reference's process_image_messages) but appended them with nothing between
+on the text-only path. A client that sends a message as several text parts (omp sends its first user
+message as two) therefore saw that message rendered differently on the first request that carried a
+picture: the prompt diverged right after the system prompt and the picture turn resumed at 0 (or at
+the shared system prefix) instead of from the text-only turn's kept state - a cold pass of the whole
+history (issue #16; diagnosis by @marknx).
+
+The text path now joins the parts with "\n\n" as well. That is also the model's own rendering:
+DeepSeek-V4.1-Flash-1017's encoding.py runs process_image_messages on every message, which joins the
+text blocks with "\n\n". The /tokenize and Anthropic routes go through the same text path. A history
+that already holds multi-part text messages renders differently once after the change, so its kept
+states miss once.
+
+Test: "a multi-part text message renders the same with and without a picture later in the request
+(issue #16)" fails before the change (text path "<reminder>build it" vs image path
+"<reminder>\n\nbuild it") and passes after it.
+---
+ zig/src/server/messages.zig | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/server/messages.zig b/zig/src/server/messages.zig
+index 01744bf20..9c9e7b046 100644
+--- a/zig/src/server/messages.zig
++++ b/zig/src/server/messages.zig
+@@ -214,7 +214,7 @@ test "base64 as Python's b64decode reads it" {
+     try std.testing.expectEqualStrings("", b64decode(a, "").ok);
+ }
+ 
+-/// ``normalize_messages`` (text only): leading system and developer text merged, later ones as ``late_system``; a template that needs a user query gains one user turn after a trailing tool run.
++/// ``normalize_messages`` (text only): leading system and developer text merged, later ones as ``late_system``; a template that needs a user query gains one user turn after a trailing tool run. A content list's text parts are joined with blank lines, as the image path joins them.
+ pub fn normalize(cx: *Cx, messages: ?Value, late_system: []const u8, needs_user_after_tool: bool) errors.Refused!Value {
+     return normalizeImages(cx, messages, late_system, needs_user_after_tool, null);
+ }
+@@ -278,7 +278,11 @@ pub fn normalizeImages(cx: *Cx, messages: ?Value, late_system: []const u8, needs
+         var item: *json.Object = base;
+         if (content != null and content.? == .array) {
+             var text: std.ArrayList(u8) = .empty;
+-            for (content.?.array) |part| {
++            // parts joined with blank lines, as the image path and the reference (encoding.py's process_image_messages, which
++            // runs on every message) join them: the first request with a picture then renders an earlier multi-part text
++            // message as the text-only requests before it did, and resumes from their kept state (issue #16)
++            for (content.?.array, 0..) |part, k| {
++                if (k > 0) try text.appendSlice(cx.a, "\n\n");
+                 const typed = part == .object and part.get("type") != null and part.get("type").? == .string and std.mem.eql(u8, part.get("type").?.string, "text");
+                 if (!typed or fields.hasMedia(part)) return cx.refuse("this server accepts text parts only; image, audio and video inputs are unsupported");
+                 const t = part.get("text") orelse return cx.refuse("a text content part must contain a text string");
+@@ -592,3 +596,28 @@ test "a replayed reasoning field renders inside the history turn's think block"
+     const rendered = try @import("template").renderChat(cx.a, source, try hf_text.toStd(cx.a, out), .null, .{ .object = .empty }, false, null);
+     try std.testing.expectEqualStrings("[user]q<think>r</think>a[user]q2", rendered);
+ }
++
++test "a multi-part text message renders the same with and without a picture later in the request (issue #16)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: Cx = .{ .a = arena.allocator() };
++    const ph = "<\u{ff5c}deepseek_image\u{ff5c}>";
++    // a harness's first user message as two text parts, then a text-only turn
++    const head = "[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"<reminder>\"}, {\"type\": \"text\", \"text\": \"build it\"}]}, {\"role\": \"assistant\", \"content\": \"ok\"}";
++    const text_only = (try json.parseText(cx.a, head ++ ", {\"role\": \"user\", \"content\": \"next\"}]")).ok;
++    const with_picture = (try json.parseText(cx.a, head ++ ", {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"look\"}, {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,aGVsbG8=\"}}]}]")).ok;
++    // a server that takes images: the text-only request goes the text path, the picture request the image path
++    var none: Images = .{ .placeholder = ph };
++    const a = try normalizeImages(&cx, text_only, "system", false, &none);
++    try std.testing.expectEqual(@as(usize, 0), none.list.items.len);
++    var images: Images = .{ .placeholder = ph };
++    const b = try normalizeImages(&cx, with_picture, "system", false, &images);
++    try std.testing.expectEqual(@as(usize, 1), images.list.items.len);
++    // the earlier message is the same text in both, so the picture request's prompt extends the text request's prefix
++    try std.testing.expectEqualStrings(a.array[0].get("content").?.string, b.array[0].get("content").?.string);
++    try std.testing.expectEqualStrings("<reminder>\n\nbuild it", a.array[0].get("content").?.string);
++    try std.testing.expectEqualStrings("look\n\n" ++ ph, b.array[2].get("content").?.string);
++    // and the plain text path (no image support) joins the same way
++    const c = try normalize(&cx, text_only, "system", false);
++    try std.testing.expectEqualStrings("<reminder>\n\nbuild it", c.array[0].get("content").?.string);
++}
+-- 
+2.56.1
+

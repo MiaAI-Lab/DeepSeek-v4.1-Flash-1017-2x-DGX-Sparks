@@ -42,6 +42,8 @@ echo "$host $*" >> "$SIM/ssh.log"
 grep -qxF "$host" "$SIM/unreachable" 2>/dev/null && { echo "ssh: connect to host $host: No route to host" >&2; exit 255; }
 grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 mkdir -p "$SIM/home/$host"
+# $SIM/env/<host>: variables that Spark's shell has (e.g. MEM_PROC, the /proc it reads its watermarks from)
+[[ ! -f "$SIM/env/$host" ]] || { set -a; source "$SIM/env/$host"; set +a; }
 SIM_HOST=$host HOME="$SIM/home/$host" exec BASH -c "$*"
 """
 
@@ -281,7 +283,7 @@ class StopSh(ScriptTest):
                     self.assertEqual(self.left(h), [NAME], h)
 
 
-class StartRestart(ScriptTest):
+class StartSandbox(ScriptTest):
     """./start.sh with only what needs a Spark replaced: the links (detect_links), flock, ss, free, hostname, curl's
     answers (the server ready, the smoke test's reply) and scripts/prepare.sh (it records that it ran)."""
     FAKES = {
@@ -319,6 +321,22 @@ detect_links() {
     def prepared(self):
         return (self.sim / "events").exists()
 
+
+class StartRestart(StartSandbox):
+    def test_loop_guard_is_opt_in_and_retains_history_policy(self):
+        for enabled in ("0", "1"):
+            with self.subTest(enabled=enabled):
+                code, out = self.run_script(["start.sh", "restart"], {"LOOP_GUARD": enabled, "DROP_REASONING_HISTORY": "0"})
+                self.assertEqual(code, 0, out)
+                log = (self.sim / "docker.log").read_text()
+                head = [line for line in log.splitlines() if line.startswith("head docker run -d ")][-1]
+                self.assertEqual("--loop-guard" in head.split(), enabled == "1")
+                self.assertNotIn("--drop-reasoning-history", head)
+                self.assertNotIn("--loop-guard-stop", head)
+        code, out = self.run_script(["start.sh"], {"LOOP_GUARD": "bad"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("LOOP_GUARD is 0 or 1", out)
+
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
@@ -329,7 +347,7 @@ detect_links() {
 
     def test_graphs_with_a_pool_off_the_4096_grid_warns(self):
         # issues #65 and #63: a round's context bucket is capped at the pool, so a pool off the 4,096 grid gives the
-        # indexer's _index_score a tile count the kit has no captured variant for (MissingTritonVariant, then 901)
+        # indexer's _index_score a tile count the kit has no captured variant for (MissingTritonVariant)
         for context, warned in [("400000", True), ("500000", True), ("524288", False), ("262144", False)]:
             with self.subTest(context=context):
                 code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "CONTEXT": context})
@@ -385,6 +403,94 @@ detect_links() {
         self.assertEqual(code, 0, out)
         self.assertTrue(self.prepared(), out)
         self.assertIn("Not ready yet", out)
+
+
+class Watermarks(StartSandbox):
+    """Issue #143: a vm.min_free_kbytes raised for another recipe (5 GiB here) makes MemAvailable read ~7.5 GiB short, so
+    the MIN_AVAIL_GIB check, the engine's load reserve and memguard misread the Spark. start.sh reads each Spark's zone
+    watermarks (scripts/memavail.sh mem_watermarks, from MEM_PROC instead of /proc here) and warns, naming the sysctl."""
+    STOCK = (45165, [("DMA", 61, 235, 409), ("Normal", 11229, 42928, 74627), ("Movable", 32, 32, 32)])
+    RAISED = (5242880, [("DMA", 7270, 9087, 10905), ("Normal", 1303450, 1629312, 1955175), ("Movable", 32, 32, 32)])
+
+    def proc(self, host, which):
+        d = self.sim / "proc" / host
+        (d / "sys" / "vm").mkdir(parents=True, exist_ok=True)
+        min_free, zones = which
+        (d / "sys" / "vm" / "min_free_kbytes").write_text(f"{min_free}\n")
+        (d / "sys" / "vm" / "watermark_scale_factor").write_text("10\n")
+        (d / "meminfo").write_text("MemTotal:       127597204 kB\nMemFree:        2960664 kB\nMemAvailable:   7328596 kB\n")
+        (d / "zoneinfo").write_text("".join(
+            f"Node 0, zone {name:>8}\n  pages free     10\n        min      {lo}\n        low      {mid}\n        high     {hi}\n"
+            f"  pagesets\n    cpu: 0\n              count:    100\n              high:     4000000\n" for name, lo, mid, hi in zones))
+        if host == "head":
+            self.env["MEM_PROC"] = str(d)
+        else:
+            (self.sim / "env").mkdir(exist_ok=True)
+            (self.sim / "env" / host).write_text(f"MEM_PROC={d}\n")
+
+    def warned(self, out):
+        return [l for l in out.splitlines() if "vm.min_free_kbytes is" in l]
+
+    def test_raised_min_free_kbytes_warns_for_that_spark(self):
+        for head, worker in [(self.RAISED, self.STOCK), (self.STOCK, self.RAISED), (self.RAISED, self.RAISED)]:
+            with self.subTest(head=head[0], worker=worker[0]):
+                self.proc("head", head)
+                self.proc("w1", worker)
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0"})
+                self.assertEqual(code, 0, out)   # a warning: it still starts
+                self.assertNoTraceback(out)
+                lines = self.warned(out)
+                self.assertEqual(len(lines), [head, worker].count(self.RAISED), out)
+                self.assertEqual(any("this Spark: vm.min_free_kbytes is 5242880 kB (5.0 GiB)" in l for l in lines), head is self.RAISED, out)
+                self.assertEqual(any("w1: vm.min_free_kbytes is 5242880 kB" in l for l in lines), worker is self.RAISED, out)
+                for l in lines:
+                    self.assertIn("high watermarks hold back 7.5 GiB", l)
+                    self.assertIn("sudo sysctl -w vm.min_free_kbytes=45183", l)
+                    self.assertIn("/etc/sysctl.d/", l)
+                    self.assertIn("issue #143", l)
+                self.assertIn("is now LIVE", out)
+
+    def test_stock_watermarks_say_nothing(self):
+        self.proc("head", self.STOCK)
+        self.proc("w1", self.STOCK)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.warned(out), [], out)
+
+    def test_watermark_warn_gib_zero_turns_it_off_and_a_bad_value_refuses(self):
+        self.proc("head", self.RAISED)
+        self.proc("w1", self.RAISED)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "WATERMARK_WARN_GIB": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.warned(out), [], out)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "WATERMARK_WARN_GIB": "8"})
+        self.assertEqual(self.warned(out), [], out)   # 7.5 GiB is under an 8 GiB threshold
+        before = len(self.launched())
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "WATERMARK_WARN_GIB": "lots"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("WATERMARK_WARN_GIB is a number of GiB", out)
+        self.assertEqual(len(self.launched()), before, out)
+
+    def test_dry_run_warns_too(self):
+        self.proc("head", self.STOCK)
+        self.proc("w1", self.RAISED)
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.warned(out)), 1, out)
+        self.assertIn("w1: vm.min_free_kbytes is 5242880 kB", out)
+        self.assertEqual(self.launched(), [], out)
+
+    def test_memory_refusal_names_the_watermarks(self):
+        # the check reads this machine's /proc/meminfo: no machine has 100000 GiB, so it refuses on this Spark
+        for which, named in [(self.RAISED, True), (self.STOCK, False)]:
+            with self.subTest(min_free=which[0]):
+                self.proc("head", which)
+                self.proc("w1", self.STOCK)
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "MIN_AVAIL_GIB": "100000", "MIN_AVAIL_WAIT_S": "0"})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("memory available here", out)
+                self.assertEqual("its kernel watermarks are raised" in out, named, out)
+                self.assertEqual(self.launched(), [], out)
 
 
 class PreparedState(ScriptTest):

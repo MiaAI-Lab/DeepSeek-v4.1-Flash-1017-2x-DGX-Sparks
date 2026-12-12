@@ -6,13 +6,21 @@ serves the API and drives the rounds, rank 1 (`tf-dsv41-lanes`) follows. Credits
 
 ## What is in the image
 
-`zig/Dockerfile`, built by `scripts/prepare.sh` (no GPU needed), on NVIDIA's PyTorch container `nvcr.io/nvidia/pytorch:26.07-py3`:
+`zig/Dockerfile`, built by `scripts/prepare.sh` (no GPU needed), on NVIDIA's PyTorch container `nvcr.io/nvidia/pytorch:26.10-py3`:
 
 | Part | Source |
 | --- | --- |
-| `tensorfold-native`, `tf-dsv41-lanes` | BertholomusAI's `bertholomus/TensorFold`, branch `deepseek-v41-zig`, commit `fbbc971` (`TF_REF`), plus `zig/patches/*.patch` (applied in filename order; [`../zig/patches/README.md`](../zig/patches/README.md)), built with Zig 0.17.0 and nvcc (sm_121 fatbins are embedded in the binary) |
+| `tensorfold-native`, `tf-dsv41-lanes` | BertholomusAI's `bertholomus/TensorFold`, branch `deepseek-v41-zig`, commit `fbbc971` (`TF_REF`), plus `zig/patches/*.patch` (applied in filename order; [`../zig/patches/README.md`](../zig/patches/README.md)), built with Zig 0.17.1 and nvcc (sm_121 fatbins are embedded in the binary) |
 | `tf-dsv41-rank-cache`, `make_token_map.py`, `make_rope.py`, `make_bias_vl.py` | the same fork's branch `deepseek-v41-zig-tp4`, commit `5940208` (`INPUTS_REF`); only these four files are kept |
 | the kernel kit (`TF_DS_KIT`, `TENSORFOLD_CUDA_KERNELS=<kit>/aot`) | not in the image: `kit/` of BertholomusAI's `deepseek-v4.1-tensorfold-tp2-2xgb10` at `abe07c7` (`KIT_REF`), fetched by `scripts/prepare.sh` into the Hugging Face cache and read by both ranks over NFS |
+
+For Zig 0.17.1, the Docker build asserts each checkout's original `.zig-version` is 0.17.0 and advances it to 0.17.1 before compilation. The existing strict compiler check remains intact. Explicit 0.17.0 version/SHA overrides retain the original source pin; other unverified compiler versions still fail that check.
+
+Pillow 13.0.0 is installed explicitly for the isolated Python child that decodes non-PNG image input.
+
+See [native image builds](image-build.md) for BuildKit requirements, staged
+compilation, compiler-cache behavior and the files retained in the final image.
+The NVIDIA base and safetensors version remain pinned.
 
 The image tag is `tensorfold-dsv41:exl3-tp2-<hash>` of the patches, the Dockerfile and the pins (`IMAGE` overrides it).
 
@@ -49,7 +57,8 @@ How `scripts/config.sh` reaches the two commands (the flags and variables are th
 | `DRAFTS` | `--no-drafts` when 0 | `--drafts` |
 | `GRAPHS`, `SIDE`, `PREFETCH`, `ENGRAM_AIO` | `TF_DS_GRAPHS`, `TF_DS_HC_SIDE`, `TF_DS_L2_PREFETCH`, `TF_DS_ENGRAM_AIO` | `--graphs`, `--side`, `--prefetch`, `--aio` |
 | `GRAPH_CAP` | `TF_DS_GRAPH_CAP` | `--graph-cap` (`zig/patches/0033`) |
-| none: export `TF_DS_CONNECT_S` (seconds, 1 to 86400, default 300) | `TF_DS_CONNECT_S` (rank 0 only validates it) | `TF_DS_CONNECT_S`: how long rank 1 retries its connect (`zig/patches/0035`) |
+| `STEP_AHEAD` | `TF_DS_STEP_AHEAD=1` when 1 (`zig/patches/0090`) | (rank 0 only) |
+| none: export `TF_DS_CONNECT_S` (seconds, 1 to 86400, default 300) | `TF_DS_CONNECT_S` (both ranks validate it) | `TF_DS_CONNECT_S`: how long rank 1 retries its connect (`zig/patches/0037`) |
 | `RDMA` | `TF_RDMA_DEVICES`, `TF_RDMA_GID_INDEX` | `--rdma`, `TF_RDMA_GID_INDEX` |
 | `RDMA_IDLE_S`, `RDMA_NAP_US` | `TF_RDMA_IDLE_S`, `TF_RDMA_NAP_US` | the same, through `ENGINE_ENV` (`zig/patches/0010`; recipe default 2 s / 500 µs) |
 | `REPLAY_FLOOR` | `TF_DS_REPLAY_FLOOR` | `TF_DS_REPLAY_FLOOR` |

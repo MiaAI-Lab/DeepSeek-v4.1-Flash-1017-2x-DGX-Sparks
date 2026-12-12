@@ -1,0 +1,387 @@
+From 2fe9a475e5dbeea6868916a8a10768c70c945441 Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:31:43 -0800
+Subject: [PATCH] core: a pass holds the kept state it resumed by serial, so a
+ cut-in's eviction cannot fault its report (#36)
+
+Rank 0 segfaulted in LaneHost.Job.reported (lane_host.zig `job.stream.cached
+== e.at`), reached from Job.kept or serviceLoop, with the prompt cache at its
+budget (issue #36, engine fbbc971 + patches 0001-0068). The job kept the
+looked-up *pc.Entry from admission until its pass reported, on the premise
+that nothing keeps between the lookup and the stream's own pass. With
+TF_FILL_CHUNKS a pass runs in pieces and a cut-in (TF_FILL_CUT_IN) runs whole
+between two of them: the cut-in's reserve and its marks' keeps evict to fit,
+and can evict and free the very entry the paused pass resumed. The paused
+pass's next mark (Job.kept) or the service loop then calls reported(), which
+read e.at from freed memory. (When the freed address was reused by a newer
+entry, resumed() could also credit the wrong state.)
+
+The job now holds a pc.Ref (the entry's serial and position) instead of the
+pointer. Every Entry gets a serial from the store at creation (keepWith,
+adopt, recall); reported() compares against the recorded position and calls
+Store.resumedRef, which finds the entry by serial while it is held and, once
+it is gone, counts only the outcome (a hit when the rows were restored, a
+failure when the restore failed). The backend already re-checks its snapshot
+against its own list (dsv41 Lanes.usable) before restoring.
+
+Tests: lane_host_reuse_test's cut-in test (an allocator that maps each block
+on its own and makes it PROT_NONE when freed, so a read of a freed entry
+faults) segfaults on the old code in reported() <- kept() exactly as rank 0
+did, 15 of 15 runs, and passes 30 of 30 with the fix; a prompt_cache test
+pins resumedRef for a held and an evicted entry. `zig build
+test-cache-entry-ref` runs both; `zig build test` passes.
+---
+ zig/build/cuda.zig                    |   1 +
+ zig/src/core/lane_host.zig            |  11 +-
+ zig/src/core/lane_host_reuse_test.zig | 150 ++++++++++++++++++++++++++
+ zig/src/core/prompt_cache.zig         |  35 +++++-
+ zig/src/core/prompt_cache_test.zig    |  36 +++++++
+ 5 files changed, 225 insertions(+), 8 deletions(-)
+
+diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
+index 7bfb697d4..20f9c65b4 100644
+--- a/zig/build/cuda.zig
++++ b/zig/build/cuda.zig
+@@ -229,6 +229,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, step: *std.Build.S
+     for ([_]*std.Build.Module{ cuda, mods.core, mods.lanes, mods.nemotron, eng.api, eng.engines, eng.dsv41, stagger(b, host, .debug) }) |m| step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+     // the named fault steps of upstream ashhart/TensorFold 4676af66a's cuda_fault_host.zig: the sticky-context tests alone
+     b.step("test-cuda-context-health-host", "Sticky CUDA context faults and health custody without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"CUDA context health:"} })).step);
++    b.step("test-cache-entry-ref", "A pass reports the kept state it resumed by serial, after a keep evicted it (#36)").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = eng.api, .filters = &.{"(#36)"} })).step);
+     b.step("test-cuda-fault-admission-host", "Sticky context health reaches native status and refuses admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = eng.engines, .filters = &.{"CUDA context health:"} })).step);
+     const cli = b.createModule(.{ .root_source_file = b.path("zig/src/cli/cuda_main.zig"), .target = host, .optimize = .debug, .link_libc = true });
+     cli.addImport("cuda", cuda);
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 720095043..91aad696f 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -288,7 +288,7 @@ pub const LaneHost = struct {
+         prefill_sent: bool = false, // a lone driver's prefilled event went out
+         began: i96 = 0,
+         prefilled: ?i96 = null,
+-        entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
++        entry: ?pc.Ref = null, // the kept state the backend restores, until its prompt pass reports (by serial: #36)
+         marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
+         kept0: u64 = 0, // the store's kept count when the job looked it up
+         warm: ?*Warm = null, // a step-ahead pass: its own request and tokens, freed with the job
+@@ -334,7 +334,7 @@ pub const LaneHost = struct {
+ 
+         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
+         fn reported(job: *Job) void {
+-            const e = job.entry orelse return;
++            const e = job.entry orelse return; // (its serial and position: a keep may have freed the entry itself)
+             job.entry = null;
+             const store = job.host.cache orelse return;
+             if (!job.started) return;
+@@ -349,7 +349,7 @@ pub const LaneHost = struct {
+                     job.lineage = fresh;
+                 }
+             }
+-            if (job.stream.reuse_failed) store.resumed(e, job.request.cacheKey(), false) else if (ok) store.resumed(e, job.request.cacheKey(), true);
++            if (job.stream.reuse_failed) store.resumedRef(e, job.request.cacheKey(), false) else if (ok) store.resumedRef(e, job.request.cacheKey(), true);
+         }
+     };
+ 
+@@ -1151,9 +1151,10 @@ pub const LaneHost = struct {
+             grammar = .{ .vocab = vocab orelse return h.drop(job, "this engine enforces json_object, json_schema and choice structures"), .program = if (st.kind == .json) null else st.program, .after = st.after };
+         }
+         var reuse: lanes.stream.Reuse = .{};
+-        // the entry stays alive until the backend restores it: nothing keeps between here and this stream's own pass
++        // the entry may not outlive this stream's own pass: a cut-in between its pieces (or another pass's keep before
++        // it opens) can evict it, so the job holds it by serial (#36) and the backend checks its state is still kept
+         if (cacheable(r)) if (h.cache) |store| if (store.lookup(h.gpa, r.cacheKey(), r.history_len, r.shared_prefixes, r.chunks)) |l| {
+-            job.entry = l.entry;
++            job.entry = if (l.entry) |e| e.ref() else null;
+             job.kept0 = store.counts.kept;
+             job.marks = l.marks;
+             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
+diff --git a/zig/src/core/lane_host_reuse_test.zig b/zig/src/core/lane_host_reuse_test.zig
+index b3bc50a6e..320556200 100644
+--- a/zig/src/core/lane_host_reuse_test.zig
++++ b/zig/src/core/lane_host_reuse_test.zig
+@@ -441,6 +441,156 @@ test "a turn resuming its kept state cuts in when the tokens it computes fit cut
+     for (seen[second..]) |s| try std.testing.expect(s[0] != t2.items.len);
+ }
+ 
++/// An allocator whose every block is a mapping of its own, made inaccessible when freed and never handed out again: a
++/// read of a freed block faults at once, as rank 0 did on the store's freed entry in #36, where the debug allocator
++/// would hand back poisoned bytes or another live object at the same address.
++const Guarded = struct {
++    blocks: std.ArrayList([]align(std.heap.page_size_min) u8) = .empty, // every mapping, freed ones too (unmapped at deinit)
++    live: usize = 0,
++    fn allocator(g: *Guarded) std.mem.Allocator {
++        return .{ .ptr = g, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
++    }
++    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
++        const g: *Guarded = @ptrCast(@alignCast(ptr));
++        if (alignment.toByteUnits() > std.heap.page_size_min) return null;
++        const m = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return null;
++        g.blocks.append(std.testing.allocator, m) catch {
++            std.posix.munmap(m);
++            return null;
++        };
++        g.live += 1;
++        return m.ptr;
++    }
++    fn free(ptr: *anyopaque, memory: []u8, _: std.mem.Alignment, _: usize) void {
++        const g: *Guarded = @ptrCast(@alignCast(ptr));
++        _ = std.os.linux.mprotect(memory.ptr, memory.len, .{}); // PROT_NONE: kept mapped, so the address is not reused
++        g.live -= 1;
++    }
++    fn deinit(g: *Guarded) void {
++        for (g.blocks.items) |m| std.posix.munmap(m);
++        g.blocks.deinit(std.testing.allocator);
++    }
++};
++
++test "a cut-in evicting the state a pass in pieces resumed: the pass's report does not read the freed entry (#36)" {
++    const gpa = std.testing.allocator;
++    const io = std.testing.io;
++    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
++    defer cfg.deinit(gpa);
++    const Hold = struct { // the resumed turn's first piece waits until the cut-in is queued
++        mutex: std.Io.Mutex = .init,
++        armed: bool = false,
++        started: bool = false,
++        sent: bool = false,
++        fn call(ctx: *anyopaque, s: *lanes.Stream, chunk: usize) void {
++            const w: *@This() = @ptrCast(@alignCast(ctx));
++            w.mutex.lockUncancelable(io);
++            const wait = w.armed and s.prompt_len == 18 and chunk == 0;
++            if (wait) w.started = true;
++            w.mutex.unlock(io);
++            if (wait) while (!w.get(.sent)) std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
++        }
++        fn get(w: *@This(), comptime what: enum { sent, started }) bool {
++            w.mutex.lockUncancelable(io);
++            defer w.mutex.unlock(io);
++            return @field(w, @tagName(what));
++        }
++        fn set(w: *@This(), comptime what: enum { armed, sent }) void {
++            w.mutex.lockUncancelable(io);
++            defer w.mutex.unlock(io);
++            @field(w, @tagName(what)) = true;
++        }
++    };
++    var hold: Hold = .{};
++    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 6, .prefill_hook = Hold.call, .prefill_hook_ctx = &hold };
++    defer target.deinit();
++    var clock: lanes.fake.FixedClock = .{};
++    var core = lanes.Engine.init(gpa, &cfg, target.backend(), clock.clock());
++    defer core.deinit();
++    core.fill_chunks = 1;
++    core.fill_rounds = 2;
++    core.cut_in = 8; // the cold 6-token prompt cuts in; the resumed turn computes 10 and runs in pieces
++    const Snaps = struct {
++        f: *lanes.fake.Fake,
++        // dsv41 restores a kept state before its pass's first chunk, so a later eviction frees nothing the pass still
++        // reads; the fake reads it at its last piece, so its copies are freed at the end instead
++        dropped: std.ArrayList(pc.Saved) = .empty,
++        fn bytes(_: *anyopaque, at: u32) u64 {
++            return 64 + 4 * @as(u64, at);
++        }
++        fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!pc.Saved {
++            const x: *@This() = @ptrCast(@alignCast(ptr));
++            return x.f.save(@ptrCast(@alignCast(owner.?)), at);
++        }
++        fn restore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) anyerror!void {
++            return error.BackendRestores;
++        }
++        fn drop(ptr: *anyopaque, saved: pc.Saved) void {
++            const x: *@This() = @ptrCast(@alignCast(ptr));
++            x.dropped.append(gpa, saved) catch x.f.drop(saved);
++        }
++    };
++    var snaps: Snaps = .{ .f = &target };
++    defer {
++        for (snaps.dropped.items) |s| target.drop(s);
++        snaps.dropped.deinit(gpa);
++    }
++    var guarded: Guarded = .{};
++    defer guarded.deinit();
++    // a budget of 150: the turn's state at 8 (96) and the cut-in's at 4 (80) do not fit together
++    var store = pc.Store.init(guarded.allocator(), .{ .ptr = &snaps, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .min_gap = 4, .min_prompt = 0 }, 150);
++    defer store.deinit();
++    var host = LaneHost.init(gpa, io, &core, .{ .lanes = 2 });
++    host.cache = &store;
++    try host.start();
++    defer host.stop();
++    const Box = AheadKit.Box;
++    const e = host.engine();
++    // the conversation's first turn keeps its state at 8
++    const t1 = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 };
++    var b1: Box = .{};
++    defer b1.tokens.deinit(gpa);
++    const r1: Request = .{ .prompt = &t1, .max_tokens = 6, .history_len = 8 };
++    try e.submit(1, &r1, .{ .ctx = &b1, .event = Box.event });
++    try std.testing.expectEqual(Reason.length, b1.wait());
++    try std.testing.expectEqual(@as(usize, 1), store.entries.items.len);
++    // the next turn resumes that state in pieces, its first piece held until the cut-in is queued
++    hold.set(.armed);
++    var t2: std.ArrayList(u32) = .empty;
++    defer t2.deinit(gpa);
++    try t2.appendSlice(gpa, &t1);
++    try t2.appendSlice(gpa, b1.tokens.items[0..4]);
++    try t2.appendSlice(gpa, &.{ 7, 7, 5, 3 });
++    var b2: Box = .{};
++    defer b2.tokens.deinit(gpa);
++    const r2: Request = .{ .prompt = t2.items, .max_tokens = 6, .history_len = @intCast(t2.items.len - 2) };
++    try e.submit(2, &r2, .{ .ctx = &b2, .event = Box.event });
++    for (0..5000) |_| {
++        if (hold.get(.started)) break;
++        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
++    } else return error.Timeout;
++    // another conversation's short cold prompt cuts in between the pieces: its room evicts the resumed state
++    const other = [_]u32{ 8, 6, 7, 5, 3, 0 };
++    var bo: Box = .{};
++    defer bo.tokens.deinit(gpa);
++    const ro: Request = .{ .prompt = &other, .max_tokens = 1, .history_len = 4 };
++    try e.submit(3, &ro, .{ .ctx = &bo, .event = Box.event });
++    hold.set(.sent);
++    try std.testing.expectEqual(Reason.length, bo.wait());
++    try std.testing.expectEqual(Reason.length, b2.wait()); // (its mark's keep reports the resume first: rank 0's fault)
++    try std.testing.expectEqual(@as(?u32, 8), b2.cached);
++    try std.testing.expect(store.counts.evicted >= 1);
++    try std.testing.expectEqual(@as(u64, 1), store.counts.hits); // the resume counts although its entry is gone
++    try std.testing.expectEqual(@as(u64, 0), store.counts.failed);
++    var history: std.ArrayList(u32) = .empty; // the fake's tokens read the whole history: any slip in it changes them
++    defer history.deinit(gpa);
++    try history.appendSlice(gpa, t2.items);
++    for (b2.tokens.items) |t| {
++        try std.testing.expectEqual(lanes.fake.next(history.items, null, history.items.len), t);
++        try history.append(gpa, t);
++    }
++}
++
+ /// A fake snapshot vtable over lanes.fake.Fake (states at any position) and a sink that records one reply.
+ const AheadKit = struct {
+     const Snaps = struct {
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index bf5e8b555..222628356 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -455,8 +455,18 @@ pub const Entry = struct {
+     images: bool = false, // its key holds pictures' keys
+     restored: bool = false, // read back from the tier: not a turn's own state (it counts against no conversation)
+     lineage: []Fork = &.{}, // the computation its rows belong to (store-owned; empty without a tier)
++    id: u64 = 0, // the store's serial for it: a pass names the state it resumed by this, not by a pointer (#36)
++
++    /// What a pass that resumed this entry keeps of it: its serial and position, read again after any keep or eviction.
++    pub fn ref(e: *const Entry) Ref {
++        return .{ .id = e.id, .at = e.at };
++    }
+ };
+ 
++/// A looked-up entry as a pass holds it while its pieces run: other passes' keeps (a cut-in's between them, a mark of
++/// its own) may evict and free the entry first, so the pass reports by its serial (Store.resumedRef), never by pointer.
++pub const Ref = struct { id: u64, at: u32 };
++
+ pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0 };
+ 
+ /// Where a prompt pass starts and where it stops to keep its state (marks sorted, in `a`).
+@@ -498,6 +508,7 @@ pub const Store = struct {
+     restoring_bytes: u64 = 0, // destinations the restores in flight reserved (charged like kept states)
+     refused_for: Refusal = .none, // why the last restoreBeginOver returned NoRoom (deferrable)
+     next_lineage: u64 = 0,
++    next_id: u64 = 0, // the last Entry.id given
+     stats: Stats = .{},
+ 
+     const SHARED_KEYS = 64;
+@@ -782,7 +793,7 @@ pub const Store = struct {
+             return s.unadopted(saved);
+         };
+         s.clock += 1;
+-        e.* = .{ .tokens = tokens, .at = r.point.at, .saved = saved, .bytes = bytes, .born = @intCast(r.key.len), .used = s.clock, .last = last, .shared = r.point.shared, .group = r.point.group, .point = r.point.id, .restored = true, .lineage = lin };
++        e.* = .{ .tokens = tokens, .at = r.point.at, .saved = saved, .bytes = bytes, .born = @intCast(r.key.len), .used = s.clock, .last = last, .shared = r.point.shared, .group = r.point.group, .point = r.point.id, .restored = true, .lineage = lin, .id = s.serial() };
+         s.entries.append(s.gpa, e) catch {
+             e.point = null; // the point stays the tier's; only the memory copy goes
+             s.free(e);
+@@ -937,6 +948,24 @@ pub const Store = struct {
+         return out.toOwnedSlice(a);
+     }
+ 
++    fn serial(s: *Store) u64 {
++        s.next_id += 1;
++        return s.next_id;
++    }
++
++    /// The entry named by a pass's Ref, while the store still holds it.
++    pub fn holding(s: *const Store, r: Ref) ?*Entry {
++        for (s.entries.items) |e| if (e.id == r.id) return e;
++        return null;
++    }
++
++    /// resumed for a pass that holds its entry by Ref (#36): another pass's keep may have evicted and freed it since
++    /// the lookup (a cut-in between this pass's pieces), and then only the outcome counts (the rows were restored).
++    pub fn resumedRef(s: *Store, r: Ref, prompt: []const u32, ok: bool) void {
++        if (s.holding(r)) |e| return s.resumed(e, prompt, ok);
++        if (ok) s.counts.hits += 1 else s.counts.failed += 1;
++    }
++
+     /// A looked-up entry's restore went through (it is now the prompt's), or failed (dropped: the pass ran from 0).
+     pub fn resumed(s: *Store, e: *Entry, prompt: []const u32, ok: bool) void {
+         const i = std.mem.indexOfScalar(*Entry, s.entries.items, e) orelse return;
+@@ -1058,7 +1087,7 @@ pub const Store = struct {
+             return s.fail(at, error.OutOfMemory);
+         };
+         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
+-        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .group = info.group, .images = info.images, .lineage = lin };
++        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .group = info.group, .images = info.images, .lineage = lin, .id = s.serial() };
+         s.entries.append(s.gpa, e) catch {
+             s.free(e);
+             return s.fail(at, error.OutOfMemory);
+@@ -1101,7 +1130,7 @@ pub const Store = struct {
+         const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
+         if (!s.makeRoom(bytes, have, prompt)) return have;
+         const e = s.gpa.create(Entry) catch return have;
+-        e.* = .{ .tokens = &.{}, .at = m.at, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true };
++        e.* = .{ .tokens = &.{}, .at = m.at, .saved = undefined, .bytes = bytes, .born = @intCast(prompt.len), .used = s.clock, .last = &.{}, .shared = true, .id = s.serial() };
+         e.tokens = s.gpa.dupe(u32, m.tokens) catch return s.drop(e, have, false);
+         e.last = s.gpa.dupe(u32, prompt) catch return s.drop(e, have, false);
+         const key = m.key;
+diff --git a/zig/src/core/prompt_cache_test.zig b/zig/src/core/prompt_cache_test.zig
+index a7754dff4..b71b754ea 100644
+--- a/zig/src/core/prompt_cache_test.zig
++++ b/zig/src/core/prompt_cache_test.zig
+@@ -645,3 +645,39 @@ test "a reserve that exactly fills the budget beside the restores in flight evic
+     try std.testing.expectEqual(@as(u64, 1), s.counts.evicted); // the 103-byte state stood in the way
+     try std.testing.expectEqual(@as(usize, 0), s.entries.items.len); // begin itself keeps nothing
+ }
++
++test "a pass reports the state it resumed by serial: once evicted, its outcome counts and no later entry is touched (#36)" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 220); // fake bytes: 100 + at: two states fit
++    defer s.deinit();
++    const t1 = [_]u32{ 5, 5, 5, 5 };
++    _ = f.pass(&s, &t1, try s.begin(a, &t1, 3, &.{}, &.{}, null));
++    const r1 = s.entries.items[0].ref();
++    try std.testing.expectEqual(@as(u32, 3), r1.at);
++    try std.testing.expect(s.holding(r1) == s.entries.items[0]);
++    const t2 = [_]u32{ 1, 2, 3, 4, 5, 6 };
++    _ = f.pass(&s, &t2, try s.begin(a, &t2, 4, &.{}, &.{}, null));
++    const t3 = [_]u32{ 9, 8, 7, 6, 5, 4, 3 };
++    _ = f.pass(&s, &t3, try s.begin(a, &t3, 5, &.{}, &.{}, null)); // t1's state goes (it may leave its address to t3's)
++    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len);
++    try std.testing.expect(s.holding(r1) == null);
++    for (s.entries.items) |e| try std.testing.expect(e.id != r1.id and e.id != 0);
++    var used: [2]u64 = undefined;
++    for (s.entries.items, &used) |e, *u| u.* = e.used;
++    const hits = s.counts.hits;
++    s.resumedRef(r1, &t1, true);
++    try std.testing.expectEqual(hits + 1, s.counts.hits);
++    s.resumedRef(r1, &t1, false);
++    try std.testing.expectEqual(@as(u64, 1), s.counts.failed);
++    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len); // a failed report of a gone state removes nothing else
++    for (s.entries.items, used) |e, u| try std.testing.expectEqual(u, e.used);
++    // a held entry reports as resumed does
++    const r3 = s.find(&t3, &.{}).?.ref();
++    s.resumedRef(r3, &t3, true);
++    try std.testing.expectEqual(hits + 2, s.counts.hits);
++    try std.testing.expectEqual(s.clock, s.holding(r3).?.used);
++}
+-- 
+2.56.1
+

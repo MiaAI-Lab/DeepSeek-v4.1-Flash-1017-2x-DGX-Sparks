@@ -1,0 +1,167 @@
+From 5c91fbcebd65d2f1e181d0e0e8f2bef80c2ca5b1 Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 11:30:22 -0800
+Subject: [PATCH] dsv41: a prompt pass its client left keeps the state it
+ stands at (issue #84)
+
+A prompt pass stopped by its request's cancel (the client left: a timeout
+mid-prefill, kutovoy's 736K-token R8 case) returned error.Cancelled at the
+next chunk start and kept nothing unless that start happened to be a mark's
+end or the pass's last resume point, so the identical retry prefilled from 0
+again (cached=0, another 362 s) and a client with a fixed timeout below the
+pass's duration could never finish a long prompt.
+
+prefillPart now calls the prompt cache's mark hook at the chunk start the
+pass stopped at before it returns error.Cancelled, when that start is a resume
+point snapSaveFn accepts (on the 2,048-row grid, before the replay) past the
+state the pass resumed (`cached`), and not one the hook after the previous
+chunk already kept. The state is the slot's small state plus the extent's rows
+already in the pool, exactly what the hook after a chunk keeps, so the retry
+looks it up and resumes there; a retry that cancels again keeps its further
+progress, so each retry advances.
+
+Job.kept keeps nothing for a pass a broken or aborted pair stopped (its cancel
+hook reports a broken pair too) nor one the host's close stopped.
+
+TF_DS_KEEP_CANCELLED=0 restores the previous behavior (unset or 1: on).
+---
+ zig/src/core/lane_host.zig        |  8 ++++
+ zig/src/families/dsv41/lanes.zig  | 67 ++++++++++++++++++++++++++++++-
+ zig/src/families/dsv41/native.zig |  3 ++
+ 3 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 91aad696f..2da805ab3 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -318,6 +318,14 @@ pub const LaneHost = struct {
+             job.reported(); // before a keep can evict the entry the pass restored
+             const h = job.host;
+             const store = h.cache orelse return;
++            // a pass stopped by a broken or aborted pair keeps nothing (a cancelled pass keeps its state: #84, which
++            // its cancel hook also reports for a broken pair; the copy would need the pair's frames)
++            if (h.isBroken() or h.aborted()) return;
++            {
++                h.lock(); // (nor one the host's close stopped: nothing will ask for it)
++                defer h.unlock();
++                if (h.closing) return;
++            }
+             const r = job.request;
+             if (!cacheable(r)) return;
+             const pics = r.images.len > 0; // (the tier records each picture's identity and the prompt's model ids)
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 0f18c1740..60a0f13e0 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -233,6 +233,15 @@ fn cutAtKeep(marks: []const u32, last_end: usize, replay: usize, len: usize, sta
+     return end - start;
+ }
+ 
++/// Whether a pass cancelled at its next chunk start (`f.start`) keeps its state there (TF_DS_KEEP_CANCELLED, #84): a
++/// resume point (snapSaveFn's rule: on the grid, before the replay) past the state it resumed (`cached`), not one its
++/// last chunk's end already kept (the pass's last resume point or a mark's, prefillPart's hook after a chunk).
++fn keepsCancelled(marks: []const u32, f: *const Fill, cached: usize) bool {
++    const at = f.start;
++    if (at <= cached or at >= f.len or at > f.replay or at % model.resume_rows != 0) return false;
++    return at != f.last_end and !markEnds(marks, at);
++}
++
+ test "cutAtKeep ends a long pass at the resume point it keeps" {
+     const r = model.resume_rows;
+     const c = model.chunk_rows;
+@@ -567,6 +576,9 @@ pub const Lanes = struct {
+     // bits at any: a pass ends on the resume grid either way
+     pass_rows: usize = model.chunk_rows,
+     pass_from: usize = pass_from_default,
++    // TF_DS_KEEP_CANCELLED (default 1; 0: off): a prompt pass its request's client left keeps the state it stands at
++    // through the prompt cache's hook, so the identical retry resumes there instead of prefilling from 0 (issue #84)
++    keep_cancelled: bool = true,
+     spill: ?*SpillTier = null, // --spill-dir/--spill-gib: the spill tier (native.zig opens it; null: off, nothing changes)
+     kv: ?*kv_lanes.Kv = null, // TF_DS_KV_SHARD: the parts' planner (startKv, at open; null: the switch off)
+     kv_stats: lanes.kv_parts.Stats = .{}, // the last parts' stats kvPartsFn built (the engine loop reads them every
+@@ -1048,7 +1060,11 @@ pub const Lanes = struct {
+         while (f.start < f.len and (ran < chunks or !s.shares())) : (ran += 1) {
+             const start = f.start;
+             const len = f.len;
+-            if (start > 0 and s.isCancelled()) return error.Cancelled;
++            if (start > 0 and s.isCancelled()) {
++                // its client left between two chunks: the rows computed so far stay a kept state (#84)
++                if (self.keep_cancelled) if (s.reuse.hook) |k| if (keepsCancelled(s.reuse.marks, f, s.cached)) k.at(k.ptr, s, @intCast(start));
++                return error.Cancelled;
++            }
+             const n = cutAtKeep(s.reuse.marks, f.last_end, f.replay, len, start, @min(self.passCap(start), len - start));
+             m.next_rows = self.passCap(start + n);
+             // TF_DS_KV_SHARD pins the twins for the whole chunk: it runs whole
+@@ -2992,6 +3008,55 @@ test "a prompt that needs picture rows does not cut in between another pass's pi
+     try std.testing.expect(ln.paused == null and ln.fill.?.s == &long);
+ }
+ 
++test "a prompt pass its client left keeps the state it stands at, so the retry resumes there (#84)" {
++    const r = model.resume_rows;
++    const Probe = struct {
++        kept: std.ArrayList(u32) = .empty,
++        fn left(_: *anyopaque) bool {
++            return true; // the client is gone: the pass stops at its next chunk
++        }
++        fn at(ptr: *anyopaque, _: *lanes.Stream, pos: u32) void {
++            const p: *@This() = @ptrCast(@alignCast(ptr));
++            p.kept.append(std.testing.allocator, pos) catch unreachable;
++        }
++    };
++    var m: Model = undefined;
++    m.io = std.testing.io;
++    m.ahead = null;
++    m.rs = .{};
++    m.lead = .{};
++    m.fill_seq = &.{};
++    var ln: Lanes = .{ .gpa = std.testing.allocator, .m = &m, .peer = null };
++    const Case = struct { start: usize, cached: u32 = 0, last_end: usize = 208 * r, marks: []const u32 = &.{}, on: bool = true, want: ?u32 };
++    const mark_end = [_]u32{60 * r + 17};
++    const cases = [_]Case{
++        .{ .start = 50 * r, .want = 50 * r }, // a long cold pass cut off part way: its 50 resume rows are kept
++        .{ .start = 50 * r, .cached = 20 * r, .want = 50 * r }, // a resumed pass keeps its new rows too
++        .{ .start = 20 * r, .cached = 20 * r, .want = null }, // nothing computed past the state it resumed
++        .{ .start = 50 * r + 512, .want = null }, // not a resume point (snapSaveFn refuses it)
++        .{ .start = 208 * r, .want = null }, // the last resume point: kept by the hook after its chunk
++        .{ .start = 60 * r, .marks = &mark_end, .want = null }, // a mark's end: kept already
++        .{ .start = 210 * r, .want = null }, // past the replay (the window's rows are rerun)
++        .{ .start = 50 * r, .on = false, .want = null }, // TF_DS_KEEP_CANCELLED=0: as before
++    };
++    for (cases) |c| {
++        var probe: Probe = .{};
++        defer probe.kept.deinit(std.testing.allocator);
++        var s: lanes.Stream = undefined;
++        s.images = &.{};
++        s.cached = c.cached;
++        s.cancel_check = .{ .ptr = &probe, .check = Probe.left };
++        s.reuse = .{ .marks = c.marks, .hook = .{ .ptr = &probe, .at = Probe.at } };
++        ln.keep_cancelled = c.on;
++        ln.fill = .{ .s = &s, .slot = 0, .len = 256 * r, .replay = 208 * r, .last_end = c.last_end, .start = c.start };
++        try std.testing.expectError(error.Cancelled, ln.prefillPart(&s, 1));
++        try std.testing.expect(ln.fill == null); // the pass is gone (releaseFn frees its lane)
++        if (c.want) |w| {
++            try std.testing.expectEqualSlices(u32, &.{w}, probe.kept.items);
++        } else try std.testing.expectEqual(@as(usize, 0), probe.kept.items.len);
++    }
++}
++
+ test "a restore's destination is held back from placement, never a victim and never usable until installed" {
+     const c = model.chunk_rows;
+     var m: Model = undefined;
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index d68050c26..35c9520c0 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -295,6 +295,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     if (getenv("TF_DS_EVICT_ORDER")) |v| st.lanes.evict_order = std.meta.stringToEnum(lanes_mod.EvictOrder, std.mem.trim(u8, v, " ")) orelse return error.BadEvictOrder;
+     if (getenv("TF_DS_PASS_ROWS")) |t| st.lanes.pass_rows = try passRows(t);
+     if (getenv("TF_DS_PASS_FROM")) |t| st.lanes.pass_from = std.fmt.parseInt(usize, t, 10) catch return error.BadPassRows;
++    // TF_DS_KEEP_CANCELLED=0: a prompt pass its client left keeps nothing (as before #84); unset or 1: its state at the
++    // chunk start it stopped at is kept, so the identical retry resumes there (rank 0's: rank 1 follows its frames)
++    st.lanes.keep_cancelled = if (getenv("TF_DS_KEEP_CANCELLED")) |v| !std.mem.eql(u8, std.mem.trim(u8, v, " "), "0") else true;
+     // a vision checkpoint's tower on this rank, from the kit's vision/ (torch's attention cubin, the routing bias)
+     st.vision = null;
+     if (st.m.cfg.vision) st.vision = try vision_mod.Vision.open(gpa, io, st.m, dir, getenv("TF_DS_KIT").?);
+-- 
+2.56.1
+

@@ -1,0 +1,106 @@
+# prompt cache: a keep or a reserve the restores in flight leave no room for refuses before
+# evicting (port of ashhart's TensorFold 9c4150079, "Refuse futile prompt-cache eviction
+# before spending promised room"). Our tree has no promise ledger, so only the futility rule
+# ports: `restoring_bytes + bytes > budget` in keepWith and `restoring_bytes + need > budget`
+# in reserve are refused up front, since evicting every state cannot make that room. Before,
+# both loops evicted every state they could and then refused (keepWith) or returned after
+# the last victim (reserve), so a restore in flight cost the cache its whole contents for a
+# save that then failed. The family's `reuses` escape still lets a pooled family take spare
+# storage, and the now-dead post-loop refusal in keepWith is gone. Tests: a refused keep
+# leaves the entries and the eviction count alone and succeeds once the restore lands; a
+# refused reserve evicts nothing and evicts normally once the restore lands.
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index 794294993..bf5e8b555 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -896,6 +896,7 @@ pub const Store = struct {
+     fn reserve(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32) void {
+         var need: u64 = 0;
+         for (marks_) |at| need += s.family.vtable.bytes(s.family.ptr, at);
++        if (s.restoring_bytes + need > s.budget) return; // evicting every state could not leave room for the restores in flight
+         while (s.held + s.restoring_bytes + need > s.budget) {
+             const i = s.victimBut(from, prompt) orelse return;
+             s.remove(i);
+@@ -1013,6 +1014,14 @@ pub const Store = struct {
+             note("kept nothing at {d} tokens: {d} MiB passes the {d} MiB budget", .{ at, bytes >> 20, s.budget >> 20 });
+             return false;
+         }
++        if (s.restoring_bytes > 0 and s.restoring_bytes + bytes > s.budget) { // evicting every state could not make it
++            const reuses = if (s.family.vtable.reuses) |f| f(s.family.ptr, at) else false;
++            if (!reuses) {
++                s.counts.refused += 1;
++                note("kept nothing at {d} tokens: restores in flight hold {d} MiB of the {d} MiB budget", .{ at, s.restoring_bytes >> 20, s.budget >> 20 });
++                return false;
++            }
++        }
+         while (s.entries.items.len > 0) { // room: spare storage this save can take, else new storage inside the budget
+             if (s.family.vtable.reuses) |f| if (f(s.family.ptr, at)) break;
+             const free_ = s.spare();
+@@ -1025,14 +1034,6 @@ pub const Store = struct {
+             s.counts.evicted += 1;
+         }
+         if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.restoring_bytes -| bytes);
+-        if (s.restoring_bytes > 0 and s.held + s.restoring_bytes + bytes > s.budget) { // restores in flight hold the rest
+-            const reuses = if (s.family.vtable.reuses) |f| f(s.family.ptr, at) else false;
+-            if (!reuses) {
+-                s.counts.refused += 1;
+-                note("kept nothing at {d} tokens: restores in flight hold {d} MiB of the {d} MiB budget", .{ at, s.restoring_bytes >> 20, s.budget >> 20 });
+-                return false;
+-            }
+-        }
+         const e = s.gpa.create(Entry) catch return s.fail(at, error.OutOfMemory);
+         const tokens = s.gpa.dupe(u32, prompt[0..n]) catch {
+             s.gpa.destroy(e);
+diff --git a/zig/src/core/prompt_cache_test.zig b/zig/src/core/prompt_cache_test.zig
+index 2b22b072a..113a16504 100644
+--- a/zig/src/core/prompt_cache_test.zig
++++ b/zig/src/core/prompt_cache_test.zig
+@@ -544,3 +544,48 @@ test "keeping a state again that the family let go replaces the dead copy instea
+     try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
+     try std.testing.expectEqual(@as(u32, 5), s.find(&t1, &.{}).?.at); // usable again: replaced, not refreshed
+ }
++
++test "a save the restores in flight leave no room for is refused before any state is evicted" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 330); // fake bytes: 100 + at
++    defer s.deinit();
++    const other = [_]u32{ 5, 5, 5, 5 };
++    _ = f.pass(&s, &other, try s.begin(a, &other, 3, &.{}, &.{}, null)); // 103 bytes
++    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
++    s.restoring_bytes = 205; // a restore in flight leaves 125 of the budget: 130 does not fit beside it
++    var long: [200]u32 = undefined;
++    for (&long, 1..) |*t, i| t.* = @intCast(i);
++    try std.testing.expect(!s.keep(&long, 30, null, &.{}));
++    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len); // the state it could not fit stayed
++    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
++    try std.testing.expectEqual(@as(u64, 1), s.counts.refused);
++    s.restoring_bytes = 0; // the restore lands: the same save now has room
++    f.at = 30; // the fake family saves only at the pass's mark
++    try std.testing.expect(s.keep(&long, 30, null, &.{}));
++    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
++}
++
++test "a reserve the restores in flight leave no room for evicts nothing" {
++    const gpa = std.testing.allocator;
++    var arena: std.heap.ArenaAllocator = .init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var f: Fake = .{ .gpa = gpa };
++    var s = Store.init(gpa, f.snapshots(), .{ .min_prompt = 0 }, 330);
++    defer s.deinit();
++    const other = [_]u32{ 5, 5, 5, 5 };
++    _ = f.pass(&s, &other, try s.begin(a, &other, 3, &.{}, &.{}, null)); // 103 bytes
++    s.restoring_bytes = 250; // 250 for the pass's mark does not fit beside it: no eviction can make it
++    var long: [200]u32 = undefined;
++    for (&long, 1..) |*t, i| t.* = @intCast(i);
++    _ = try s.begin(a, &long, 150, &.{}, &.{}, null);
++    try std.testing.expectEqual(@as(usize, 1), s.entries.items.len);
++    try std.testing.expectEqual(@as(u64, 0), s.counts.evicted);
++    s.restoring_bytes = 0;
++    _ = try s.begin(a, &long, 150, &.{}, &.{}, null); // now the mark's room is made by evicting the state in the way
++    try std.testing.expectEqual(@as(u64, 1), s.counts.evicted);
++}

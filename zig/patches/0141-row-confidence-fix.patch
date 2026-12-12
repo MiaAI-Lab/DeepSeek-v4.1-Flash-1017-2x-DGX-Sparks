@@ -1,0 +1,58 @@
+From d6cd1dfc3f8029b13c9e42ac20f42808f540b70c Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 00:24:07 -0800
+Subject: [PATCH] dsv41 loop: rowConfidence returns the softmax's top-1
+ probability for any logit scale
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The confidence gate's statistic was exp(max1 - log(sum)), which equals the
+top-1 probability only when the row's max logit is 0. Real rows carry large
+positive logits, so every round's confidence grew without bound (observed
+1e14..1e24 with TF_DS_LOOP_CONFIDENCE_DEBUG), the gate read every round as
+confident, and confidence-N rounds never replayed. The port's unit tests
+missed it: they used rows whose max logit is 0, plus one peaked case asserted
+only as '> 0.999999'.
+
+p1 = exp(max1) / Σ exp(x_i) = 1 / Σ exp(x_i - max1): the max shifts the exps
+out of the numerator, so the return is 1/sum. Regression tests pin p1 = 0.5
+for rows with a +30 and a -30 max logit.
+---
+ zig/src/families/dsv41/lanes.zig | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 76d0ba686..a70d0bbf8 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -1618,7 +1618,11 @@ pub const Lanes = struct {
+             const d = v - max1;
+             if (d > -25.0) sum += @as(f64, @exp(d));
+         }
+-        return @exp(@as(f64, max1) - @log(sum));
++        // p1 = exp(max1) / Σ exp(x_i) = exp(max1) / (exp(max1) · sum) = 1 / sum: the max shifts the exps out
++        // of the numerator, so the returned confidence is the softmax's top-1 probability for any logit scale
++        // (0141: the port returned exp(max1 - log(sum)), which only equals p1 when max1 = 0 and grew without
++        // bound for the large positive logits a real row carries — every round then read as confident).
++        return 1.0 / sum;
+     }
+ 
+     /// The gate's decision over a round's row confidences (0140): replay when any row falls below tau. With
+@@ -2768,6 +2772,13 @@ test "rowConfidence is the softmax's top-1 entry" {
+     // the 25-nat truncation keeps the sum honest: terms below it move p1 by less than 1e-9
+     const tail = [_]f32{ 0.0, -20.0, -26.0, -26.0 };
+     try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.rowConfidence(&tail), 1e-7);
++    // a large positive max logit (a real row's scale): p1 stays a probability — the numerator's exp(max1)
++    // cancels against the shifted sum (0141 regression: the port returned exp(30)/2 here)
++    const big = [_]f32{ 30.0, 30.0, 0.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), Lanes.rowConfidence(&big), 1e-9);
++    // a large negative max logit behaves the same way
++    const neg = [_]f32{ -30.0, -30.0, -60.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.5), Lanes.rowConfidence(&neg), 1e-9);
+ }
+ 
+ test "gateStats decides on the rows' confidences and reports the min/mean over the rows read" {
+-- 
+2.56.1
+

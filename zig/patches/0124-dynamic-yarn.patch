@@ -1,0 +1,909 @@
+From cc4d7a39d413f8d26a25c37612753372b62f1fed Mon Sep 17 00:00:00 2001
+From: Archmonger <16909269+Archmonger@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:41:33 -0800
+Subject: [PATCH] dsv41: TF_DS_DYNAMIC_YARN, the compressed layers' YaRN factor
+ a conversation from its prompt's length
+
+---
+ zig/src/families/dsv41/dyn_yarn.zig   | 276 ++++++++++++++++++++++++++
+ zig/src/families/dsv41/lanes.zig      |  38 +++-
+ zig/src/families/dsv41/model.zig      |  63 +++++-
+ zig/src/families/dsv41/native.zig     |   4 +
+ zig/src/families/dsv41/prompt.zig     |  15 +-
+ zig/src/families/dsv41/round.zig      |  27 ++-
+ zig/src/families/dsv41/spill_tier.zig |  38 +++-
+ zig/src/families/dsv41/tri_attn.zig   |   5 +-
+ 8 files changed, 434 insertions(+), 32 deletions(-)
+ create mode 100644 zig/src/families/dsv41/dyn_yarn.zig
+
+diff --git a/zig/src/families/dsv41/dyn_yarn.zig b/zig/src/families/dsv41/dyn_yarn.zig
+new file mode 100644
+index 000000000..26d163b72
+--- /dev/null
++++ b/zig/src/families/dsv41/dyn_yarn.zig
+@@ -0,0 +1,276 @@
++//! TF_DS_DYNAMIC_YARN: the compressed layers' YaRN factor chosen a conversation, from its prompt's length.
++//!
++//! The checkpoint's compressed layers rotate by a YaRN table (compress_rope_theta, factor `rope_factor`, ramp beta_fast
++//! .. beta_slow over original_max_position): the static engine uses the full factor at every length. On, each prompt
++//! pass picks a tier: the smallest power-of-two factor f in [TF_DS_DYNAMIC_YARN_MIN, rope_factor) with
++//! f * original_max_position >= its length + TF_DS_DYNAMIC_YARN_RESERVE, else the full factor. The stream keeps that
++//! tier for its whole life (the rotated keys in its rings and compressed planes were made with it; the FP4 stores
++//! cannot be rotated again), and every kept state carries it: a state resumes only a prompt of its tier, and the spill
++//! tier's points of a dynamic tier are keyed apart (`salt`), so a state is never resumed under another rotation.
++//!
++//! The tables: tier 0 is the static factor, the kit's table byte for byte (rows `rope_rows`, the engine's own), so a
++//! long prompt (or the switch off) runs exactly as the static engine; tiers 1.. are the smaller factors, each its own
++//! region of f * original_max_position + TF_DS_DYNAMIC_YARN_SPAN rows (at most rope_rows), made here with the Python
++//! family's fp32 arithmetic (ops.freqs_cis: fp32 frequencies, fp32 angle products, cos and sin). The regions follow
++//! each other in one cos and one sin table; a row of tier t at position p is row off[t] + p, which is all the kernels
++//! see (the rounds' rope positions, the prompt chunks' table base). A stream whose extent outgrows its tier's region
++//! (a max_tokens past the span) takes the next tier that holds it (`fit`): its states then never match a lookup.
++const std = @import("std");
++
++pub const max_tiers = 8;
++/// Region rows are whole multiples of the Python family's ROPE_ALIGN.
++pub const align_rows = 4096;
++pub const default_reserve: usize = 16384;
++pub const default_span: usize = 131072;
++
++pub const env_on = "TF_DS_DYNAMIC_YARN";
++pub const env_reserve = "TF_DS_DYNAMIC_YARN_RESERVE";
++pub const env_min = "TF_DS_DYNAMIC_YARN_MIN";
++pub const env_span = "TF_DS_DYNAMIC_YARN_SPAN";
++
++/// The switch's settings as the environment gives them (every rank alike: Model.agree compares `code`).
++pub const Settings = struct {
++    on: bool = false,
++    reserve: usize = default_reserve,
++    min: u32 = 1,
++    span: usize = default_span,
++
++    /// One u64 every rank compares: off is 0.
++    pub fn code(s: Settings) u64 {
++        if (!s.on) return 0;
++        return 1 | (@as(u64, std.math.log2_int(u32, s.min)) << 1) | (@as(u64, @intCast(s.reserve / align_rows)) << 8) | (@as(u64, @intCast(s.span / align_rows)) << 32);
++    }
++
++    pub fn parse(on: ?[]const u8, reserve: ?[]const u8, min: ?[]const u8, span: ?[]const u8) !Settings {
++        var s: Settings = .{};
++        if (on) |v| {
++            if (std.mem.eql(u8, v, "1")) s.on = true else if (!(std.mem.eql(u8, v, "0") or v.len == 0)) return error.BadDynamicYarn;
++        }
++        if (reserve) |v| if (v.len > 0) {
++            s.reserve = std.fmt.parseInt(usize, v, 10) catch return error.BadDynamicYarn;
++        };
++        if (min) |v| if (v.len > 0) {
++            s.min = std.fmt.parseInt(u32, v, 10) catch return error.BadDynamicYarn;
++        };
++        if (span) |v| if (v.len > 0) {
++            s.span = std.fmt.parseInt(usize, v, 10) catch return error.BadDynamicYarn;
++        };
++        if (s.min == 0 or s.min & (s.min - 1) != 0) return error.BadDynamicYarn;
++        if (s.reserve % align_rows != 0 or s.span % align_rows != 0) return error.BadDynamicYarn;
++        if (s.reserve >= (1 << 24) * align_rows or s.span >= (1 << 32) * align_rows) return error.BadDynamicYarn;
++        return s;
++    }
++
++    pub fn fromEnv() !Settings {
++        return parse(envOf(env_on), envOf(env_reserve), envOf(env_min), envOf(env_span));
++    }
++};
++
++fn envOf(name: [*:0]const u8) ?[]const u8 {
++    return std.mem.span(std.c.getenv(name) orelse return null);
++}
++
++/// The tiers of one engine: tier 0 the static factor (the kit's table), tiers 1 .. n-1 the smaller factors ascending.
++pub const Yarn = struct {
++    on: bool = false,
++    reserve: usize = default_reserve,
++    l0: usize = 0, // original_max_position
++    rope_rows: usize = 0, // the static table's rows (tier 0's region)
++    n: usize = 1,
++    factor: [max_tiers]f32 = @splat(0),
++    rows: [max_tiers]usize = @splat(0),
++    off: [max_tiers]usize = @splat(0), // each region's first row in the concatenated tables
++    /// Each slot's tier (set at its prompt pass's start on every rank: lanes fill_begin carries it).
++    slot_tier: [64]u8 = @splat(0),
++
++    /// The tiers for `s` (off: tier 0 alone, `rows` the static table's). `factor` is rope_factor, `l0` the
++    /// original_max_position, `rope_rows` the static table's rows.
++    pub fn init(s: Settings, factor: f32, l0: usize, rope_rows: usize) !Yarn {
++        var y: Yarn = .{ .on = s.on, .reserve = s.reserve, .l0 = l0, .rope_rows = rope_rows };
++        y.factor[0] = factor;
++        y.rows[0] = rope_rows;
++        y.off[0] = 0;
++        if (!s.on) return y;
++        if (l0 == 0 or factor <= 1) return error.DynamicYarnNeedsYarn; // (a checkpoint without YaRN has one rotation)
++        var f: u32 = s.min;
++        var at = rope_rows;
++        while (@as(f32, @floatFromInt(f)) < factor) : (f *= 2) {
++            if (y.n == max_tiers) return error.BadDynamicYarn;
++            const want = std.mem.alignForward(usize, @as(usize, f) * l0 + s.span, align_rows);
++            y.factor[y.n] = @floatFromInt(f);
++            y.rows[y.n] = @min(want, rope_rows);
++            y.off[y.n] = at;
++            at += y.rows[y.n];
++            y.n += 1;
++        }
++        return y;
++    }
++
++    /// Rows of every region together.
++    pub fn totalRows(y: *const Yarn) usize {
++        var t: usize = 0;
++        for (y.rows[0..y.n]) |r| t += r;
++        return t;
++    }
++
++    /// The tier a prompt of `len` tokens takes (0 off, or past every smaller factor).
++    pub fn tierFor(y: *const Yarn, len: usize) u8 {
++        if (!y.on) return 0;
++        const need = len + y.reserve;
++        for (1..y.n) |t| if (@as(usize, @intFromFloat(y.factor[t])) * y.l0 >= need) return @intCast(t);
++        return 0;
++    }
++
++    /// `t`, or the next tier whose region holds an extent of `size` positions (tier 0 holds every extent).
++    pub fn fit(y: *const Yarn, t: u8, size: usize) u8 {
++        var i: usize = t;
++        while (i != 0 and i < y.n) : (i += 1) if (y.rows[i] >= size) return @intCast(i);
++        return 0;
++    }
++
++    /// The spill tier's salt for tier `t`: 0 for the static factor (its points are the static engine's), else a code
++    /// naming the factor itself (log2 f + 1), so points of one factor match across settings that keep that factor.
++    pub fn salt(y: *const Yarn, t: u8) u8 {
++        if (t == 0 or t >= y.n) return 0;
++        return @as(u8, std.math.log2_int(u32, @intFromFloat(y.factor[t]))) + 1;
++    }
++
++    /// The row offset of `slot`'s tier.
++    pub fn slotOff(y: *const Yarn, slot: usize) usize {
++        return y.off[y.slot_tier[slot]];
++    }
++};
++
++/// Text ids below this take a salt in their high bits (the model's vocabulary is far below it).
++pub const salt_shift = 24;
++
++/// `ids` salted in place for `salt` (0: unchanged): each id below 2^24 gets the salt above bit 24 (still below the
++/// spill format's picture ids). False when an id does not fit (no salted key can be made: keep nothing on disk).
++pub fn saltIds(ids: []u32, salt: u8) bool {
++    if (salt == 0) return true;
++    if (salt >= 128) return false;
++    for (ids) |*x| {
++        if (x.* >= (1 << salt_shift)) return false;
++        x.* |= @as(u32, salt) << salt_shift;
++    }
++    return true;
++}
++
++/// ops.freqs_cis's frequencies for `factor` in fp32, as torch computes them on the CPU.
++pub fn freqs(out: []f32, dim: usize, orig_len: usize, base: f64, factor: f32, beta_fast: f64, beta_slow: f64) void {
++    const half = dim / 2;
++    std.debug.assert(out.len == half);
++    for (0..half) |i| {
++        const e: f32 = @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(dim));
++        const p: f32 = @floatCast(std.math.pow(f64, base, @as(f64, e)));
++        out[i] = @as(f32, 1.0) / p;
++    }
++    if (orig_len == 0) return;
++    const corr = struct {
++        fn f(d: usize, ol: usize, rot: f64, b: f64) f64 {
++            return @as(f64, @floatFromInt(d)) * @log(@as(f64, @floatFromInt(ol)) / (rot * 2 * std.math.pi)) / (2 * @log(b));
++        }
++    }.f;
++    const low: f64 = @max(@floor(corr(dim, orig_len, beta_fast, base)), 0);
++    const high: f64 = @min(@ceil(corr(dim, orig_len, beta_slow, base)), @as(f64, @floatFromInt(dim - 1)));
++    const den: f32 = @floatCast(@max(high - low, 1e-3));
++    const lowf: f32 = @floatCast(low);
++    for (0..half) |i| {
++        const ramp = std.math.clamp((@as(f32, @floatFromInt(i)) - lowf) / den, 0, 1);
++        const smooth: f32 = 1 - ramp;
++        out[i] = out[i] / factor * (1 - smooth) + out[i] * smooth;
++    }
++}
++
++/// Rows [from, to) of the (cos, sin) table of frequencies `fr` (fp32 angle = fp32 position * fp32 frequency).
++pub fn fill(cos: []f32, sin: []f32, fr: []const f32, from: usize, to: usize) void {
++    const half = fr.len;
++    for (from..to) |p| {
++        const pf: f32 = @floatFromInt(p);
++        for (fr, 0..) |f, j| {
++            const a: f64 = pf * f;
++            cos[p * half + j] = @floatCast(@cos(a));
++            sin[p * half + j] = @floatCast(@sin(a));
++        }
++    }
++}
++
++/// `rows` rows of the table for `fr` on `threads` threads (a region of a tier: up to ~650K rows).
++pub fn fillThreaded(cos: []f32, sin: []f32, fr: []const f32, rows: usize) void {
++    const n = @min(16, @max(1, std.Thread.getCpuCount() catch 1));
++    var th: [16]?std.Thread = @splat(null);
++    const step = (rows + n - 1) / n;
++    for (0..n) |i| {
++        const a = @min(rows, i * step);
++        const b = @min(rows, a + step);
++        th[i] = std.Thread.spawn(.{}, fill, .{ cos, sin, fr, a, b }) catch blk: {
++            fill(cos, sin, fr, a, b);
++            break :blk null;
++        };
++    }
++    for (th[0..n]) |t| if (t) |x| x.join();
++}
++
++test "settings parse and code" {
++    const off = try Settings.parse(null, null, null, null);
++    try std.testing.expect(!off.on and off.code() == 0);
++    const on = try Settings.parse("1", "16384", "2", null);
++    try std.testing.expect(on.on and on.min == 2 and on.reserve == 16384 and on.span == default_span);
++    try std.testing.expect(on.code() != 0 and on.code() != (try Settings.parse("1", null, null, null)).code());
++    try std.testing.expectError(error.BadDynamicYarn, Settings.parse("yes", null, null, null));
++    try std.testing.expectError(error.BadDynamicYarn, Settings.parse("1", null, "3", null));
++    try std.testing.expectError(error.BadDynamicYarn, Settings.parse("1", "1000", null, null));
++}
++
++test "tiers: regions, choice, fit, salt" {
++    const rr: usize = 1052672 + 49;
++    const off = try Yarn.init(.{}, 16, 65536, rr);
++    try std.testing.expectEqual(@as(usize, 1), off.n);
++    try std.testing.expectEqual(@as(u8, 0), off.tierFor(10));
++    const y = try Yarn.init(try Settings.parse("1", null, null, null), 16, 65536, rr);
++    try std.testing.expectEqual(@as(usize, 5), y.n); // 16 (static), 1, 2, 4, 8
++    try std.testing.expectEqual(@as(f32, 1), y.factor[1]);
++    try std.testing.expectEqual(@as(f32, 8), y.factor[4]);
++    try std.testing.expectEqual(@as(usize, 65536 + 131072), y.rows[1]);
++    try std.testing.expectEqual(@as(usize, 8 * 65536 + 131072), y.rows[4]);
++    try std.testing.expectEqual(rr, y.off[1]);
++    try std.testing.expectEqual(rr + y.rows[1], y.off[2]);
++    try std.testing.expectEqual(@as(u8, 1), y.tierFor(1000));
++    try std.testing.expectEqual(@as(u8, 1), y.tierFor(65536 - 16384));
++    try std.testing.expectEqual(@as(u8, 2), y.tierFor(65536 - 16384 + 1));
++    try std.testing.expectEqual(@as(u8, 4), y.tierFor(400000));
++    try std.testing.expectEqual(@as(u8, 0), y.tierFor(520000)); // past 8 x 64K: the static factor
++    try std.testing.expectEqual(@as(u8, 1), y.fit(1, 1000 + 65536 + 64));
++    try std.testing.expectEqual(@as(u8, 2), y.fit(1, 65536 + 131072 + 1));
++    try std.testing.expectEqual(@as(u8, 0), y.fit(4, rr));
++    try std.testing.expectEqual(@as(u8, 0), y.fit(0, 10));
++    try std.testing.expectEqual(@as(u8, 0), y.salt(0));
++    try std.testing.expectEqual(@as(u8, 1), y.salt(1)); // factor 1
++    try std.testing.expectEqual(@as(u8, 4), y.salt(4)); // factor 8
++    const y2 = try Yarn.init(try Settings.parse("1", null, "4", null), 16, 65536, rr);
++    try std.testing.expectEqual(@as(usize, 3), y2.n); // 16, 4, 8
++    try std.testing.expectEqual(y.salt(3), y2.salt(1)); // factor 4 salts alike in both
++}
++
++test "salt ids" {
++    var ids = [_]u32{ 0, 5, 129279 };
++    try std.testing.expect(saltIds(&ids, 0));
++    try std.testing.expectEqual(@as(u32, 5), ids[1]);
++    try std.testing.expect(saltIds(&ids, 3));
++    try std.testing.expectEqual(@as(u32, (3 << 24) | 5), ids[1]);
++    var big = [_]u32{1 << 24};
++    try std.testing.expect(!saltIds(&big, 1));
++}
++
++test "frequencies: factor 1 is the plain rope, the ramp's ends untouched" {
++    var a: [32]f32 = undefined;
++    var b: [32]f32 = undefined;
++    freqs(&a, 64, 65536, 160000, 1, 32, 1);
++    freqs(&b, 64, 0, 160000, 16, 32, 1);
++    try std.testing.expectEqualSlices(f32, &b, &a);
++    var c: [32]f32 = undefined;
++    freqs(&c, 64, 65536, 160000, 16, 32, 1);
++    try std.testing.expectEqual(b[0], c[0]); // high frequencies: no interpolation
++    try std.testing.expectEqual(b[15], c[15]); // the ramp's low end (15)
++    try std.testing.expectApproxEqRel(b[31] / 16, c[31], 1e-6); // past the ramp's high end: divided by the factor
++}
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 039a74b51..cdc1995d9 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -460,6 +460,7 @@ pub const Snap = struct {
+     part: u8 = 0, // TF_DS_KV_SHARD: the part holding its rows (parts.zig's Kept; a live move changes it)
+     loop_on: bool = false, // whether this snapshot was produced with recurrent looping active (T>=2)
+     group: u64 = 0, // the conversation that kept it (the store's keep note, 0047; the pool counts its rows per group)
++    tier: u8 = 0, // TF_DS_DYNAMIC_YARN: the tier its rows were rotated with (dyn_yarn.zig; it resumes only that tier's prompts)
+ };
+ 
+ /// Kept states this long or longer say so in the log when they go stale (their prompts then run again from 0).
+@@ -543,6 +544,7 @@ pub const Lanes = struct {
+     next_snap: u64 = 1,
+     fill: ?Fill = null, // the prompt pass that runs in pieces between rounds, from its next chunk
+     paused: ?Fill = null, // the pass a short prompt cut into (lanes' cut_in), resumed by its next piece
++    fill_tier: u8 = 0, // TF_DS_DYNAMIC_YARN: the tier of the pass fillOpen is placing (placeParts resumes only its states)
+     // a prompt pass's rows at most: model.resume_rows below TF_DS_PASS_FROM positions (default pass_from_default),
+     // then TF_DS_PASS_ROWS (a multiple of model.resume_rows up to model.chunk_rows; unset: model.chunk_rows). The same
+     // bits at any: a pass ends on the resume grid either way
+@@ -804,7 +806,7 @@ pub const Lanes = struct {
+         const want_loop = self.m.loop != null and s.wantsLoop();
+         if (!(want_loop and !self.m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+-            if (self.usable(sn, len) and sn.loop_on == want_loop) src = sn else s.reuse_failed = true;
++            if (self.usable(sn, len) and sn.loop_on == want_loop and sn.tier == self.fill_tier) src = sn else s.reuse_failed = true;
+         };
+         // (lanes owns the clock, held_wait_ns from the first wait: the planner waits on it for a live stream that holds
+         // the state, as placeKept does, and for the streams over a hit's tail, planRoom)
+@@ -1162,6 +1164,10 @@ pub const Lanes = struct {
+         if (len == 0) return error.EmptyPrompt;
+         const size = std.mem.alignForward(usize, len + s.max_new + m.eng.round_rows + 2, model.chunk_rows);
+         if (size > m.request_cap) return error.PromptTooLong; // (the pool's, unless TF_DS_POOL or TF_DS_KV_SHARD part it)
++        // TF_DS_DYNAMIC_YARN: the stream's tier for its whole life, from its prompt's length (one whose extent outgrows
++        // the tier's table region takes the next that holds it); 0 when off
++        const tier = m.yarn.fit(m.yarn.tierFor(len), size);
++        self.fill_tier = tier;
+         // TF_DS_KV_SHARD: parts.zig's planner places the extent inside one part (placeParts: part-local placeSoft and
+         // eviction, borrowed twins, carries, live moves) and the lane carries its part into every round (Win.part)
+         const kv = self.kv;
+@@ -1192,7 +1198,7 @@ pub const Lanes = struct {
+         if (parted == null and !(want_loop and !m.loop.?.cfg.replay)) if (s.reuse.saved) |p| {
+             const sn: *Snap = @ptrCast(@alignCast(p));
+             // (the cache matched the images before its rows by their digests: its image rows are this prompt's)
+-            if (self.usable(sn, len) and sn.loop_on == want_loop) {
++            if (self.usable(sn, len) and sn.loop_on == want_loop and sn.tier == tier) {
+                 kept = sn;
+                 // in place unless the extent runs past the pool, a live stream holds it, or another kept state has
+                 // rows past the kept ones (resuming there would stale it: the rows go to a free extent instead, as
+@@ -1284,8 +1290,10 @@ pub const Lanes = struct {
+             try self.wire.int(gpa, u32, @intCast(slot));
+             try self.wire.int(gpa, u64, base);
+             try self.wire.ids(gpa, seq.items);
++            if (m.yarn.on) try self.wire.int(gpa, u8, tier); // (TF_DS_DYNAMIC_YARN: the ranks agreed on the switch)
+             try self.flush();
+         }
++        try m.setSlotTier(slot, tier);
+         try m.fillBegin(slot, base);
+         // (its twins' view, bound as the follower binds it at fill_begin; it stays the fill on both ranks past the last
+         // chunk, until the next fill or its release: the first decode round's untwin unbinds on both)
+@@ -1599,6 +1607,7 @@ pub const Lanes = struct {
+     fn usable(self: *const Lanes, sn: *const Snap, len: usize) bool {
+         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return false;
+         if (self.kv) |k| if (k.planner.keptIndex(sn.id) == null) return false; // (TF_DS_KV_SHARD: its rows the planner holds)
++        if (sn.tier != self.m.yarn.tierFor(len)) return false; // (TF_DS_DYNAMIC_YARN: rotated for another factor)
+         return !sn.stale and !sn.loading and sn.at > 0 and sn.at < len and sn.at % model.resume_rows == 0 and sn.at <= len -| self.m.cfg.window;
+     }
+ 
+@@ -1708,7 +1717,7 @@ pub const Lanes = struct {
+         if (at == 0 or at % model.resume_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+-        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot), .loop_on = self.m.loop != null and s.wantsLoop() };
++        sn.* = .{ .id = self.next_snap, .at = at, .base = l.base, .end = l.end, .part = l.part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .slot = @intCast(l.slot), .loop_on = self.m.loop != null and s.wantsLoop(), .tier = self.m.yarn.slot_tier[l.slot] };
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -1749,7 +1758,7 @@ pub const Lanes = struct {
+     // -- the spill tier's family and wire (spill_tier.Family, spill_tier.Wire) ---------------------------------------
+ 
+     pub fn spillFamily(self: *Lanes) spill_tier.Family {
+-        return .{ .ptr = self, .reserve = spillReserve, .install = spillInstall, .discard = spillDiscard, .info = spillInfo };
++        return .{ .ptr = self, .reserve = spillReserve, .install = spillInstall, .discard = spillDiscard, .info = spillInfo, .salt = spillSalt };
+     }
+ 
+     pub fn spillWire(self: *Lanes) spill_tier.Wire {
+@@ -1776,7 +1785,7 @@ pub const Lanes = struct {
+         self.staleOver(base, base + at, null);
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+-        sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
++        sn.* = .{ .id = self.next_snap, .at = at, .base = base, .end = base + (if (roomy != null) want else at), .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true, .tier = self.m.yarn.tierFor(room) };
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -1799,7 +1808,7 @@ pub const Lanes = struct {
+         } else return error.UnknownHold;
+         const sn = try self.gpa.create(Snap);
+         errdefer self.gpa.destroy(sn);
+-        sn.* = .{ .id = id, .at = at, .base = r.base, .end = r.base + r.size, .part = part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true };
++        sn.* = .{ .id = id, .at = at, .base = r.base, .end = r.base + r.size, .part = part, .buf = try cuda.DeviceBuffer.alloc(self.m.ctx.d, self.m.snapBytes()), .loading = true, .tier = self.m.yarn.tierFor(room) };
+         errdefer sn.buf.free();
+         try self.snaps.append(self.gpa, sn);
+         self.next_snap += 1;
+@@ -1845,7 +1854,13 @@ pub const Lanes = struct {
+         const sn: *Snap = @ptrCast(@alignCast(saved));
+         // TF_DS_KV_SHARD: the part its rows lie in now, as the planner holds it (its block lineage's salt)
+         const part: ?u8 = if (self.kv) |k| k.planner.saltOf(sn.id) else null;
+-        return .{ .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf.ptr, .slot = sn.slot, .part = part };
++        return .{ .id = sn.id, .base = sn.base, .at = sn.at, .buf = sn.buf.ptr, .slot = sn.slot, .part = part, .salt = self.m.yarn.salt(sn.tier) };
++    }
++
++    /// TF_DS_DYNAMIC_YARN: the spill tier's salt for a prompt of `len` tokens (the tier it takes).
++    fn spillSalt(ptr: *anyopaque, len: usize) u8 {
++        const y = &of(ptr).m.yarn;
++        return y.salt(y.tierFor(len));
+     }
+ 
+     /// A spill frame (Kind rank_wire) to every follower, in the ordered stream.
+@@ -2008,7 +2023,12 @@ const FollowKept = struct {
+     seqs: *[max_streams]std.ArrayList(i32),
+ 
+     fn family(f: *FollowKept) spill_tier.FollowerFamily {
+-        return .{ .ptr = f, .reserve = reserve, .install = install, .discard = discard, .buf = buf, .ids = ids };
++        return .{ .ptr = f, .reserve = reserve, .install = install, .discard = discard, .buf = buf, .ids = ids, .salt = salt };
++    }
++
++    fn salt(p: *anyopaque, slot: u32) u8 {
++        const y = &of(p).m.yarn;
++        return if (slot < y.slot_tier.len) y.salt(y.slot_tier[slot]) else 0;
+     }
+ 
+     fn of(p: *anyopaque) *FollowKept {
+@@ -2300,8 +2320,10 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                 if (slot >= max_streams) return error.BadSlot;
+                 img_rows.clearRetainingCapacity();
+                 try r.ids(gpa, &seqs[slot]);
++                const tier: u8 = if (m.yarn.on) try r.int(u8) else 0;
+                 fill_base = @intCast(base);
+                 if (spill) |sd| sd.bumpSlot(slot);
++                if (m.setSlotTier(slot, tier)) |_| {} else |err| refused(err);
+                 if (m.fillBegin(slot, @intCast(base))) {
+                     if (kvf) |k| try k.fillBegin(slot, @intCast(base)); // (its twins' view, as rank 0 binds it)
+                 } else |err| refused(err);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index a1987808e..ebd772567 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -6,6 +6,7 @@
+ //! the windows' taps absorbed (verify), and the drafter's batched pass (pass). Every primitive is the gates' own code
+ //! path (prompt.zig, round.zig, draft.zig) with no checks.
+ const std = @import("std");
++const dyn_yarn = @import("dyn_yarn.zig");
+ const cuda = @import("cuda");
+ const Config = @import("config.zig").Config;
+ const rank_cache = @import("rank_cache.zig");
+@@ -165,6 +166,7 @@ pub const Model = struct {
+     ops: ops_mod.Ops,
+     ex: exact.Exact,
+     rope_buf: cuda.DeviceBuffer,
++    yarn: dyn_yarn.Yarn = .{}, // TF_DS_DYNAMIC_YARN's tiers and each slot's (dyn_yarn.zig; off: tier 0 alone)
+     arena: prompt.Arena,
+     eng: prompt.Engine,
+     ch: prompt.Chunk,
+@@ -335,7 +337,8 @@ pub const Model = struct {
+         // follower's its --pool; a window is --context on rank 0 and TF_DS_WINDOW on a follower (else rank 0's)
+         const want_pool: anyerror!usize = if (o.pool == 0) error.BadPool else o.pool;
+         const want_window: anyerror!?usize = windowOf(o);
+-        const ag = try agree(m, o, want_mode, want_pool, want_window);
++        const want_yarn: anyerror!dyn_yarn.Settings = dyn_yarn.Settings.fromEnv();
++        const ag = try agree(m, o, want_mode, want_pool, want_window, want_yarn);
+         const mode = ag.mode;
+         const pool = ag.pool;
+         const window = ag.window;
+@@ -379,21 +382,43 @@ pub const Model = struct {
+         // (0008's ropeRows over the longest extent a stream may take: the window's rows rounded up to whole blocks,
+         // and in a part when sharded; the pool's only when the pool is the window)
+         const rope_rows = pool_mod.ropeRows(m.request_cap, round.max_rows);
+-        m.rope_buf = try cuda.DeviceBuffer.alloc(d, 4 * rope_rows * half * 4);
++        // TF_DS_DYNAMIC_YARN: the compressed table's tier regions after the static one (dyn_yarn.zig); off, one region
++        if (ag.yarn.on and sp.pair != null) return error.DynamicYarnNeedsTp2;
++        m.yarn = try dyn_yarn.Yarn.init(ag.yarn, @floatCast(c.rope_factor), c.original_max_position, rope_rows);
++        const comp_rows = m.yarn.totalRows();
++        m.rope_buf = try cuda.DeviceBuffer.alloc(d, (2 * rope_rows + 2 * comp_rows) * half * 4);
+         errdefer m.rope_buf.free();
++        const tbl = rope_rows * half * 4;
++        const ctbl = comp_rows * half * 4;
+         {
+             const part = try gpa.alloc(u8, rope_rows * half * 4);
+             defer gpa.free(part);
++            const at = [_]usize{ 0, tbl, 2 * tbl, 2 * tbl + ctbl }; // plain cos, sin; compressed cos, sin (tier 0's rows)
+             for ([_][]const u8{ "rope-plain-cos.f32", "rope-plain-sin.f32", "rope-compressed-cos.f32", "rope-compressed-sin.f32" }, 0..) |name, j| {
+                 var f = try std.Io.Dir.cwd().openFile(io, try std.fs.path.join(a, &.{ o.kit_dir, name }), .{});
+                 defer f.close(io);
+                 if (try f.readPositionalAll(io, part, 0) != part.len) return error.ShortRopeTable; // a table of fewer rows than the window
+-                try m.rope_buf.upload(j * part.len, part);
++                try m.rope_buf.upload(at[j], part);
++            }
++            // the smaller factors' regions, made here (ops.freqs_cis's fp32 arithmetic)
++            if (m.yarn.n > 1) {
++                var fr: [64]f32 = undefined;
++                if (half > fr.len) return error.BadRopeDim;
++                for (1..m.yarn.n) |ti| {
++                    const rows = m.yarn.rows[ti];
++                    const cs = try gpa.alloc(f32, 2 * rows * half);
++                    defer gpa.free(cs);
++                    dyn_yarn.freqs(fr[0..half], c.rope_dim, c.original_max_position, c.compress_rope_theta, m.yarn.factor[ti], c.beta_fast, c.beta_slow);
++                    dyn_yarn.fillThreaded(cs[0 .. rows * half], cs[rows * half ..], fr[0..half], rows);
++                    const off = m.yarn.off[ti] * half * 4;
++                    try m.rope_buf.upload(2 * tbl + off, std.mem.sliceAsBytes(cs[0 .. rows * half]));
++                    try m.rope_buf.upload(2 * tbl + ctbl + off, std.mem.sliceAsBytes(cs[rows * half ..]));
++                }
++                std.log.info("TF_DS_DYNAMIC_YARN: {d} tiers (factor {d} static), compressed table rows {d} (+{d} MiB), reserve {d}", .{ m.yarn.n, c.rope_factor, comp_rows, (comp_rows - rope_rows) * half * 8 >> 20, m.yarn.reserve });
+             }
+         }
+-        const tbl = rope_rows * half * 4;
+         const rope: prompt.Rope = .{ .cos = m.rope_buf.ptr, .sin = m.rope_buf.ptr + tbl };
+-        const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 3 * tbl };
++        const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 2 * tbl + ctbl };
+ 
+         m.arena = try prompt.Arena.init(d, o.arena_bytes);
+         errdefer m.arena.deinit();
+@@ -416,6 +441,7 @@ pub const Model = struct {
+         }
+         m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
+         m.eng.round_rows = o.round_rows;
++        if (m.yarn.on) m.eng.yarn = &m.yarn;
+         m.eng.window_rows = m.window_rows;
+         m.eng.gemm_rows = m.gemm_rows;
+         m.eng.plain_rows = o.plain_rows;
+@@ -542,7 +568,7 @@ pub const Model = struct {
+     }
+ 
+     /// What every rank serves once agree has compared them.
+-    const Agreed = struct { mode: shard.Mode, pool: usize, window: usize };
++    const Agreed = struct { mode: shard.Mode, pool: usize, window: usize, yarn: dyn_yarn.Settings };
+ 
+     /// Every rank's (mode, pool, window, round rows, prompt window rows, prompt GEMM rows) gathered and compared before any buffer depends on them. A rank
+     /// whose shard switch or pool did not parse sends a sentinel (bad_setting) instead of failing before the gather,
+@@ -551,8 +577,8 @@ pub const Model = struct {
+     /// (KvShardMismatch, on both at once), a window given on both must match, and a rank without one takes rank 0's
+     /// (the follower lane has no --context). Ranks on different prompt rows refuse too (PromptRowsMismatch): they would
+     /// launch different kernels for one chunk and sum wrong partials.
+-    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize) !Agreed {
+-        const n: usize = 6;
++    fn agree(m: *Model, o: Options, want_mode: anyerror!shard.Mode, want_pool: anyerror!usize, want_window: anyerror!?usize, want_yarn: anyerror!dyn_yarn.Settings) !Agreed {
++        const n: usize = 7;
+         const bad_setting: u64 = 0xff;
+         const mine = [n]u64{
+             if (want_mode) |x| @backingInt(x) else |_| bad_setting,
+@@ -561,6 +587,8 @@ pub const Model = struct {
+             o.round_rows,
+             o.window_rows,
+             o.gemm_rows,
++            // TF_DS_DYNAMIC_YARN's settings (dyn_yarn.Settings.code; a rank that cannot read them sends all ones)
++            if (want_yarn) |y| y.code() else |_| std.math.maxInt(u64),
+         };
+         var dev = try cuda.DeviceBuffer.alloc(m.ctx.d, (1 + o.world) * n * 8);
+         defer dev.free();
+@@ -574,14 +602,16 @@ pub const Model = struct {
+         const mode = try want_mode;
+         const pool = try want_pool;
+         const own_window = try want_window;
++        const yarn = try want_yarn;
+         for (all[0..o.world]) |r| {
+             if (r[0] == bad_setting or r[1] == 0 or r[2] == bad_setting) return error.KvShardMismatch;
+             if (r[0] != all[0][0] or r[1] != all[0][1] or r[3] != all[0][3]) return error.KvShardMismatch;
+             if (r[4] != all[0][4] or r[5] != all[0][5]) return error.PromptRowsMismatch;
++            if (r[6] != all[0][6]) return error.DynamicYarnMismatch;
+             if (r[2] != 0 and all[0][2] != 0 and r[2] != all[0][2]) return error.KvShardMismatch;
+         }
+         const window = if (own_window) |w| w else if (all[0][2] != 0) all[0][2] else pool;
+-        return .{ .mode = mode, .pool = pool, .window = window };
++        return .{ .mode = mode, .pool = pool, .window = window, .yarn = yarn };
+     }
+ 
+     /// Every rank holds the same expert-prune rule (or none): ranks on different rules pick different expert sets and sum
+@@ -1295,6 +1325,21 @@ pub const Model = struct {
+         for (m.rings, m.ring_view) |r, *v| v.* = r + slot * m.eng.ringBytes();
+         if (m.loop) |lp| lp.setFillSlot(slot, m.rings, m.eng.ringBytes());
+         m.fill_slot = slot;
++        m.setFillTier(slot);
++    }
++
++    /// TF_DS_DYNAMIC_YARN: the prompt chunks' compressed table, `slot`'s tier's region (its tier set before fillBegin).
++    fn setFillTier(m: *Model, slot: usize) void {
++        if (!m.yarn.on) return;
++        const off = m.yarn.slotOff(slot) * (m.eng.c.rope_dim / 2) * 4;
++        m.eng.fill_compressed = .{ .cos = m.eng.compressed.cos + off, .sin = m.eng.compressed.sin + off };
++    }
++
++    /// TF_DS_DYNAMIC_YARN: `slot`'s tier from now on (every rank, before its fillBegin; lanes' fill_begin frame).
++    pub fn setSlotTier(m: *Model, slot: usize, tier: u8) !void {
++        if (slot >= m.streams) return error.BadSlot;
++        if (tier >= m.yarn.n) return error.BadYarnTier;
++        m.yarn.slot_tier[slot] = tier;
+     }
+ 
+     /// TF_DS_KV_SHARD: the filling prompt's view (fillBegin's, at `base`) with its borrowed twins (`on`; `local`: this
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index b194980eb..424fc9f0c 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -682,6 +682,10 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadPromptWindowRows => rows_mod.window_hint,
+         error.BadPromptGemmRows => rows_mod.gemm_hint,
+         error.PromptRowsMismatch => "TF_DS_PROMPT_WINDOW_ROWS / TF_DS_PROMPT_GEMM_ROWS: the ranks run different prompt paths; set them alike on every rank (tf-dsv41-lanes reads them too)",
++        error.BadDynamicYarn => "TF_DS_DYNAMIC_YARN: 1 (on) or 0 (off); TF_DS_DYNAMIC_YARN_MIN: a power of two below the checkpoint's rope factor; TF_DS_DYNAMIC_YARN_RESERVE / _SPAN: multiples of 4096",
++        error.DynamicYarnMismatch => "the ranks disagree on TF_DS_DYNAMIC_YARN / _RESERVE / _MIN / _SPAN, or one could not read them: give every rank the same TF_DS_* environment (start.sh's ENGINE_ENV)",
++        error.DynamicYarnNeedsYarn => "TF_DS_DYNAMIC_YARN=1 needs a checkpoint whose compressed layers use YaRN (rope_scaling factor > 1)",
++        error.DynamicYarnNeedsTp2 => "TF_DS_DYNAMIC_YARN=1 runs on the TP2 lane (TF_TP_WORLD=2), not the four-node 2D split",
+         error.BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 48",
+         error.BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+         error.BadGraphCap => "TF_DS_GRAPH_CAP: the captured CUDA graphs kept at most, a count (0: all)",
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index 1840163c1..ab16c36f3 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -11,6 +11,7 @@
+ //! Not yet: ring mode (verify windows), a pool that leaves blocks out, a chunk starting inside a compressor group;
+ //! those return error.NotPortedYet.
+ const std = @import("std");
++const dyn_yarn = @import("dyn_yarn.zig");
+ const cuda = @import("cuda");
+ const Config = @import("config.zig").Config;
+ const weights = @import("weights.zig");
+@@ -183,6 +184,11 @@ pub const Engine = struct {
+     ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+     loop: ?*const loop_mod.State = null, // TF_DS_LOOP > 1: recurrent core adapter state (null: stock)
+     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
++    // TF_DS_DYNAMIC_YARN (dyn_yarn.zig): the tiers and each slot's (null: off, every compressed layer on `compressed`);
++    // a round's compressed rope rows are each row's slot's region (round.zig's rpos glue), a prompt chunk's the filling
++    // stream's region (`fill_compressed`, Model.fillBegin's)
++    yarn: ?*const dyn_yarn.Yarn = null,
++    fill_compressed: ?Rope = null,
+ 
+     /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
+     /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
+@@ -191,6 +197,11 @@ pub const Engine = struct {
+         return e.comm.allGather(src, dst, count, .f32, e.s);
+     }
+ 
++    /// A prompt chunk's compressed table: the filling stream's tier's region (the static table when off).
++    pub fn fillCompressed(e: *const Engine) Rope {
++        return e.fill_compressed orelse e.compressed;
++    }
++
+     pub fn heads(e: *const Engine) usize {
+         if (e.two) |t| return t.heads;
+         return e.c.heads / e.world;
+@@ -1036,7 +1047,7 @@ pub fn attentionLoop(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Share
+     const rd = c.rope_dim;
+     const hl = e.heads();
+     // _cs: the layer's RoPE kind (compressed layers rotate by the compressed table) for every rotation it makes
+-    const rope = if (lay.ratio != 0) e.compressed else e.plain;
++    const rope = if (lay.ratio != 0) e.fillCompressed() else e.plain;
+     const ring_rows = c.window + ring_extra;
+     // ring mode (a chunk of RING_EXTRA rows or fewer): the rows' keys into the ring first, the attention reads the ring.
+     // With replay_floor, not when the window reaches below `floor` (the replay's cut: below it the ring holds the slot's
+@@ -1312,7 +1323,7 @@ fn kvSourceUpdate(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared,
+     }
+     try upload(e, ch.groups, &g_host, full * 8);
+     try upload(e, ch.gpos, &p_host, full * 8);
+-    const rot = e.compressed;
++    const rot = e.fillCompressed();
+     if (lay.idx_wk) |iwk| {
+         const id = c.index_head_dim;
+         try mmRows(e, ch, full, iwk, ch.lat, hd, ch.lat2, .bf16, id);
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 27be8a672..49c394036 100644
+--- a/zig/src/families/dsv41/round.zig
++++ b/zig/src/families/dsv41/round.zig
+@@ -109,7 +109,9 @@ const sglue_n = shard.sglue_n;
+ pub const Window = struct { row: usize, n: usize, seq: []const i32 };
+ 
+ /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
+-const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
++/// TF_DS_DYNAMIC_YARN: rpos, rgpos1, rgpos2 are pos, gpos1, gpos2 moved to the row's slot's compressed-table region (the
++/// compressed layers' RoPE rows only; masks, slots and stores keep the true positions).
++const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, rpos, rgpos1, rgpos2, gi };
+ const glue_n = @as(usize, @backingInt(Glue.gi)) + 2; // gi (the last) takes two
+ 
+ /// A round's buffers for up to max_rows rows (Python allocates them a round; their contents never carry over).
+@@ -747,6 +749,12 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
+         at(&hg, .vis2, i).* = @divFloor(p + 1, 2);
+         // rslot = slot * RAW + pos % RAW; gi = rbase + (groups * 2 + [0, 1]) % RAW, rbase = slot * RAW
+         at(&hg, .rslot, i).* = slot * raw + @mod(p, raw);
++        if (e.yarn) |y| {
++            const ro: i64 = @intCast(y.slotOff(@intCast(slot)));
++            at(&hg, .rpos, i).* = p + ro;
++            at(&hg, .rgpos1, i).* = p + ro;
++            at(&hg, .rgpos2, i).* = groups * 2 + ro;
++        }
+         const gi0 = @as(usize, @backingInt(Glue.gi)) * max_rows;
+         hg[gi0 + 2 * i] = slot * raw + @mod(groups * 2, raw);
+         hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
+@@ -854,6 +862,9 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     const ring = rings[li];
+     const ring_rows = c.window + ring_extra;
+     const pos = rd.pos;
++    // the RoPE rows (TF_DS_DYNAMIC_YARN: a compressed layer's in its row's tier's region; `pos` stays the masks')
++    const dyn = ratio != 0 and e.yarn != null;
++    const rpos = if (dyn) rd.g(.rpos) else pos;
+     // attn_in: wq_a, wkv and (a kv source of a compressed layer) the compressor's, one group
+     const has_comp = ratio != 0 and lay.comp_wkv != null;
+     const ck_dt: exl3_linear.DType = if (ratio == 1) .bf16 else .f32;
+@@ -918,15 +929,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             const xh = rd.xhq + ne * R * c.q_lora * 2;
+             rot[ne] = .{ .suh = l.suh, .h = xh };
+             calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[i], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
+-            if (ne == 0 and !lora_on) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
++            if (ne == 0 and !lora_on) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = rpos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+             ne += 1;
+             n += 1;
+         }
+-        try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..ne], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
++        try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..ne], rd.ykv, lay.kv_norm, rope.cos, rope.sin, rpos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
+         try prompt.groupedRotated(e, ch, R, calls[0..n]);
+         if (lora_on) {
+             if (e.loop) |lp| try lp.applyWqBLora(e, li, rd.qr, rd.q, R);
+-            try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, pos, rd_dim, false, R, hl, hd);
++            try tri_norm.ropeHeads(t, rd.q, rope.cos, rope.sin, rpos, rd_dim, false, R, hl, hd);
+         }
+     }
+     // the prefetch: this layer's wo_a and wo_b behind q's linears
+@@ -969,7 +980,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             } else return notPorted(@src());
+             sh.kv_layer = li;
+             const ctarget = rd.g(if (ratio == 1) .ctarget1 else .ctarget2);
+-            const gpos = rd.g(if (ratio == 1) .gpos1 else .gpos2);
++            const gpos = rd.g(if (dyn) (if (ratio == 1) Glue.rgpos1 else Glue.rgpos2) else if (ratio == 1) Glue.gpos1 else Glue.gpos2);
+             if (lay.idx_wk) |iwk| {
+                 const id = c.index_head_dim;
+                 try prompt.grouped(e, ch, R, &.{iwk}, &.{rd.lat}, &.{hd}, &.{rd.ikp}, &.{id}, &.{.bf16});
+@@ -998,7 +1009,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             const ih = c.index_heads;
+             const id = c.index_head_dim;
+             const k: tri_index.IndexK = .{ .fp4 = .{ .codes = cs.idx_codes[src], .scales = cs.idx_scales[src] } };
+-            try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, pos, rd_dim, false, R, ih, id);
++            try tri_norm.ropeHeads(t, rd.iq, rope.cos, rope.sin, rpos, rd_dim, false, R, ih, id);
+             try tri_attn.fp4QdP2(t, rd.iq, rd.iq4, R * ih * id);
+             try tri_norm.rowmmWts(t, rd.x, c.hidden, lay.idx_proj_h, exact.indexScale(c.index_head_dim, c.index_heads), rd.iw, R, c.hidden, ih);
+             const kk = @min(c.index_topk, nb);
+@@ -1076,7 +1087,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+         .wbase = rd.g(.wbase),
+         .cbase = cbase,
+         .ring_rows = ring_rows,
+-        .rot = if (lora_on) null else .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
++        .rot = if (lora_on) null else .{ .cos = rope.cos, .sin = rope.sin, .pos = if (dyn) rpos else null, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
+         .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
+     };
+     // TF_DS_KV_SHARD: a compressed layer's picked rows are on each row's owner only; the round's mode (rd.smode: the
+@@ -1094,7 +1105,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+     try rd.mark(e, .a_core);
+     const uw = lay.groups * lay.wo_a[0].n;
+     if (lora_on) {
+-        try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, pos, rd_dim, true, R, hl, hd);
++        try tri_norm.ropeHeads(t, rd.o, rope.cos, rope.sin, rpos, rd_dim, true, R, hl, hd);
+         var xs: [4]u64 = undefined;
+         var outs: [4]u64 = undefined;
+         var col: usize = 0;
+diff --git a/zig/src/families/dsv41/spill_tier.zig b/zig/src/families/dsv41/spill_tier.zig
+index e9b636f91..d15a344f0 100644
+--- a/zig/src/families/dsv41/spill_tier.zig
++++ b/zig/src/families/dsv41/spill_tier.zig
+@@ -17,6 +17,7 @@
+ //! installed it) -> commit, or abort (with the forget flag when a rank's copy was damaged) at any step. A rank that
+ //! cannot answer ends the pair: there is no local fallback while the peer follows another command sequence.
+ const std = @import("std");
++const dyn_yarn = @import("dyn_yarn.zig");
+ const core = @import("core");
+ pub const prompt_cache = @import("engine_api").prompt_cache;
+ const state = @import("spill_state.zig");
+@@ -906,7 +907,8 @@ pub fn keepOrigin(m: rank_wire.Keep) ?format.Origin {
+ pub const Dest = struct { saved: *anyopaque, id: u64, base: usize, buf: u64, gen: u64 = 0, size: usize = 0 };
+ /// A kept state as the tier needs it. `part`: TF_DS_KV_SHARD, its part (parts.Planner.saltOf: the salt its blocks
+ /// are named by; null when unsharded, or when the planner does not hold it: then it is not written).
+-pub const SnapInfo = struct { id: u64, base: usize, at: usize, buf: u64, slot: u32, part: ?u8 = null };
++/// `salt`: TF_DS_DYNAMIC_YARN, its tier's (dyn_yarn.Yarn.salt; 0: the static factor's, the keyed ids as they are).
++pub const SnapInfo = struct { id: u64, base: usize, at: usize, buf: u64, slot: u32, part: ?u8 = null, salt: u8 = 0 };
+ 
+ /// Rank 0's family side (lanes.zig's Lanes).
+ pub const Family = struct {
+@@ -921,6 +923,9 @@ pub const Family = struct {
+     /// A restore that did not commit: its state removed and freed.
+     discard: *const fn (ptr: *anyopaque, saved: *anyopaque) void,
+     info: *const fn (ptr: *anyopaque, saved: *anyopaque) SnapInfo,
++    /// TF_DS_DYNAMIC_YARN: the salt of the tier a prompt of `len` tokens takes (null or 0: unsalted). A point of a
++    /// dynamic tier is stored under its keyed ids salted (dyn_yarn.saltIds), so a lookup finds only its own tier's.
++    salt: ?*const fn (ptr: *anyopaque, len: usize) u8 = null,
+ };
+ 
+ /// How rank 0's frames reach the followers (lanes.zig: a frame of `kind` with `sub` as its payload, to every
+@@ -963,6 +968,7 @@ pub fn Leader(comptime Dev: type) type {
+         next_job: u64 = 1,
+         points: std.AutoHashMapUnmanaged(u64, PointRef) = .empty,
+         noted: std.AutoHashMapUnmanaged(u64, Noted) = .empty, // kept states the followers write too (by Snap.id)
++        salted: std.ArrayList(u32) = .empty, // TF_DS_DYNAMIC_YARN: a dynamic tier's salted keyed ids (saltedKey)
+         fwd: std.AutoHashMapUnmanaged(u64, [16]u8) = .empty, // lineage names: the cache's u64s to the store's
+         rev: std.AutoHashMapUnmanaged([16]u8, u64) = .empty,
+         next_name: u64 = 0xC000_0000_0000_0000,
+@@ -1015,6 +1021,7 @@ pub fn Leader(comptime Dev: type) type {
+             self.jobs.deinit(self.gpa);
+             self.side.destroy();
+             self.points.deinit(self.gpa);
++            self.salted.deinit(self.gpa);
+             self.noted.deinit(self.gpa);
+             self.fwd.deinit(self.gpa);
+             self.rev.deinit(self.gpa);
+@@ -1205,9 +1212,28 @@ pub fn Leader(comptime Dev: type) type {
+ 
+         // -- the Tier ---------------------------------------------------------------------------------------------
+ 
++        /// `ids` salted for `salt` in self.salted (0: `ids` itself); null when no salted key can be made.
++        fn saltedKey(self: *Self, ids: []const u32, salt: u8) ?[]const u32 {
++            if (salt == 0) return ids;
++            self.salted.resize(self.gpa, ids.len) catch return null;
++            @memcpy(self.salted.items, ids);
++            if (!dyn_yarn.saltIds(self.salted.items, salt)) return null;
++            return self.salted.items;
++        }
++
+         fn lookupFn(ptr: *anyopaque, want: *const pc.Want) ?pc.Point {
+             const self = of(ptr);
+             if (self.broken != null) return null;
++            // TF_DS_DYNAMIC_YARN: the tier this prompt takes names its points (a picture point of a dynamic tier: none)
++            const salt: u8 = if (self.fam.salt) |f| f(self.fam.ptr, want.key.len) else 0;
++            if (salt != 0 and (want.images or want.media.len > 0)) {
++                self.misses += 1;
++                return null;
++            }
++            const keyed_want = self.saltedKey(want.key, salt) orelse {
++                self.misses += 1;
++                return null;
++            };
+             // pictures: every one accounted for by its full identity (the store then matches spans and digests before
+             // each point's cut), or no point at all; a missing or mismatched identity is a miss
+             if (want.images or want.media.len > 0) if (!self.image_cache or !pc.mediaKeys(want.key, want.key.len, want.media)) {
+@@ -1215,7 +1241,7 @@ pub fn Leader(comptime Dev: type) type {
+                 self.misses += 1;
+                 return null;
+             };
+-            const hit = self.side.store.lookup(.{ .keyed = want.key, .media = asFormat(want.media), .longer_than = want.beyond, .max_at = want.max_at, .grid = want.grid }) orelse {
++            const hit = self.side.store.lookup(.{ .keyed = keyed_want, .media = asFormat(want.media), .longer_than = want.beyond, .max_at = want.max_at, .grid = want.grid }) orelse {
+                 self.misses += 1;
+                 return null;
+             };
+@@ -1245,6 +1271,7 @@ pub fn Leader(comptime Dev: type) type {
+             }
+             const info = self.fam.info(self.fam.ptr, kept.saved);
+             if (info.at != at) return null;
++            if (info.salt != 0 and pics.media.len > 0) return null; // (TF_DS_DYNAMIC_YARN: no salted picture points)
+             var forks: std.ArrayList(format.Fork) = .empty;
+             defer forks.deinit(self.gpa);
+             var lin = self.toLineage(kept.lineage, &forks) catch return null;
+@@ -1254,7 +1281,7 @@ pub fn Leader(comptime Dev: type) type {
+             // stacked; a lineage from disk or from a resumed state has its root only, the cache's lineage carries none)
+             if (self.side.layout.owner_layout == .owner_sharded) lin = lin.inPart(info.part orelse return null);
+             const origin: ?format.Origin = if (kept.parent) |p| (if (self.points.get(p)) |r| .{ .key = r.key, .at = kept.fork } else null) else null;
+-            const keyed = kept.key[0..at];
++            const keyed = self.saltedKey(kept.key[0..at], info.salt) orelse return null;
+             const key = format.pointKey(keyed, bt, pics.media);
+             const raw: ?[]const u32 = if (pics.media.len > 0) kept.raw[0..at] else null;
+             const r = self.side.keepPoint(.{ .keyed = keyed, .key = key, .at = at, .base = info.base, .snap = info.id, .buf = info.buf, .lineage = lin, .origin = origin, .shared = kept.shared, .group = kept.group, .raw = raw, .media = pics.media });
+@@ -1591,6 +1618,8 @@ pub const FollowerFamily = struct {
+     buf: *const fn (ptr: *anyopaque, id: u64) ?u64,
+     /// The ids of a slot's prompt as this rank holds them (Lanes.seqs; pictures' positions negative).
+     ids: *const fn (ptr: *anyopaque, slot: u32) []const i32,
++    /// TF_DS_DYNAMIC_YARN: the salt of the tier the slot's stream runs (Family.salt's; null or 0: unsalted).
++    salt: ?*const fn (ptr: *anyopaque, slot: u32) u8 = null,
+ };
+ 
+ /// What a follower opens its side with once the ranks agreed (rank_wire's agreed): everything but the compat digest.
+@@ -1725,6 +1754,9 @@ pub fn Follower(comptime Dev: type) type {
+             self.raw.resize(self.gpa, if (media.len > 0) m.at else 0) catch return self.skip();
+             // this rank's sequence (pictures' positions negative) with the kept pictures' keyed ids and placeholder
+             if (!followerIds(ids, m.at, media, placeholder, self.keyed.items, if (media.len > 0) self.raw.items else null)) return if (media.len > 0) self.skipPictures() else self.skip();
++            // TF_DS_DYNAMIC_YARN: the slot's tier salts its keyed ids, as rank 0's keep did
++            const salt: u8 = if (self.fam.salt) |f| f(self.fam.ptr, m.slot) else 0;
++            if (salt != 0 and (media.len > 0 or !dyn_yarn.saltIds(self.keyed.items, salt))) return self.skip();
+             // the point is rank 0's: this rank's ids must name the same one, or a restore could never agree on it
+             if (!std.mem.eql(u8, &format.pointKey(self.keyed.items, s.bt, media), &m.point)) return self.skip();
+             const lin = keepLineage(m, self.forks) catch return self.skip();
+diff --git a/zig/src/families/dsv41/tri_attn.zig b/zig/src/families/dsv41/tri_attn.zig
+index 70f5e9eba..03c14c5d7 100644
+--- a/zig/src/families/dsv41/tri_attn.zig
++++ b/zig/src/families/dsv41/tri_attn.zig
+@@ -30,7 +30,8 @@ fn isPow2(n: usize) bool {
+ pub const Comp = union(enum) { none, bf16: u64, fp4: struct { codes: u64, scales: u64 } };
+ 
+ /// sparse_attn's rot = (cos, sin, rope dim, wo_a's suh concatenated, its rotated rows' buffer, heads a slice).
+-pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: usize };
++/// `pos`: the rotation's table rows when not the attention's positions (TF_DS_DYNAMIC_YARN's tier regions).
++pub const Rot = struct { cos: u64, sin: u64, pos: ?u64 = null, rd: usize, suh: u64, xh: u64, gh: usize };
+ 
+ /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
+ pub const Parts = struct { pm: u64, pl: u64, po: u64 };
+@@ -122,7 +123,7 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
+         const merge: []const u8 = if (isPow2(a.hd)) "_sparse_attn_merge_rot2" else "_sparse_attn_merge_rot";
+         // TF_EXL3_L2_DISCARD unset in the served build (on): the merge drops the split outputs it read from L2
+         const discard = a.hd % 32 == 0 and isPow2(sp * (a.hd / 32));
+-        const args = merged ++ [_]aot.Arg{ p("COS", "*fp32", r.cos), p("SIN", "*fp32", r.sin), p("POS", "*i64", a.pos), p("SUH", "*fp16", r.suh), p("XH", "*fp16", r.xh), aot.int("rows", @intCast(a.rows)) };
++        const args = merged ++ [_]aot.Arg{ p("COS", "*fp32", r.cos), p("SIN", "*fp32", r.sin), p("POS", "*i64", r.pos orelse a.pos), p("SUH", "*fp16", r.suh), p("XH", "*fp16", r.xh), aot.int("rows", @intCast(a.rows)) };
+         try t.run(merge, .{ u(a.rows), u(a.h), 1 }, &args, &.{
+             ci("H", a.h), ci("HD", a.hd), ci("HB", hb), ci("SPLITS", sp), ci("RD", r.rd), ci("GH", r.gh), cb("DISCARD", discard), t.pdlConst(),
+         });
+-- 
+2.56.1
+

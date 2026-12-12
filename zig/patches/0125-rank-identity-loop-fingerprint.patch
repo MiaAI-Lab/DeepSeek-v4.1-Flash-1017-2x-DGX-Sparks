@@ -1,0 +1,147 @@
+From bd04e93fb6fb58696c6337d8743d69bb2e599b49 Mon Sep 17 00:00:00 2001
+From: wufeng3689-star <257479942+wufeng3689-star@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 04:51:58 -0800
+Subject: [PATCH] dsv41: rank_identity fingerprints the loop's switches and
+ adapter tree
+
+The spill namespace's feature string named every switch the engine takes
+except the loop's: TF_DS_LOOP>=2 changed what a kept state contains (the
+pass rings the core's extra passes write) without changing the identity a
+spilled state is stored or resumed under, so two configurations whose loop
+switches differ could share a digest and resume each other's states.
+
+Features now carries loop_depth, core_start/core_end, the omega bits,
+cd_ref, the LoRA precision, replay and zero, and the adapter tree's digest
+(naming the loop's directory), and rankExchange fills them from the loaded
+loop state. The bytes are appended only when loop_depth > 1, so a T=1 run
+reads the identity it always did; fbuf grows 256 -> 512 for the longest
+loop line. Adapted to this fork: the LoRA precision knob is lora_bf16, the
+inverse of upstream's fp32_lora, so the field is filled as !lora_bf16.
+
+Ported from patch 0074 of MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks
+PR #152 (closed, unmerged) by @wufeng3689-star.
+---
+ zig/src/families/dsv41/native.zig        | 35 +++++++++++++++++---
+ zig/src/families/dsv41/rank_identity.zig | 41 ++++++++++++++++++++----
+ 2 files changed, 65 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 424fc9f0c..e3f5e9f7e 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -504,17 +504,44 @@ pub fn getenvFn(name: [:0]const u8) ?[]const u8 {
+ /// recipe's identity from the environment, its switches and its state layout). Without the spill tier (`s` null:
+ /// TF_DS_KV_SHARD alone) nothing persists, so a missing recipe identity reads "unset" (Extra.envFor).
+ pub fn rankExchange(gpa: std.mem.Allocator, io: std.Io, mo: model.Options, m: *model.Model, s: ?spill_tier.Settings, layout: *const model.Model.spill.StateLayout) !@import("fingerprint.zig").Exchange {
++    const fingerprint = @import("fingerprint.zig");
+     const envp = try rank_identity.Extra.envFor(getenvFn, s != null);
+-    var fbuf: [256]u8 = undefined;
++    var fbuf: [512]u8 = undefined;
+     const image_cache = spill_tier.Settings.imageCache(getenv("TF_DS_IMAGE_CACHE"));
+     // TF_DS_KV_SHARD's switches every rank's planner takes (carry, twins) and its part size: agreed in `features`
+     const kvs: kv_lanes.Settings = if (m.kvs != null) try kv_lanes.Settings.fromEnv(getenvFn) else .{ .carry = false, .twins = false };
+     const part_rows: u64 = if (m.caches.shard) |x| x.part else 0;
+-    const features = try rank_identity.featureString(&fbuf, .{ .spill = s != null, .spill_min_tokens = if (s) |x| x.min_tokens else 0, .kv_shard = m.kvs != null, .kv_carry = kvs.carry, .twins = kvs.twins, .part_rows = part_rows, .image_cache = image_cache, .streams = @intCast(m.streams), .round_rows = @intCast(m.eng.round_rows), .pool = m.pool_cap, .drafts = m.drafting() });
+-    var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
+-    const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
++    var feat: rank_identity.Features = .{
++        .spill = s != null,
++        .spill_min_tokens = if (s) |x| x.min_tokens else 0,
++        .kv_shard = m.kvs != null,
++        .kv_carry = kvs.carry,
++        .twins = kvs.twins,
++        .part_rows = part_rows,
++        .image_cache = image_cache,
++        .streams = @intCast(m.streams),
++        .round_rows = @intCast(m.eng.round_rows),
++        .pool = m.pool_cap,
++        .drafts = m.drafting(),
++    };
++    if (m.loop) |lp| {
++        feat.loop_depth = @intCast(lp.cfg.depth);
++        feat.loop_core_start = @intCast(lp.core_start);
++        feat.loop_core_end = @intCast(lp.core_end);
++        feat.loop_omega_bits = @bitCast(lp.cfg.omega);
++        feat.loop_cd_ref = @intFromEnum(lp.cfg.cd_ref);
++        feat.loop_fp32_lora = !lp.cfg.lora_bf16; // this fork's knob is lora_bf16; upstream's is fp32_lora (the inverse)
++        feat.loop_replay = lp.cfg.replay;
++        feat.loop_zero = lp.cfg.zero;
++        if (lp.cfg.dir) |ldir| {
++            feat.loop_digest = try fingerprint.treeDigest(arena.allocator(), io, std.Io.Dir.cwd(), ldir, null);
++        }
++    }
++    const features = try rank_identity.featureString(&fbuf, feat);
++    var pbuf: [model.Model.spill.StateLayout.max_encoded]u8 = undefined;
++    const lp = try rank_identity.layoutPart(layout, m.world, &pbuf);
+     const rc_name = try rank_cache.find(arena.allocator(), io, m.cache_dir, m.rank, m.world);
+     const x: rank_identity.Extra = .{
+         .engine_id = envp.engine_id,
+diff --git a/zig/src/families/dsv41/rank_identity.zig b/zig/src/families/dsv41/rank_identity.zig
+index 38ed2c2c1..3bd9883bd 100644
+--- a/zig/src/families/dsv41/rank_identity.zig
++++ b/zig/src/families/dsv41/rank_identity.zig
+@@ -134,18 +134,37 @@ pub const Features = struct {
+     round_rows: u32,
+     pool: u64,
+     drafts: bool,
++    // TF_DS_LOOP>=2: agreed across ranks & hashed into spill namespace (omitted when loop_depth <= 1).
++    loop_depth: u8 = 1,
++    loop_core_start: u16 = 0,
++    loop_core_end: u16 = 0,
++    loop_omega_bits: u32 = 0,
++    loop_cd_ref: u8 = 0,
++    loop_fp32_lora: bool = false,
++    loop_replay: bool = true,
++    loop_zero: bool = false,
++    loop_digest: ?fingerprint.Digest = null,
+ };
+ 
+-/// TF_DS_KV_SHARD adds "part=N;" (the part size: the owner layout's, also in the planes field); off, the bytes are
+-/// what they always were.
++/// TF_DS_KV_SHARD adds "part=N;"; TF_DS_LOOP>=2 adds its switches and adapter tree digest. With both off, the bytes
++/// are what they always were.
+ pub fn featureString(buf: []u8, f: Features) ![]const u8 {
+-    const head = try std.fmt.bufPrint(buf, "spill={d};spill_min={d};kv_shard={d};kv_carry={d};twins={d};engram_lanes={d};image_cache={d};streams={d};round_rows={d};pool={d};drafts={d};", .{
++    var pos: usize = (try std.fmt.bufPrint(buf, "spill={d};spill_min={d};kv_shard={d};kv_carry={d};twins={d};engram_lanes={d};image_cache={d};streams={d};round_rows={d};pool={d};drafts={d};", .{
+         @intFromBool(f.spill), f.spill_min_tokens, @intFromBool(f.kv_shard), @intFromBool(f.kv_carry), @intFromBool(f.twins),
+         f.engram_lanes, @intFromBool(f.image_cache), f.streams, f.round_rows, f.pool, @intFromBool(f.drafts),
+-    });
+-    if (!f.kv_shard) return head;
+-    const tail = try std.fmt.bufPrint(buf[head.len..], "part={d};", .{f.part_rows});
+-    return buf[0 .. head.len + tail.len];
++    })).len;
++    if (f.kv_shard) {
++        pos += (try std.fmt.bufPrint(buf[pos..], "part={d};", .{f.part_rows})).len;
++    }
++    if (f.loop_depth > 1) {
++        pos += (try std.fmt.bufPrint(buf[pos..], "loop={d};core={d}-{d};omega={x:0>8};cd_ref={d};lora_fp32={d};replay={d};zero={d};", .{
++            f.loop_depth, f.loop_core_start, f.loop_core_end, f.loop_omega_bits, f.loop_cd_ref, @intFromBool(f.loop_fp32_lora), @intFromBool(f.loop_replay), @intFromBool(f.loop_zero),
++        })).len;
++        if (f.loop_digest) |dg| {
++            pos += (try std.fmt.bufPrint(buf[pos..], "loop_dir={x};", .{&dg})).len;
++        }
++    }
++    return buf[0..pos];
+ }
+ 
+ /// The split of every rank (prompt2d.split's rule: world 2 is plain TP2; world 4 is two TP2 pairs).
+@@ -601,6 +620,14 @@ test "the features: off as they always were; TF_DS_KV_SHARD adds its switches an
+     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=0;kv_carry=0;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=1048576;drafts=1;", off);
+     const on = try featureString(&b2, .{ .spill = true, .spill_min_tokens = 8192, .kv_shard = true, .kv_carry = true, .twins = false, .part_rows = 1050624, .streams = 8, .round_rows = 16, .pool = 2101248, .drafts = true });
+     try testing.expectEqualStrings("spill=1;spill_min=8192;kv_shard=1;kv_carry=1;twins=0;engram_lanes=1;image_cache=1;streams=8;round_rows=16;pool=2101248;drafts=1;part=1050624;", on);
++    var b3: [512]u8 = undefined;
++    var b4: [512]u8 = undefined;
++    const dg1: fingerprint.Digest = @splat(0xab);
++    const dg2: fingerprint.Digest = @splat(0xcd);
++    const lp1 = try featureString(&b3, .{ .spill = true, .streams = 4, .round_rows = 16, .pool = 1 << 20, .drafts = true, .loop_depth = 2, .loop_core_start = 24, .loop_core_end = 36, .loop_omega_bits = @bitCast(@as(f32, 0.15)), .loop_digest = dg1 });
++    const lp2 = try featureString(&b4, .{ .spill = true, .streams = 4, .round_rows = 16, .pool = 1 << 20, .drafts = true, .loop_depth = 2, .loop_core_start = 24, .loop_core_end = 36, .loop_omega_bits = @bitCast(@as(f32, 0.15)), .loop_digest = dg2 });
++    try testing.expect(std.mem.indexOf(u8, lp1, "loop=2;core=24-36;") != null);
++    try testing.expect(!std.mem.eql(u8, lp1, lp2));
+ }
+ 
+ test "TF_DS_KV_SHARD alone: a missing recipe identity reads unset, never a refusal; with the spill tier it is refused" {
+-- 
+2.56.1
+
