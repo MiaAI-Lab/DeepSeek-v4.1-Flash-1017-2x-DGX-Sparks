@@ -210,6 +210,10 @@ case_ "KV shard with the pool it needs" 0 "SPILL_GIB=0 KV_SHARD=1 POOL=2101248 K
   expect \"\$POOL\" 2101248
   expect \"\$(port_shard_pool)\" 2101248
   expect \"\$(port_identity)\" 'pool=2101248,shard=1/owner/c1t1k1024,spill=0'"
+case_ "KV shard: decode auto maps to both ranks and the identity" 0 "SPILL_GIB=0 KV_SHARD=1 POOL=2101248 KV_SHARD_DECODE=auto" "$expect
+  port_validate; port_map
+  expect \"\${PORT_ENV[*]}\" 'TF_DS_KV_SHARD=1 TF_DS_KV_SHARD_DECODE=auto TF_DS_KV_SHARD_CARRY=1 TF_DS_KV_SHARD_TWINS=1 TF_DS_KV_SHARD_CHECK=1024'
+  expect \"\$(port_identity)\" 'pool=2101248,shard=1/auto/c1t1k1024,spill=0'"
 case_ "KV shard: carry, twins and the check interval to both ranks" 0 "SPILL_GIB=0 KV_SHARD=1 POOL=2101248 KV_SHARD_CARRY=0 KV_SHARD_TWINS=0 KV_SHARD_CHECK=1" "$expect
   port_validate; port_map
   expect \"\${PORT_ENV[*]}\" 'TF_DS_KV_SHARD=1 TF_DS_KV_SHARD_CARRY=0 TF_DS_KV_SHARD_TWINS=0 TF_DS_KV_SHARD_CHECK=1'

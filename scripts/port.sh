@@ -46,7 +46,8 @@
 #                1,062 MiB a rank against 1,783 MiB replicated), for 1-4% decode. Needs a pool of two owner parts each
 #                holding a whole CONTEXT window. Default 0 (off). Set explicitly (KV_SHARD or TF_DS_KV_SHARD), a setup it
 #                cannot run on refuses; a fork default of 1 is turned off with a warning there instead
-# KV_SHARD_DECODE: fetch (the reference: the owner sends the rows decode picks) or owner (owner-computed decode);
+# KV_SHARD_DECODE: fetch (the reference: the owner sends the rows decode picks), owner (owner-computed decode) or
+#                auto (each round picks fetch or owner from TF_DS_KV_SHARD_COST's cost model, zig/patches/0022);
 #                empty: the engine's default (fetch)
 # KV_SHARD_CARRY: 1 (default): a kept conversation whose part is full is carried into the other part, and live streams
 #                move to make room (TF_DS_KV_SHARD_CARRY); 0: every hit stays in its part
@@ -171,7 +172,7 @@ port_validate() {
       KV_SHARD=0
     fi
   fi
-  [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD_DECODE" =~ ^(fetch|owner)$ ]] || die "KV_SHARD_DECODE is fetch, owner or empty, not $KV_SHARD_DECODE"
+  [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD_DECODE" =~ ^(fetch|owner|auto)$ ]] || die "KV_SHARD_DECODE is fetch, owner, auto or empty, not $KV_SHARD_DECODE"
   [[ -z "$KV_SHARD_DECODE" || "$KV_SHARD" == 1 ]] || warn "KV_SHARD_DECODE=$KV_SHARD_DECODE does nothing without KV_SHARD=1"
   [[ "$KV_SHARD_CARRY" =~ ^[01]$ ]] || die "KV_SHARD_CARRY is 0 or 1, not $KV_SHARD_CARRY"
   [[ "$KV_SHARD_TWINS" =~ ^[01]$ ]] || die "KV_SHARD_TWINS is 0 or 1, not $KV_SHARD_TWINS"

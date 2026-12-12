@@ -31,7 +31,8 @@ WORKER=user@192.0.2.2          # ssh target of the second Spark (key-based: ssh-
 # KV_SHARD=1                  # each conversation's compressed KV once, on its owner Spark (0: off)
 # POOL=2101248                # total pool positions (zig/patches/0008); with KV_SHARD=1, empty: two owner parts of a CONTEXT
 #                             # window each, derived; the same POOL costs about half the KV memory a Spark sharded
-# KV_SHARD_DECODE=fetch       # fetch (reference) or owner (owner-computed decode); empty: the engine's default
+# KV_SHARD_DECODE=fetch       # fetch (reference), owner (owner-computed decode) or auto (each round by the
+                             # TF_DS_KV_SHARD_COST cost model, 0022); empty: the engine's default (fetch)
 
 # Optional long verbatim reasoning-loop guard (reasoning history is retained).
 # LOOP_GUARD=1
