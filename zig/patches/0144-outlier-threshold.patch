@@ -1,0 +1,317 @@
+From e3807d886355ab482c108262da84529380d64e5b Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 02:36:03 -0800
+Subject: [PATCH] dsv41 loop: TF_DS_LOOP_CONFIDENCE_THRESHOLD=outlier adaptive
+ gate (0144)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The gate's floor can now be each context's rolling mean minus K sigmas of
+its rolling variance instead of a static number: TF_DS_LOOP_CONFIDENCE_
+THRESHOLD=outlier (strict literal). Each stream keeps the 0143 mean EMA
+(seeded 0.80, alpha 0.05) plus a companion variance EMA (seeded 0.01,
+same alpha), updated once per gated round with that round's mean probe
+confidence — the variance folds the squared deviation from the mean
+before the update. The outlier floor is mean - K*sigma (K = 2.0,
+conf_outlier_sigma), clamped to [0, 1]: only rounds holding an
+abnormally low-confidence row — below the context's own typical
+round-confidence spread — replay. A tight, confident context's floor
+rises toward its mean; a spread-out one's drops (and can clamp to 0,
+replaying little).
+
+Both ranks run the same updates over the same rounds, so their EMAs stay
+identical (the decision is broadcast regardless); a stream's stats reset
+when its Lane leaves, like the 0143 average. The load line, the round
+diagnostic's threshold field and the stats line report the mode; every
+256 rounds an outlier line reports the streams' EMA min/max/mean, the
+variance mean, and the floor min/max. The literal is strict — case,
+spacing or a near-miss (outliers, extremes) fails startup.
+---
+ zig/src/families/dsv41/lanes.zig | 114 +++++++++++++++++++++++++++----
+ zig/src/families/dsv41/loop.zig  |  33 +++++++++
+ 2 files changed, 135 insertions(+), 12 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 7e2bb9571..2e47c9709 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -443,8 +443,13 @@ pub fn parseCalWeight(text: []const u8) !f64 {
+ /// before the context has spoken), updated once per gated round with that round's mean probe confidence.
+ /// alpha 0.05 gives the average roughly 40 rounds of memory. Both ranks run the same updates over the same
+ /// rounds, so their EMAs stay identical (the decision is broadcast regardless).
++/// 0144: TF_DS_LOOP_CONFIDENCE_THRESHOLD=outlier — the floor is the same rolling mean minus K sigmas of a
++/// companion variance EMA (seeded at 0.01, the same alpha): only rounds holding an abnormally low-confidence
++/// row (below mean - K*sigma of the context's own round-confidence spread) replay.
+ const conf_ema_seed: f64 = 0.80;
+ const conf_ema_alpha: f64 = 0.05;
++const conf_var_seed: f64 = 0.01; // 0144: the variance EMA's seed — a ~0.1-sigma round-mean spread before the context has spoken
++const conf_outlier_sigma: f64 = 2.0; // 0144: K — the outlier floor sits K sigmas below the rolling mean
+ 
+ const Lane = struct {
+     slot: usize,
+@@ -462,6 +467,7 @@ const Lane = struct {
+     tail: u64 = 0, // 0132: the newest state it kept (that state alone continues its conversation: Snap.tail)
+     conf_ema: f64 = conf_ema_seed, // 0143: the context's rolling-average probe confidence (context_average's floor; seeded per context, updated per gated round)
+     conf_ema_n: u32 = 0, // 0143: how many gated rounds updated conf_ema (0: the seed, untouched)
++    conf_var_ema: f64 = conf_var_seed, // 0144: the context's rolling variance of round-mean probe confidence (outlier's sigma^2; seeded per context, updated per gated round)
+ };
+ 
+ extern "c" fn exp(x: f64) f64;
+@@ -1567,7 +1573,8 @@ pub const Lanes = struct {
+             std.debug.assert(n_rows <= round.max_rows);
+             for (0..n_rows) |i| confs[i] = rowConfidence(logits[i * V ..][0..V]);
+             // 0143: the rows' taus — the static threshold, or each row's stream rolling average
+-            // (context_average); every row of a window shares its stream's EMA
++            // (context_average); 0144: or the rolling mean minus K sigmas (outlier); every row of a window
++            // shares its stream's tau
+             var row_taus: [round.max_rows]f32 = undefined;
+             if (cfg.conf_adaptive) {
+                 for (windows, 0..) |w, k| {
+@@ -1575,6 +1582,13 @@ pub const Lanes = struct {
+                     const tau: f32 = @floatCast(self.streams.getPtr(w.stream).?.conf_ema);
+                     for (0..w.rows()) |r| row_taus[row0 + r] = tau;
+                 }
++            } else if (cfg.conf_outlier) {
++                for (windows, 0..) |w, k| {
++                    const row0 = self.built.wins[k].row;
++                    const lane = self.streams.getPtr(w.stream).?;
++                    const tau: f32 = @floatCast(outlierTau(lane.conf_ema, lane.conf_var_ema));
++                    for (0..w.rows()) |r| row_taus[row0 + r] = tau;
++                }
+             } else {
+                 @memset(row_taus[0..n_rows], cfg.conf_threshold);
+             }
+@@ -1593,15 +1607,21 @@ pub const Lanes = struct {
+                 try m.mirrorPassRings(rows);
+                 self.conf_skips += 1;
+             }
+-            // 0143: the contexts' rolling averages take this round's mean probe confidence (every row, read
+-            // or not by the decision's scan); both ranks run the same updates over the same rounds
+-            if (cfg.conf_adaptive) {
++            // 0143/0144: the contexts' rolling averages take this round's mean probe confidence (every row,
++            // read or not by the decision's scan); the outlier's variance EMA folds in this round's squared
++            // deviation from the mean before the update; both ranks run the same updates over the same rounds
++            if (cfg.conf_adaptive or cfg.conf_outlier) {
+                 for (windows, 0..) |w, k| {
+                     const row0 = self.built.wins[k].row;
+                     var sum: f64 = 0.0;
+                     for (0..w.rows()) |r| sum += confs[row0 + r];
+                     const lane = self.streams.getPtr(w.stream).?;
+-                    lane.conf_ema = emaStep(lane.conf_ema, sum / @as(f64, @floatFromInt(w.rows())));
++                    const obs = sum / @as(f64, @floatFromInt(w.rows()));
++                    if (cfg.conf_outlier) {
++                        const dev = obs - lane.conf_ema;
++                        lane.conf_var_ema = emaStep(lane.conf_var_ema, dev * dev);
++                    }
++                    lane.conf_ema = emaStep(lane.conf_ema, obs);
+                     lane.conf_ema_n += 1;
+                 }
+             }
+@@ -1682,6 +1702,8 @@ pub const Lanes = struct {
+                 var tau_buf: [16]u8 = undefined;
+                 const tau_s: []const u8 = if (cfg.conf_adaptive)
+                     "context_average"
++                else if (cfg.conf_outlier)
++                    "outlier"
+                 else
+                     std.fmt.bufPrint(&tau_buf, "{d:.3}", .{cfg.conf_threshold}) catch "?";
+                 std.log.info("dsv41-loop: confidence gate stats: skips={d} replays={d} skip_pct={d:.1}% (threshold={s})", .{ self.conf_skips, self.conf_replays, spct, tau_s });
+@@ -1702,11 +1724,14 @@ pub const Lanes = struct {
+                         pass_means[3],
+                     });
+                 }
+-                if (cfg.conf_adaptive) {
++                if (cfg.conf_adaptive or cfg.conf_outlier) {
+                     var ema_min = std.math.inf(f64);
+                     var ema_max: f64 = -std.math.inf(f64);
+                     var ema_sum: f64 = 0.0;
+                     var ema_n: u64 = 0;
++                    var var_sum: f64 = 0.0;
++                    var tau_min = std.math.inf(f64);
++                    var tau_max: f64 = -std.math.inf(f64);
+                     var vit = self.streams.valueIterator();
+                     while (vit.next()) |lane| {
+                         if (lane.conf_ema_n == 0) continue; // an untouched seed is not the context's average
+@@ -1714,9 +1739,28 @@ pub const Lanes = struct {
+                         ema_max = @max(ema_max, lane.conf_ema);
+                         ema_sum += lane.conf_ema;
+                         ema_n += 1;
++                        if (cfg.conf_outlier) {
++                            var_sum += lane.conf_var_ema;
++                            const tau = outlierTau(lane.conf_ema, lane.conf_var_ema);
++                            tau_min = @min(tau_min, tau);
++                            tau_max = @max(tau_max, tau);
++                        }
+                     }
+                     if (ema_n > 0) {
+-                        std.log.info("dsv41-loop: confidence gate adaptive: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} streams={d}", .{ ema_min, ema_max, ema_sum / @as(f64, @floatFromInt(ema_n)), ema_n });
++                        if (cfg.conf_outlier) {
++                            std.log.info("dsv41-loop: confidence gate outlier: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} var_mean={d:.6} tau_min={d:.4} tau_max={d:.4} sigma={d:.1} streams={d}", .{
++                                ema_min,
++                                ema_max,
++                                ema_sum / @as(f64, @floatFromInt(ema_n)),
++                                var_sum / @as(f64, @floatFromInt(ema_n)),
++                                tau_min,
++                                tau_max,
++                                conf_outlier_sigma,
++                                ema_n,
++                            });
++                        } else {
++                            std.log.info("dsv41-loop: confidence gate adaptive: ema_min={d:.4} ema_max={d:.4} ema_mean={d:.4} streams={d}", .{ ema_min, ema_max, ema_sum / @as(f64, @floatFromInt(ema_n)), ema_n });
++                        }
+                     }
+                 }
+             }
+@@ -1774,6 +1818,13 @@ pub const Lanes = struct {
+         return ema + conf_ema_alpha * (obs - ema);
+     }
+ 
++    /// 0144: the outlier floor — the rolling mean minus K sigmas of the rolling variance, clamped to [0, 1].
++    /// A row replays only when it sits below this: abnormally low for THIS context, not in absolute terms.
++    fn outlierTau(mean: f64, varr: f64) f64 {
++        const tau = mean - conf_outlier_sigma * @sqrt(varr);
++        return @max(0.0, @min(1.0, tau));
++    }
++
+     /// 0142: the diagnostics' per-row confidence list ("[0.5123,0.6201,...]") for offline distribution
+     /// statistics (median/mode/histogram); max_rows bounds it, the buffer never truncates.
+     fn confList(confs: []const f64, buf: []u8) []const u8 {
+@@ -1794,11 +1845,11 @@ pub const Lanes = struct {
+         std.log.info("dsv41-loop: confidence gate round {d}: {s}_confs rows={s}", .{ round_id, tag, list });
+     }
+ 
+-    /// The gate's decision over a round's row confidences (0140, 0143): replay when any row falls below its own
+-    /// row tau — the static TF_DS_LOOP_CONFIDENCE_THRESHOLD (every tau equal) or, with context_average, the
+-    /// row's stream rolling average. With full_scan (TF_DS_LOOP_CONFIDENCE_DEBUG) every row is read for the
+-    /// min/mean diagnostics; without it the scan stops at the first low row — the production path's cost, and
+-    /// min/mean then cover only the rows read.
++    /// The gate's decision over a round's row confidences (0140, 0143, 0144): replay when any row falls below
++    /// its own row tau — the static TF_DS_LOOP_CONFIDENCE_THRESHOLD (every tau equal), with context_average the
++    /// row's stream rolling average, or with outlier the rolling mean minus K sigmas. With full_scan
++    /// (TF_DS_LOOP_CONFIDENCE_DEBUG) every row is read for the min/mean diagnostics; without it the scan stops
++    /// at the first low row — the production path's cost, and min/mean then cover only the rows read.
+     const GateStats = struct { replay: bool, min: f64, min_row: usize, mean: f64 };
+     fn gateStats(confs: []const f64, row_taus: []const f32, full_scan: bool) GateStats {
+         var gs = GateStats{ .replay = false, .min = std.math.inf(f64), .min_row = 0, .mean = 0.0 };
+@@ -3017,6 +3068,45 @@ test "the context_average EMA seeds at 0.80, moves toward observations, and conv
+     try std.testing.expect(ema2 > 0.4 and ema2 < 0.6);
+ }
+ 
++test "the outlier floor is mean minus K sigmas, seeded, converging, and clamped" {
++    // the seeds are priors, not zeros: a 0.80 mean with a ~0.1-sigma spread before the context has spoken
++    try std.testing.expectApproxEqAbs(@as(f64, 0.01), conf_var_seed, 1e-12);
++    try std.testing.expectApproxEqAbs(@as(f64, 2.0), conf_outlier_sigma, 1e-12);
++    // the seeded floor: 0.80 - 2*sqrt(0.01) = 0.60
++    try std.testing.expectApproxEqAbs(@as(f64, 0.60), Lanes.outlierTau(conf_ema_seed, conf_var_seed), 1e-12);
++    // one gate-update step (variance folds the squared deviation from the PRE-update mean, then the mean moves)
++    var mean: f64 = conf_ema_seed;
++    var varr: f64 = conf_var_seed;
++    const obs: f64 = 0.95;
++    const dev = obs - mean;
++    varr = Lanes.emaStep(varr, dev * dev);
++    mean = Lanes.emaStep(mean, obs);
++    try std.testing.expectApproxEqAbs(0.01 + 0.05 * (0.15 * 0.15 - 0.01), varr, 1e-12);
++    try std.testing.expectApproxEqAbs(0.80 + 0.05 * 0.15, mean, 1e-12);
++    // a constant observation: the spread collapses and the floor rises to the mean
++    for (0..500) |_| {
++        const d = obs - mean;
++        varr = Lanes.emaStep(varr, d * d);
++        mean = Lanes.emaStep(mean, obs);
++    }
++    try std.testing.expectApproxEqAbs(@as(f64, 0.95), mean, 1e-6);
++    try std.testing.expect(varr < 1e-6);
++    // 500 steps leave sigma at ~3e-6, so the floor sits ~6e-6 below the mean
++    try std.testing.expectApproxEqAbs(@as(f64, 0.95), Lanes.outlierTau(mean, varr), 1e-5);
++    // an oscillating observation: the floor drops below zero and clamps — a spread-out context replays little
++    var mean2: f64 = conf_ema_seed;
++    var varr2: f64 = conf_var_seed;
++    for (0..500) |i| {
++        const obs2: f64 = if (i % 2 == 0) 1.0 else 0.0;
++        const d = obs2 - mean2;
++        varr2 = Lanes.emaStep(varr2, d * d);
++        mean2 = Lanes.emaStep(mean2, obs2);
++    }
++    try std.testing.expectApproxEqAbs(@as(f64, 0.0), Lanes.outlierTau(mean2, varr2), 1e-12); // mean-2*sigma < 0
++    // the upper clamp holds at the top of the scale
++    try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.outlierTau(1.0, 0.0), 1e-12);
++}
++
+ test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
+     const gpa = std.testing.allocator;
+     var w: Wire = .{};
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 8d99cb974..873700b58 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -13,6 +13,11 @@
+ //!                         "context_average" (0143) replaces the static floor with each context's rolling
+ //!                         average probe confidence (an EMA seeded at 0.80, lanes.zig's conf_ema_*): the gate
+ //!                         adapts to the confidence scale the current context actually shows.
++//!                         "outlier" (0144) sets the floor at each context's rolling mean minus K sigmas of
++//!                         its rolling variance (K = conf_outlier_sigma = 2.0; the variance EMA is seeded at
++//!                         0.01, lanes.zig's conf_var_*): only rounds holding an abnormally low-confidence
++//!                         row — below mean - K*sigma of the context's own round-confidence spread — replay.
++//!                         A tight, confident context's floor rises toward its mean; a spread-out one's drops.
+ //!   TF_DS_LOOP_DIR        Directory holding loop.json, entry.safetensors, core/adapter.safetensors,
+ //!                         and coda/adapter.safetensors.
+ //!   TF_DS_LOOP_CD_OMEGA   LoopCD-Hidden strength omega (f32, default 0.0; 0.3 for quantized drift recovery).
+@@ -54,6 +59,7 @@ pub const EnvConfig = struct {
+     conf_threshold: f32 = 0.9, // TF_DS_LOOP_CONFIDENCE_THRESHOLD: the gate's top-1 probability floor, in (0, 1]
+     conf_threshold_set: bool = false, // the threshold env var was set (a set-but-ungated threshold is dead config)
+     conf_adaptive: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=context_average (0143): the floor is each stream's rolling-average probe confidence, not conf_threshold
++    conf_outlier: bool = false, // TF_DS_LOOP_CONFIDENCE_THRESHOLD=outlier (0144): the floor is each stream's rolling mean minus K sigmas of its rolling variance (conf_outlier_sigma)
+     conf_debug: bool = false, // TF_DS_LOOP_CONFIDENCE_DEBUG: rank 0 logs every gated round's confidence diagnostic (0140)
+     mode: ?lanes.stream.LoopMode = null, // TF_DS_LOOP_MODE, parsed at startup (null = unset or empty = the default)
+     dir: ?[]const u8 = null,
+@@ -88,6 +94,8 @@ pub const EnvConfig = struct {
+             const s = std.mem.span(v);
+             if (std.mem.eql(u8, s, "context_average")) {
+                 cfg.conf_adaptive = true; // 0143: the per-context rolling average is the floor; conf_threshold stays the documented static default
++            } else if (std.mem.eql(u8, s, "outlier")) {
++                cfg.conf_outlier = true; // 0144: the per-context mean minus K sigmas is the floor; conf_threshold stays the documented static default
+             } else {
+                 const t = std.fmt.parseFloat(f32, s) catch return error.BadConfThreshold;
+                 if (!(t > 0.0) or t > 1.0) return error.BadConfThreshold; // (0, 1]; a NaN fails t > 0.0
+@@ -408,6 +416,8 @@ pub const State = struct {
+         var tau_buf: [16]u8 = undefined;
+         const tau_str: []const u8 = if (cfg.conf_adaptive)
+             "context_average"
++        else if (cfg.conf_outlier)
++            "outlier"
+         else
+             std.fmt.bufPrint(&tau_buf, "{d:.3}", .{cfg.conf_threshold}) catch "?";
+         std.log.info(
+@@ -1161,6 +1171,29 @@ test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=context_average reads the adaptive gate an
+     setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
+ }
+ 
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD=outlier reads the outlier gate and refuses near-misses" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expect(!d.conf_outlier); // unset: the static floor
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "outlier");
++    const o = try EnvConfig.fromEnv();
++    try std.testing.expect(o.conf_outlier);
++    try std.testing.expect(o.conf_threshold_set); // set, so a set-but-ungated threshold still warns
++    try std.testing.expect(!o.conf_adaptive); // the two adaptive strategies are distinct
++    try std.testing.expectEqual(@as(f32, 0.9), o.conf_threshold); // the static default stays documented, unused
++    // strict like the rest of the rework: case, spacing and prefixes are not the literal
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "Outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", " outlier");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "outliers");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "extremes");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
+ test "TF_DS_LOOP_CONFIDENCE_DEBUG parses 0/1/true/false and refuses anything else" {
+     setEnv("TF_DS_LOOP", null);
+     setEnv("TF_DS_LOOP_CONFIDENCE_DEBUG", null);
+-- 
+2.56.1
+
