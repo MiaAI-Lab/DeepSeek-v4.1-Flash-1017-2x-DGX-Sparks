@@ -1,0 +1,487 @@
+From 9b8b212668cf8a58f55176d937a64c4ec46d378d Mon Sep 17 00:00:00 2001
+From: Mike <159610786+Mikehutu@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:12:51 -0800
+Subject: [PATCH] dsv41 loop: confidence gate on looping rounds (port of
+ Mikehutu patch 0070, Track-2A)
+
+TF_DS_LOOP=confidence-N (N=1..3) gates a looping round: rank 0 probes the round
+at T=1, reads every row's top-1 probability, and the decision goes to the
+follower over a new confidence_step frame before either branch runs. A round
+whose rows are all at or above TF_DS_LOOP_CONFIDENCE_THRESHOLD (default 0.9,
+(0,1]) skips the extra passes and mirrors the base ring's rows into the pass
+rings (Model.mirrorPassRings), so the next round's passes continue from the
+same state; any row below the threshold replays the round at full depth over
+the same rows and absorb set. Gate counters (skips, replays, skip pct) log
+every 256 gated rounds. TF_DS_LOOP=confidence-N is strict: a bad N refuses the
+loop at load, and a TF_DS_LOOP_CONFIDENCE_THRESHOLD outside (0,1] or unparseable
+refuses the loop at load.
+
+Ported from Mikehutu/Looped-DeepSeek-V4.1-Flash-2x-DGX-Sparks patch 0070's
+Track-2A confidence gating. Adaptations for this fork: the gate reads the
+softmax's top-1 probability (rowConfidence) instead of the top1-top2 logit
+margin (rowMargin), so the threshold is a probability; the gate scans every
+row of the round rather than the committed-open prefix; and a skipped round
+mirrors its base ring into the pass rings instead of leaving them stale.
+---
+ zig/src/families/dsv41/lanes.zig   | 113 ++++++++++++++++++++++++++---
+ zig/src/families/dsv41/loop.zig    |  96 +++++++++++++++++++++---
+ zig/src/families/dsv41/model.zig   |  25 +++++++
+ zig/src/families/dsv41/weights.zig |   2 +-
+ 4 files changed, 213 insertions(+), 23 deletions(-)
+
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 60a0f13e0..57a16b6ae 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -66,7 +66,9 @@ pub var logits_sha = false;
+ /// notes of round 2, is gone: a frame of it is BadFrame.) fill_slice (TF_DS_PREFILL_SLICE) is 13: layers [lo, hi) of a
+ /// chunk (SliceFrame). pass_keyed (TF_DS_T26_KEYED_DRAFT) is 14: a drafter pass with keyed noise. head_fallback
+ /// (TF_DS_FAST_HEAD) is 15: a round's merged local top-K did not resolve, and both ranks finish the full head.
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14, head_fallback = 15 };
++/// confidence_step (TF_DS_LOOP's confidence gate) is 16: rank 0 probed a looping round at T=1 and tells the follower
++/// to replay it at full depth (a row's confidence fell below the threshold) or to skip it and mirror the pass rings.
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12, fill_slice = 13, pass_keyed = 14, head_fallback = 15, confidence_step = 16 };
+ 
+ comptime {
+     std.debug.assert(@backingInt(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -563,6 +565,8 @@ pub const Lanes = struct {
+     cal_log: u32 = 0, // TF_DS_T25_CAL_LOG: every n-th calibrated verify of a stream prints to stderr (0: off)
+     no_copies: bool = false, // TF_DS_NO_COPIES=1: a drafted stream proposes no suffix-lookup copy windows
+     evict_order: EvictOrder = .due, // TF_DS_EVICT_ORDER (0132): the kept states' victims' order (rank 0's placements)
++    conf_skips: u64 = 0, // TF_DS_LOOP's confidence gate (Track-2A): rounds skipped at T=1 (every row confident)
++    conf_replays: u64 = 0, //   ...and rounds replayed at full depth (a row's top-1 fell below the threshold)
+     rows: redraw.Rows = .{}, // the logits rows a redraw may read (structured output)
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+@@ -1424,6 +1428,13 @@ pub const Lanes = struct {
+         try self.roundWins(windows, &ids, &wins);
+         var round_loop = m.loop != null;
+         for (windows) |w| round_loop = round_loop and w.stream.wantsLoop();
++        // TF_DS_LOOP's confidence gate (Track-2A, ported from Mikehutu 0070): with TF_DS_LOOP=confidence-N the
++        // round probes at T=1 first, and its rows' top-1 probabilities decide: any row below
++        // TF_DS_LOOP_CONFIDENCE_THRESHOLD replays the round at full depth; a confident round skips the extra
++        // passes and mirrors the pass rings from the base ring's state (Model.mirrorPassRings).
++        const gated = m.loop != null and m.loop.?.cfg.gated;
++        const gate_probe = gated and round_loop;
++        const wire_loop = round_loop and !gate_probe; // the probe runs stock; the follower replays on the gate's word
+         // TF_DS_FAST_HEAD: the path and the candidate bound read the windows alone, so they are known before the
+         // round: the frame carries the head's mode and both ranks pack their half-vocab top-K instead of gathering
+         // the full logits.
+@@ -1432,7 +1443,7 @@ pub const Lanes = struct {
+         const path = rules.path(m.ops.draw_rows != null);
+         // 0123: a host draw reads the GPU's top candidates (R*count values+ids) instead of R*vocab logits, unless a
+         // stream's top_k leaves no room for the margin or a row reports a fallback flag (NaN or >256 ties at the k-th)
+-        var gpu_topk = path == .host_draw;
++        var gpu_topk = path == .host_draw and !gate_probe;
+         var max_cand: usize = 0;
+         var max_top_k: usize = 0;
+         if (gpu_topk) {
+@@ -1449,14 +1460,14 @@ pub const Lanes = struct {
+         // id as the device's argmax breaks them); a sampled host round packs 0123's bound, even and <= 64, per rank
+         // (the merged top-k_pack covers every stream's top_k, so its top_k/top_p/min_p draw is the 0123 path's); the
+         // device-draw path and the 2D split keep the full logits.
+-        const fast_head_k: u8 = if (m.fast_head_opt and m.eng.two == null and m.world == 2 and path != .device_draw)
++        const fast_head_k: u8 = if (gate_probe) 0 else if (m.fast_head_opt and m.eng.two == null and m.world == 2 and path != .device_draw)
+             (if (path == .greedy) 1 else if (gpu_topk and max_top_k > 0) @intCast(@min(64, (max_top_k + 1) & ~@as(usize, 1))) else 0)
+         else
+             0;
+         const t0 = m.now();
+         if (try self.begin(.verify)) {
+             try self.wire.int(gpa, u32, @intCast(windows.len));
+-            try self.wire.int(gpa, u8, @intFromBool(round_loop));
++            try self.wire.int(gpa, u8, @intFromBool(wire_loop));
+             try self.wire.int(gpa, u8, fast_head_k);
+             for (wins[0..windows.len]) |w| try writeWin(&self.wire, gpa, w, self.kv != null);
+             try self.flush();
+@@ -1464,13 +1475,13 @@ pub const Lanes = struct {
+         const t1 = m.now();
+         if (self.spill) |t| for (wins[0..windows.len]) |w| t.bump(w.base + w.start, w.base + w.start + w.ids.len);
+         const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
+-        try m.verifyMode(rows, self.built.absorb[0..windows.len], round_loop, fast_head_k);
++        try m.verifyMode(rows, self.built.absorb[0..windows.len], wire_loop, fast_head_k);
+         const t2 = m.now();
+         const n_rows = rows.ids.len;
+         // every row greedy: the device's argmax (R tokens back); every sampled row one the kernel reproduces and
+         // TF_DS_T27_DEVICE_DRAW on: the device's draw (R tokens back); else the round's candidates or the logits
+         var draw_tab: [round.max_rows]ops.DrawRow = undefined;
+-        if (path == .device_draw) {
++        if (path == .device_draw and !gate_probe) {
+             @memset(draw_tab[0..n_rows], .{ .seed = 0, .temp = 0, .top_p = 0, .min_p = 0, .pos = 0, .top_k = 0 });
+             for (windows, 0..) |w, k| {
+                 const sm = w.stream.sampling orelse continue;
+@@ -1483,7 +1494,9 @@ pub const Lanes = struct {
+         var tokens: []const u32 = &.{};
+         var topc: ?Model.TopCandidates = null;
+         var logits: []const f32 = &.{};
+-        if (fast_head_k > 0) {
++        if (gate_probe) {
++            logits = try m.roundLogits(n_rows); // the gate reads every row's full top-1 probability
++        } else if (fast_head_k > 0) {
+             topc = try m.roundFastHeadTopK(n_rows, if (path == .greedy) 1 else @as(usize, fast_head_k));
+             if (topc == null) {
+                 // a row's pack did not resolve (NaN or too many ties at the k-th value): this rank fills the full
+@@ -1509,7 +1522,7 @@ pub const Lanes = struct {
+             } else logits = try m.roundLogits(n_rows);
+         }
+         if (m.ringFailed()) return error.RingFailed; // (robustness: a graph's collect gave up on a dead peer's flags)
+-        self.rows = .{ .count = windows.len, .greedy = path != .host_draw };
++        self.rows = .{ .count = windows.len, .greedy = path != .host_draw and !gate_probe }; // a gate probe draws on the host from the logits it fetched
+         for (windows, 0..) |w, k| self.rows.streams[k] = w.stream;
+         const t3 = m.now();
+         defer if (self.prof) |*p| {
+@@ -1523,6 +1536,36 @@ pub const Lanes = struct {
+             p.rows += rows.ids.len;
+         };
+         const V = m.vocab;
++        if (gate_probe) {
++            // the gate's decision goes out before either branch runs, so both ranks agree on the round's fate
++            const conf_tau = m.loop.?.cfg.conf_threshold;
++            var needs_replay = false;
++            for (0..n_rows) |i| {
++                if (rowConfidence(logits[i * V ..][0..V]) < conf_tau) {
++                    needs_replay = true;
++                    break;
++                }
++            }
++            if (try self.begin(.confidence_step)) {
++                try self.wire.int(gpa, u8, @intFromBool(needs_replay));
++                try self.flush();
++            }
++            if (needs_replay) {
++                // the round replays at full depth: the same rows and absorb set as the probe, now looping
++                try m.verifyMode(rows, self.built.absorb[0..windows.len], true, 0);
++                logits = try m.roundLogits(n_rows);
++                if (m.ringFailed()) return error.RingFailed;
++                self.conf_replays += 1;
++            } else {
++                try m.mirrorPassRings(rows);
++                self.conf_skips += 1;
++            }
++            const tot = self.conf_skips + self.conf_replays;
++            if (tot % 256 == 0) {
++                const spct = 100.0 * @as(f64, @floatFromInt(self.conf_skips)) / @as(f64, @floatFromInt(tot));
++                std.log.info("dsv41-loop: confidence gate stats: skips={d} replays={d} skip_pct={d:.1}% (threshold={d:.3})", .{ self.conf_skips, self.conf_replays, spct, conf_tau });
++            }
++        }
+         for (windows, out, 0..) |w, *o, k| {
+             const row0 = self.built.wins[k].row;
+             for (0..w.rows()) |r| {
+@@ -1551,6 +1594,22 @@ pub const Lanes = struct {
+         }
+     }
+ 
++    /// A row's top-1 probability: the confidence gate's statistic, on the host from the round's full logits.
++    /// Track-2A's rowMargin (Mikehutu 0070) compared the top1-top2 logit margin; this reads the softmax's first
++    /// entry instead, so the threshold is a probability (TF_DS_LOOP_CONFIDENCE_THRESHOLD, "a >=95% gate"). The
++    /// max shifts the exps; the sum accumulates in f64, skipping terms more than 25 nats below the max (each
++    /// under 1.4e-11, and the sum is at least 1, so the truncation is under 2e-6 of it).
++    fn rowConfidence(row_logits: []const f32) f64 {
++        var max1: f32 = -std.math.inf(f32);
++        for (row_logits) |v| max1 = @max(max1, v);
++        var sum: f64 = 0.0;
++        for (row_logits) |v| {
++            const d = v - max1;
++            if (d > -25.0) sum += @as(f64, @exp(d));
++        }
++        return @exp(@as(f64, max1) - @log(sum));
++    }
++
+     /// verifyFn's windows as both ranks build them (each stream's Lane: slot, extent, part, generation; its pending
+     /// row, held drafts and host drafts), then the planner's round (kvRound: its frames go out before the verify's).
+     fn roundWins(self: *Lanes, windows: []const be.Window, ids: *[max_streams][max_rows]i32, wins: *[max_streams]Win) !void {
+@@ -2369,6 +2428,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         m.fill_seq = &.{};
+     }
+     var built: Built = .{};
++    var last_rows: ?round.Rows = null; // the confidence gate's replay set: the verify frame's rows, until its gate's word
++    var last_nw: usize = 0; //   ...and the window count its absorb slice reads
+     var step: u64 = 0;
+     var slot: usize = 0;
+     var img_rows: std.ArrayList(u8) = .empty; // a prompt's image rows as their pieces come
+@@ -2423,6 +2484,7 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             13 => .fill_slice,
+             14 => .pass_keyed,
+             15 => .head_fallback,
++            16 => .confidence_step,
+             else => return error.BadFrame,
+         };
+         if (try r.int(u64) != step) return error.OutOfStep;
+@@ -2430,8 +2492,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+         if (spill) |sd| sd.service(std.time.ns_per_ms); // (rank 0 pumps between its primitives alike)
+         // a chunk's read-ahead of the next is done before anything but that chunk (a prompt's ids may change)
+         // (a round beside a part-run chunk leaves the read-ahead running, as rank 0's park does: Model.pauseAhead)
+-        if (kind != .fill_chunk and kind != .fill_slice and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire) {
+-            // (a head_fallback belongs to the round its .verify framed: it pauses the read-ahead as the round does)
++        if (kind != .fill_chunk and kind != .fill_slice and kind != .snap_save and kind != .snap_restore and kind != .fill_images and kind != .rank_wire and kind != .confidence_step) {
++            // (a head_fallback belongs to the round its .verify framed: it pauses the read-ahead as the round does;
++            // a confidence_step likewise belongs to its .verify's round and stays parked as that round's read-ahead is)
+             if (kind == .verify or kind == .pass or kind == .head_fallback) {
+                 m.pauseAhead();
+             } else {
+@@ -2496,6 +2559,8 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                     if (kvf) |kf| try kf.checkWin(wins[k].slot, wins[k].base, wins[k].end, @intCast(wins[k].part), wins[k].gen);
+                 }
+                 const rows = try built.build(gpa, &seqs, wins[0..nw]);
++                last_rows = rows; // the confidence gate's replay set, until this round's confidence_step word
++                last_nw = nw;
+                 if (spill) |sd| for (wins[0..nw]) |w| sd.bump(w.base + w.start, w.base + w.start + w.ids.len);
+                 m.verifyMode(rows, built.absorb[0..nw], loop_on, fast_head_k) catch |err| try roundRefused(err);
+                 if (m.prof) {
+@@ -2511,6 +2576,18 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+                 if (rcount == 0 or rcount > round.max_rows) return error.BadFrame;
+                 m.finishFullHead(@intCast(rcount)) catch |err| try roundRefused(err);
+             },
++            .confidence_step => {
++                // TF_DS_LOOP's confidence gate (Track-2A): rank 0 probed this round at T=1; replay it at full depth
++                // (a row's top-1 fell below the threshold) or skip it and mirror the pass rings from the base ring's
++                // state. The same rows and absorb set as the verify frame this step follows.
++                const do_replay: bool = (try r.int(u8)) != 0;
++                const rows = last_rows orelse return error.BadFrame;
++                if (do_replay) {
++                    m.verifyMode(rows, built.absorb[0..last_nw], true, 0) catch |err| try roundRefused(err);
++                } else {
++                    m.mirrorPassRings(rows) catch |err| try roundRefused(err);
++                }
++            },
+             .pass, .pass_keyed => {
+                 const n = try r.int(u32);
+                 const steps = try r.int(u32);
+@@ -2643,6 +2720,22 @@ test "a frame's fields read back as written" {
+     try std.testing.expectError(error.ShortFrame, r.int(u8));
+ }
+ 
++test "rowConfidence is the softmax's top-1 entry" {
++    // a uniform row: every token equally likely -> p1 = 1 / row length
++    const uniform = [_]f32{ 0, 0, 0, 0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.25), Lanes.rowConfidence(&uniform), 1e-9);
++    // a 3:1 split (the second logit log(1/3) below the first) -> p1 = 0.75
++    const third: f32 = @log(@as(f32, 1.0) / 3.0);
++    const split = [_]f32{ 0.0, third };
++    try std.testing.expectApproxEqAbs(@as(f64, 0.75), Lanes.rowConfidence(&split), 1e-6);
++    // a peaked row: one token 30 nats above the rest -> p1 rounds to 1
++    const peaked = [_]f32{ 30.0, 0.0, 0.0 };
++    try std.testing.expect(Lanes.rowConfidence(&peaked) > 0.999999);
++    // the 25-nat truncation keeps the sum honest: terms below it move p1 by less than 1e-9
++    const tail = [_]f32{ 0.0, -20.0, -26.0, -26.0 };
++    try std.testing.expectApproxEqAbs(@as(f64, 1.0), Lanes.rowConfidence(&tail), 1e-7);
++}
++
+ test "a fill_slice frame reads back as written, with the chunk on the first slice only" {
+     const gpa = std.testing.allocator;
+     var w: Wire = .{};
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 8b3d06431..1266653ab 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -3,6 +3,12 @@
+ //!
+ //! Environment switches (must match across ranks; off by default for bit-exact stock behavior):
+ //!   TF_DS_LOOP            Total core passes T (0 or 1 = stock off; 2 = R5-A 2-pass; 3 = 3-pass; max 4).
++//!                         "confidence-N" (N = 1..3) probes every looping round at T=1 and replays it at full
++//!                         depth (N extra passes) only when a row's top-1 probability falls below
++//!                         TF_DS_LOOP_CONFIDENCE_THRESHOLD; a confident round skips the extra passes.
++//!   TF_DS_LOOP_CONFIDENCE_THRESHOLD
++//!                         The confidence gate's floor: the top-1 probability a round must reach to skip its
++//!                         replay (f32 in (0, 1], default 0.9 = 90%; 0.95 reads "a >=95% confidence gate").
+ //!   TF_DS_LOOP_DIR        Directory holding loop.json, entry.safetensors, core/adapter.safetensors,
+ //!                         and coda/adapter.safetensors.
+ //!   TF_DS_LOOP_CD_OMEGA   LoopCD-Hidden strength omega (f32, default 0.0; 0.3 for quantized drift recovery).
+@@ -34,6 +40,8 @@ pub const CdRef = enum { prev, first };
+ 
+ pub const EnvConfig = struct {
+     depth: usize = 1,
++    gated: bool = false, // TF_DS_LOOP=confidence-N: a looping round probes at T=1 and replays only when a row's confidence is low
++    conf_threshold: f32 = 0.9, // TF_DS_LOOP_CONFIDENCE_THRESHOLD: the gate's top-1 probability floor, in (0, 1]
+     dir: ?[]const u8 = null,
+     omega: f32 = 0.0,
+     cd_ref: CdRef = .prev,
+@@ -45,11 +53,24 @@ pub const EnvConfig = struct {
+         return self.depth > 1;
+     }
+ 
+-    pub fn fromEnv() EnvConfig {
++    pub fn fromEnv() !EnvConfig {
+         var cfg: EnvConfig = .{};
+         if (std.c.getenv("TF_DS_LOOP")) |v| {
+             const s = std.mem.span(v);
+-            cfg.depth = std.fmt.parseInt(usize, s, 10) catch 1;
++            if (std.mem.startsWith(u8, s, "confidence-")) {
++                const n = std.fmt.parseInt(usize, s["confidence-".len..], 10) catch return error.BadLoopConfidence;
++                if (n < 1 or n > max_depth - 1) return error.BadLoopConfidence;
++                cfg.depth = n + 1; // N extra passes over the baseline
++                cfg.gated = true;
++            } else {
++                cfg.depth = std.fmt.parseInt(usize, s, 10) catch 1;
++            }
++        }
++        if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_THRESHOLD")) |v| {
++            const s = std.mem.span(v);
++            const t = std.fmt.parseFloat(f32, s) catch return error.BadConfThreshold;
++            if (!(t > 0.0) or t > 1.0) return error.BadConfThreshold; // (0, 1]; a NaN fails t > 0.0
++            cfg.conf_threshold = t;
+         }
+         if (std.c.getenv("TF_DS_LOOP_DIR")) |v| {
+             const s = std.mem.span(v);
+@@ -173,7 +194,7 @@ pub const State = struct {
+         sp: plan.Split,
+         chunk_cap: usize,
+     ) !?*State {
+-        const cfg = EnvConfig.fromEnv();
++        const cfg = try EnvConfig.fromEnv();
+         if (!cfg.enabled()) return null;
+         if (cfg.depth > max_depth) return error.UnsupportedLoopDepth;
+         if (sp.pair != null) return error.Loop2DNotPortedYet; // TP2 supported (TP4 2D future)
+@@ -335,8 +356,8 @@ pub const State = struct {
+         st.sh_d_rd = try arena.take(r_max * c.hidden * 4);
+ 
+         std.log.info(
+-            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} gated={} conf_tau={d:.3} adapter={d:.1} MiB)",
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, @as(f64, @floatFromInt(cfg.conf_threshold)), @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -944,6 +965,8 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     const cfg: EnvConfig = .{};
+     try std.testing.expect(!cfg.enabled());
+     try std.testing.expectEqual(@as(usize, 1), cfg.depth);
++    try std.testing.expect(!cfg.gated);
++    try std.testing.expectEqual(@as(f32, 0.9), cfg.conf_threshold);
+     try std.testing.expectEqual(@as(f32, 0.0), cfg.omega);
+     try std.testing.expectEqual(CdRef.prev, cfg.cd_ref);
+     try std.testing.expect(!cfg.zero);
+@@ -951,6 +974,55 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expect(!cfg.lora_bf16);
+ }
+ 
++test "TF_DS_LOOP confidence-N gates the loop at N extra passes and refuses bad values" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const off = try EnvConfig.fromEnv();
++    try std.testing.expect(!off.enabled());
++    try std.testing.expect(!off.gated);
++    setEnv("TF_DS_LOOP", "confidence-1");
++    const c1 = try EnvConfig.fromEnv();
++    try std.testing.expect(c1.enabled());
++    try std.testing.expect(c1.gated);
++    try std.testing.expectEqual(@as(usize, 2), c1.depth); // one extra pass over the baseline
++    setEnv("TF_DS_LOOP", "confidence-3");
++    const c3 = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(usize, 4), c3.depth);
++    try std.testing.expect(c3.gated);
++    setEnv("TF_DS_LOOP", "confidence-0");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-4");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-x");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-2-extra");
++    try std.testing.expectError(error.BadLoopConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
++test "TF_DS_LOOP_CONFIDENCE_THRESHOLD parses a (0, 1] floor and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    const d = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(f32, 0.9), d.conf_threshold); // the default reads a 90% gate
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0.95");
++    try std.testing.expectEqual(@as(f32, 0.95), (try EnvConfig.fromEnv()).conf_threshold); // the 95% gate
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "1");
++    try std.testing.expectEqual(@as(f32, 1.0), (try EnvConfig.fromEnv()).conf_threshold);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "1.5");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "-0.5");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "abc");
++    try std.testing.expectError(error.BadConfThreshold, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
++}
++
+ test "isAllZeroF32 detects zeroed gate tensors" {
+     const z = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+     const nz = [_]u8{ 0, 0, 0, 0, 0, 0, 0x80, 0x3f };
+@@ -992,18 +1064,18 @@ fn setEnv(name: []const u8, value: ?[]const u8) void {
+ 
+ test "TF_DS_LORA_BF16 picks the LoRA dtype: unset is fp32, 1 and true are bf16, anything else stays fp32" {
+     setEnv("TF_DS_LORA_BF16", null);
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unset: the bit-exact fp32 path
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // unset: the bit-exact fp32 path
+     setEnv("TF_DS_LORA_BF16", "1");
+-    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect((try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "true");
+-    try std.testing.expect(EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect((try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "0");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16);
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16);
+     setEnv("TF_DS_LORA_BF16", "2");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // unknown: the fp32 default
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // unknown: the fp32 default
+     setEnv("TF_DS_LORA_BF16", "TRUE");
+-    try std.testing.expect(!EnvConfig.fromEnv().lora_bf16); // exact match only
++    try std.testing.expect(!(try EnvConfig.fromEnv()).lora_bf16); // exact match only
+     setEnv("TF_DS_LORA_BF16", null); // leave the environment as we found it
+ }
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index f8e016ca6..abcd5a0c8 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -1685,6 +1685,31 @@ pub const Model = struct {
+         if (m.prof) m.t_absorb = m.now() - t1;
+     }
+ 
++    /// TF_DS_LOOP's confidence gate (Track-2A, ported from Mikehutu 0070): a round the gate skips keeps its base
++    /// ring's state, but the pass rings still hold the previous round's — mirror the base ring's rows into every
++    /// pass ring at the round's positions, so the next round's passes all continue from the same state. The copies
++    /// enqueue on the round's stream, ordered before the next round's kernels.
++    pub fn mirrorPassRings(m: *Model, rows: round.Rows) !void {
++        const lp = m.loop orelse return;
++        const rs: usize = m.eng.c.window + prompt.ring_extra;
++        const row_bytes: usize = m.eng.c.head_dim * 2;
++        for (0..rows.ids.len) |i| {
++            const slot: usize = @intCast(if (rows.slots) |sl| sl[i] else 0);
++            const p: usize = @intCast(@mod(rows.pos[i], @as(i64, @intCast(rs))));
++            const off: usize = (slot * rs + p) * row_bytes;
++            for (0..lp.cfg.depth - 1) |pi| {
++                for (lp.core_start..lp.core_end) |li| {
++                    try m.eng.d.check(m.eng.d.api.cuMemcpyDtoDAsync_v2(
++                        lp.pass_rings[pi][li] + off,
++                        m.rings[li] + off,
++                        row_bytes,
++                        m.stream.handle,
++                    ), "cuMemcpyDtoDAsync");
++                }
++            }
++        }
++    }
++
+     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
+     pub fn useClock(m: *Model, marks: u8) !void {
+         m.rd.clk_marks = marks == 1 or marks == 3;
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index 2071d99d8..4f106286e 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -671,7 +671,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
+     w.vocab_hi = vr[1];
+     w.layers = try gpa.alloc(Layer, c.layers);
+     var nb: [64]u8 = undefined;
+-    const loop_on = loop_mod.EnvConfig.fromEnv().enabled();
++    const loop_on = (try loop_mod.EnvConfig.fromEnv()).enabled();
+     for (0..c.layers) |i| w.layers[i] = try L.block(c, s, try std.fmt.bufPrint(&nb, "layers.{d}", .{i}), i, c.experts, loop_on and i >= 24);
+     if (dspark and c.dspark_block > 0) {
+         const blocks = try gpa.alloc(Layer, c.draft_layers);
+-- 
+2.56.1
+

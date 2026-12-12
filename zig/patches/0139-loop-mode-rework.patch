@@ -1,0 +1,780 @@
+From a1e98e6176bb03f24638dbebe300c87d58ea0caf Mon Sep 17 00:00:00 2001
+From: Mark Bakhit <16909269+Archmonger@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 23:23:14 -0800
+Subject: [PATCH] dsv41 loop: extra-pass TF_DS_LOOP, strict env validation, and
+ confidence mode naming
+
+TF_DS_LOOP now counts EXTRA passes over the baseline (0 = off, 1..3 =
+depth 2..4) and parses strictly: an unparseable value, or one above the
+trained depth, fails startup instead of silently turning the loop off.
+
+TF_DS_LOOP_MODE's names now say what they gate. The effort tiers are
+high_or_unset_effort, high_effort, medium_effort and low_effort, each
+also as _thinking_only; margin/effort_margin become low_confidence /
+low_confidence_thinking_only, naming the requests the confidence gate
+serves rather than a logit-margin rule (the gate has been top-1
+probability since the confidence patch). The old names are gone. The
+mode string is validated at weight load on both ranks (loop.zig's
+fromEnv, through the shared lanes.stream.parseLoopMode); a
+confidence-gated mode paired with a non-confidence TF_DS_LOOP is a
+startup error, and a threshold set without the gate warns. The effort
+ladder ranks unset -1 (only the or_unset family qualifies for it),
+none/unknown 0, minimal 1, low 2, medium 3, high 4, xhigh 5, max 6; a
+tier gate needs rank >= its tier, so unset fails every tier but the
+or_unset family. low_confidence loops every thinking request: the old
+margin's !low-effort gate is gone, the confidence gate decides the
+rounds, not the effort. The per-request resolver (server/chat.zig)
+shares the same parse and resolves an unknown mode defensively to off.
+
+LoopPolicy's margin member splits into low_confidence and
+low_confidence_thinking_only; loopGroup collapses to 0/1 because the
+confidence gate is engine-level (it gates every looping round alike),
+so a confidence policy batches with always / think_only. The done
+line's rloop= field gains confidence and confidence_think.
+---
+ zig/src/core/engine_api.zig        |   7 ++
+ zig/src/core/lane_host.zig         |   3 +-
+ zig/src/core/lanes/engine_test.zig |  62 ++++++++--
+ zig/src/core/lanes/stream.zig      |  89 +++++++++++++--
+ zig/src/families/dsv41/loop.zig    | 176 +++++++++++++++++++++++++++--
+ zig/src/server/chat.zig            | 150 ++++++++++++++----------
+ 6 files changed, 395 insertions(+), 92 deletions(-)
+
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index a6d917c5c..735c9b933 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -21,6 +21,13 @@ pub const Stop = struct {
+ /// A prompt's image (a vision family's): its span and the family's payload (lanes.stream.Image).
+ pub const Image = lanes.stream.Image;
+ 
++/// The per-request recurrent-loop policy and TF_DS_LOOP_MODE's parse (lanes.stream, 0139): the server resolves
++/// each request's policy from the mode string and hands the engine the policy's u8.
++pub const LoopPolicy = lanes.stream.LoopPolicy;
++pub const LoopModeKind = lanes.stream.LoopModeKind;
++pub const LoopMode = lanes.stream.LoopMode;
++pub const parseLoopMode = lanes.stream.parseLoopMode;
++
+ /// A vision family's image input (lanes.stream.Vision): the server renders each image part as the placeholder and the
+ /// family's prepare sizes its span.
+ pub const Vision = lanes.stream.Vision;
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 2da805ab3..263ad59fe 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -1194,7 +1194,8 @@ pub const LaneHost = struct {
+             .loop_policy = switch (r.loop_policy) {
+                 1 => .off,
+                 2 => .think_only,
+-                3 => .margin,
++                3 => .low_confidence,
++                4 => .low_confidence_thinking_only,
+                 else => .always,
+             },
+             .call = if (r.call) |c| .{
+diff --git a/zig/src/core/lanes/engine_test.zig b/zig/src/core/lanes/engine_test.zig
+index f9f2bafff..60d6ecc40 100644
+--- a/zig/src/core/lanes/engine_test.zig
++++ b/zig/src/core/lanes/engine_test.zig
+@@ -207,10 +207,29 @@ test "loop_policy wantsLoop follows always, off, and think_only across </think>
+     try std.testing.expect(!s_think.wantsLoop());
+     try std.testing.expectEqual(@as(u8, 0), s_think.loopGroup());
+ 
+-    var s_margin = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .margin });
+-    defer s_margin.deinit(gpa);
+-    try std.testing.expect(s_margin.wantsLoop());
+-    try std.testing.expectEqual(@as(u8, 2), s_margin.loopGroup());
++    // the confidence policies name the requests the engine's confidence gate serves: they want the loop on
++    // every (thinking) request and batch with always / think_only, never in a group of their own (0139)
++    var s_conf = try sm.Stream.init(gpa, .{ .id = "d", .prompt = &.{1}, .max_new = 10, .loop_policy = .low_confidence });
++    defer s_conf.deinit(gpa);
++    try std.testing.expect(s_conf.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 1), s_conf.loopGroup());
++
++    var s_conf_think = try sm.Stream.init(gpa, .{
++        .id = "e",
++        .prompt = &.{1},
++        .max_new = 10,
++        .think_close = &.{ 90, 91, 92 },
++        .think_end = 91,
++        .loop_policy = .low_confidence_thinking_only,
++    });
++    defer s_conf_think.deinit(gpa);
++    try std.testing.expect(s_conf_think.think_open);
++    try std.testing.expect(s_conf_think.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 1), s_conf_think.loopGroup());
++    _ = try s_conf_think.commit(gpa, &.{ 5, 90, 91, 92 });
++    try std.testing.expect(!s_conf_think.think_open);
++    try std.testing.expect(!s_conf_think.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 0), s_conf_think.loopGroup());
+ }
+ 
+ test "takeTurns keeps homogeneous wantsLoop streams per batch without starvation" {
+@@ -256,11 +275,18 @@ test "takeTurns segregates policy groups and a closed think block rejoins the fa
+     defer s_always.deinit(gpa);
+     var s_off = try sm.Stream.init(gpa, .{ .id = "off", .prompt = &.{1}, .max_new = 10, .loop_policy = .off });
+     defer s_off.deinit(gpa);
+-    var s_margin = try sm.Stream.init(gpa, .{ .id = "margin", .prompt = &.{1}, .max_new = 10, .loop_policy = .margin });
+-    defer s_margin.deinit(gpa);
++    var s_conf = try sm.Stream.init(gpa, .{
++        .id = "conf",
++        .prompt = &.{1},
++        .max_new = 10,
++        .think_close = &.{ 90, 91, 92 },
++        .think_end = 91,
++        .loop_policy = .low_confidence_thinking_only,
++    });
++    defer s_conf.deinit(gpa);
+     try std.testing.expectEqual(@as(u8, 1), s_think.loopGroup());
+     try std.testing.expect(s_think.wantsLoop());
+-    try std.testing.expectEqual(@as(u8, 2), s_margin.loopGroup());
++    try std.testing.expectEqual(@as(u8, 1), s_conf.loopGroup()); // its think block is open: groups with think_only
+     try std.testing.expect(!s_off.wantsLoop());
+ 
+     var target: fake.Fake = .{ .gpa = gpa };
+@@ -269,16 +295,17 @@ test "takeTurns segregates policy groups and a closed think block rejoins the fa
+     var eng = Engine.init(gpa, &cfg, target.backend(), clock.clock());
+     defer eng.deinit();
+ 
+-    var live = [_]*sm.Stream{ &s_off, &s_think, &s_always, &s_margin };
+-    // the think stream leads: its group batches with the always stream, never with off or margin
++    var live = [_]*sm.Stream{ &s_off, &s_think, &s_always, &s_conf };
++    // the think stream leads: its group batches with the always stream and the open confidence stream, never with off
+     s_think.served = 1;
+     s_always.served = 2;
+     s_off.served = 3;
+-    s_margin.served = 4;
++    s_conf.served = 4;
+     const first = try eng.takeTurns(&live);
+-    try std.testing.expectEqual(@as(usize, 2), first.len);
++    try std.testing.expectEqual(@as(usize, 3), first.len);
+     try std.testing.expectEqualStrings("think", first[0].id);
+     try std.testing.expectEqualStrings("always", first[1].id);
++    try std.testing.expectEqualStrings("conf", first[2].id);
+ 
+     // the think block closes: the stream drops to the fast group and stops wanting the loop
+     _ = try s_think.commit(gpa, &.{ 5, 90, 91, 92 });
+@@ -286,13 +313,24 @@ test "takeTurns segregates policy groups and a closed think block rejoins the fa
+     try std.testing.expect(!s_think.wantsLoop());
+     try std.testing.expectEqual(@as(u8, 0), s_think.loopGroup());
+ 
+-    // now the off stream leads: the closed think stream rejoins it; margin and always stay out
++    // now the off stream leads: the closed think stream rejoins it; always and the still-open confidence stream stay out
+     s_off.served = 1;
+     s_think.served = 2;
+     const second = try eng.takeTurns(&live);
+     try std.testing.expectEqual(@as(usize, 2), second.len);
+     try std.testing.expectEqualStrings("off", second[0].id);
+     try std.testing.expectEqualStrings("think", second[1].id);
++
++    // the confidence stream's think block closes too: it rejoins the fast group as well
++    _ = try s_conf.commit(gpa, &.{ 5, 90, 91, 92 });
++    try std.testing.expect(!s_conf.think_open);
++    try std.testing.expect(!s_conf.wantsLoop());
++    try std.testing.expectEqual(@as(u8, 0), s_conf.loopGroup());
++    const third = try eng.takeTurns(&live);
++    try std.testing.expectEqual(@as(usize, 3), third.len);
++    try std.testing.expectEqualStrings("off", third[0].id);
++    try std.testing.expectEqualStrings("think", third[1].id);
++    try std.testing.expectEqualStrings("conf", third[2].id);
+ }
+ 
+ test "a cut-in needs picture rows only for a picture ending past its resume point, as dsv41's pictureNeedsRows" {
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 888c197a5..1c9b21226 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -24,8 +24,45 @@ pub const Reason = enum {
+ 
+ pub const Mode = enum { pipe, drain, verify, exit };
+ 
+-/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=margin).
+-pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, margin = 3 };
++/// Per-request recurrent-loop policy (0=always, 1=off, 2=think_only, 3=low_confidence,
++/// 4=low_confidence_thinking_only). The confidence policies name the requests a TF_DS_LOOP=confidence-N gate
++/// serves (Track-2A's margin, renamed); the engine gates every looping round alike, so low_confidence batches
++/// with always and low_confidence_thinking_only with think_only (0139).
++pub const LoopPolicy = enum(u8) { always = 0, off = 1, think_only = 2, low_confidence = 3, low_confidence_thinking_only = 4 };
++
++/// TF_DS_LOOP_MODE's mode families (0139): the effort a request grants the loop, and the confidence gate.
++pub const LoopModeKind = enum { always, high_or_unset_effort, high_effort, medium_effort, low_effort, low_confidence };
++
++/// TF_DS_LOOP_MODE's contract: the mode family it names, whether it loops only inside the think block, and
++/// whether it is a confidence-gated mode (one that requires TF_DS_LOOP=confidence-N at startup).
++pub const LoopMode = struct {
++    kind: LoopModeKind,
++    think_only: bool,
++    gated: bool,
++};
++
++/// Parse TF_DS_LOOP_MODE's string: null when the mode names nothing (startup rejects it; the per-request
++/// resolver only ever sees a mode startup validated). "" / unset is the documented default (always).
++pub fn parseLoopMode(mode: []const u8) ?LoopMode {
++    const Entry = struct { name: []const u8, kind: LoopModeKind, think_only: bool, gated: bool };
++    const modes = [_]Entry{
++        .{ .name = "always", .kind = .always, .think_only = false, .gated = false },
++        .{ .name = "high_or_unset_effort", .kind = .high_or_unset_effort, .think_only = false, .gated = false },
++        .{ .name = "high_or_unset_effort_thinking_only", .kind = .high_or_unset_effort, .think_only = true, .gated = false },
++        .{ .name = "high_effort", .kind = .high_effort, .think_only = false, .gated = false },
++        .{ .name = "high_effort_thinking_only", .kind = .high_effort, .think_only = true, .gated = false },
++        .{ .name = "medium_effort", .kind = .medium_effort, .think_only = false, .gated = false },
++        .{ .name = "medium_effort_thinking_only", .kind = .medium_effort, .think_only = true, .gated = false },
++        .{ .name = "low_effort", .kind = .low_effort, .think_only = false, .gated = false },
++        .{ .name = "low_effort_thinking_only", .kind = .low_effort, .think_only = true, .gated = false },
++        .{ .name = "low_confidence", .kind = .low_confidence, .think_only = false, .gated = true },
++        .{ .name = "low_confidence_thinking_only", .kind = .low_confidence, .think_only = true, .gated = true },
++    };
++    for (modes) |m| {
++        if (std.mem.eql(u8, mode, m.name)) return .{ .kind = m.kind, .think_only = m.think_only, .gated = m.gated };
++    }
++    return null;
++}
+ 
+ pub const loop_max_period: usize = 8;
+ pub const loop_min_run: usize = 256;
+@@ -273,7 +310,7 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.loop_policy == .think_only) and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or ((spec.loop_guard or spec.loop_policy == .think_only or spec.loop_policy == .low_confidence_thinking_only) and spec.think_end >= 0)),
+             .loop_guard = spec.loop_guard,
+             .loop_policy = spec.loop_policy,
+             .chunks = spec.chunks,
+@@ -291,19 +328,20 @@ pub const Stream = struct {
+     /// Whether recurrent-depth looping (T >= 2) should run on prefill / full steps for this stream.
+     pub fn wantsLoop(s: *const Stream) bool {
+         return switch (s.loop_policy) {
+-            .always, .margin => true,
++            .always, .low_confidence => true,
+             .off => false,
+-            .think_only => s.think_open,
++            .think_only, .low_confidence_thinking_only => s.think_open,
+         };
+     }
+ 
+-    /// Batch segregation key for takeTurns: 0 = fast T=1, 1 = full T>=2, 2 = margin-gated (unported: groups like always).
++    /// Batch segregation key for takeTurns: 0 = fast T=1, 1 = full T>=2. A confidence policy gates the engine's
++    /// rounds, not the batch: low_confidence groups with always, low_confidence_thinking_only with think_only
++    /// (0139 dropped the old margin group 2).
+     pub fn loopGroup(s: *const Stream) u8 {
+         return switch (s.loop_policy) {
+             .off => 0,
+-            .always => 1,
+-            .think_only => if (s.think_open) 1 else 0,
+-            .margin => 2,
++            .always, .low_confidence => 1,
++            .think_only, .low_confidence_thinking_only => if (s.think_open) 1 else 0,
+         };
+     }
+ 
+@@ -619,3 +657,36 @@ test "shares: a stepped pass ends its step with no hook, runs on while its hook
+     waits = true;
+     try std.testing.expect(s.shares());
+ }
++
++test "parseLoopMode names every TF_DS_LOOP_MODE and refuses the rest" {
++    const a = (parseLoopMode("always").?);
++    try std.testing.expectEqual(LoopModeKind.always, a.kind);
++    try std.testing.expect(!a.think_only and !a.gated);
++    // the effort ladder: each family in whole-turn and think-only scopes, none gated
++    const hu = parseLoopMode("high_or_unset_effort").?;
++    try std.testing.expectEqual(LoopModeKind.high_or_unset_effort, hu.kind);
++    try std.testing.expect(!hu.think_only and !hu.gated);
++    const hut = parseLoopMode("high_or_unset_effort_thinking_only").?;
++    try std.testing.expect(hut.think_only and !hut.gated);
++    const me = parseLoopMode("medium_effort_thinking_only").?;
++    try std.testing.expectEqual(LoopModeKind.medium_effort, me.kind);
++    try std.testing.expect(me.think_only and !me.gated);
++    const le = parseLoopMode("low_effort").?;
++    try std.testing.expectEqual(LoopModeKind.low_effort, le.kind);
++    // the confidence pair: gated, whole-turn and think-only
++    const lc = parseLoopMode("low_confidence").?;
++    try std.testing.expectEqual(LoopModeKind.low_confidence, lc.kind);
++    try std.testing.expect(!lc.think_only and lc.gated);
++    const lct = parseLoopMode("low_confidence_thinking_only").?;
++    try std.testing.expectEqual(LoopModeKind.low_confidence, lct.kind);
++    try std.testing.expect(lct.think_only and lct.gated);
++    // the pre-0139 names are gone: no silent fallback (startup rejects them)
++    try std.testing.expect(parseLoopMode("auto") == null);
++    try std.testing.expect(parseLoopMode("effort") == null);
++    try std.testing.expect(parseLoopMode("think") == null);
++    try std.testing.expect(parseLoopMode("effort_think") == null);
++    try std.testing.expect(parseLoopMode("margin") == null);
++    try std.testing.expect(parseLoopMode("effort_margin") == null);
++    try std.testing.expect(parseLoopMode("bogus") == null);
++    try std.testing.expect(parseLoopMode("AUTO") == null);
++}
+diff --git a/zig/src/families/dsv41/loop.zig b/zig/src/families/dsv41/loop.zig
+index 1266653ab..0a32a81bc 100644
+--- a/zig/src/families/dsv41/loop.zig
++++ b/zig/src/families/dsv41/loop.zig
+@@ -2,10 +2,11 @@
+ //! and LoopCD-Hidden (arXiv:2610.02185) runtime state, TP2 weight sharding, and GPU op helpers.
+ //!
+ //! Environment switches (must match across ranks; off by default for bit-exact stock behavior):
+-//!   TF_DS_LOOP            Total core passes T (0 or 1 = stock off; 2 = R5-A 2-pass; 3 = 3-pass; max 4).
+-//!                         "confidence-N" (N = 1..3) probes every looping round at T=1 and replays it at full
+-//!                         depth (N extra passes) only when a row's top-1 probability falls below
+-//!                         TF_DS_LOOP_CONFIDENCE_THRESHOLD; a confident round skips the extra passes.
++//!   TF_DS_LOOP            Extra core passes over the baseline: 0 = stock off; 1..3 = depth 2..4 (total passes
++//!                         including the baseline). "confidence-N" (N = 1..3) probes every looping round at T=1
++//!                         and replays it at full depth (N extra passes) only when a row's top-1 probability
++//!                         falls below TF_DS_LOOP_CONFIDENCE_THRESHOLD; a confident round skips the extra passes.
++//!                         An unparseable value, or one above the trained depth, is a startup error (no silent off).
+ //!   TF_DS_LOOP_CONFIDENCE_THRESHOLD
+ //!                         The confidence gate's floor: the top-1 probability a round must reach to skip its
+ //!                         replay (f32 in (0, 1], default 0.9 = 90%; 0.95 reads "a >=95% confidence gate").
+@@ -15,16 +16,22 @@
+ //!   TF_DS_LOOP_CD_REF     Reference pass for LoopCD: "prev" (s_{T-2}, default) or "first" (s_0).
+ //!   TF_DS_LOOP_ZERO       "1" zeroes entry gates (gs, gm) and all LoRA-B weights for Gate 0B identity check.
+ //!   TF_DS_LOOP_REPLAY     "0" runs the whole prefill without the CED replay tail (default: bounded replay kept).
+-//!   TF_DS_LOOP_MODE       Server-side per-request gating (parsed in server/chat.zig, needs TF_DS_LOOP >= 2 to matter):
+-//!                         "" or "always" loops on every request; "off" never (via policy); "auto", "effort",
+-//!                         "think", "effort_think" gate by thinking+effort ("margin"/"effort_margin" degrade to
+-//!                         always-with-no-margin here). effort_think: loop during the think block, off for the answer.
++//!   TF_DS_LOOP_MODE       Server-side per-request gating (resolved per request in server/chat.zig, validated at
++//!                         startup here; needs TF_DS_LOOP >= 2 to matter). "" or "always" loops on every request.
++//!                         The effort tiers gate by the request's reasoning effort and loop on the whole turn
++//!                         ("high_or_unset_effort", "high_effort", "medium_effort", "low_effort") or only inside
++//!                         the think block (the same names plus "_thinking_only"). "low_confidence" (plus
++//!                         "_thinking_only") loops every thinking request and requires TF_DS_LOOP=confidence-N
++//!                         (cross-checked here); which rounds replay is then the engine's confidence gate's call.
++//!                         An unknown mode is a startup error; the pre-0139 names (auto, effort, think,
++//!                         effort_think, margin, effort_margin) are gone.
+ //!   TF_DS_LORA_BF16       "1" applies the loop LoRA through fused BF16 Tensor-Core GEMMs (port of Mikehutu 0073): A/B
+ //!                         are stored BF16 with lora_scale pre-folded into B, and one to three Tensor-Core GEMMs per site
+ //!                         replace the fp32 convert + 2x sgemm + add kernels. "0" (default) keeps the fp32 path bit-exact.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const core = @import("core");
++const lanes = @import("lanes");
+ const Config = @import("config.zig").Config;
+ const max_layers = @import("config.zig").max_layers;
+ const plan = @import("plan.zig");
+@@ -42,6 +49,8 @@ pub const EnvConfig = struct {
+     depth: usize = 1,
+     gated: bool = false, // TF_DS_LOOP=confidence-N: a looping round probes at T=1 and replays only when a row's confidence is low
+     conf_threshold: f32 = 0.9, // TF_DS_LOOP_CONFIDENCE_THRESHOLD: the gate's top-1 probability floor, in (0, 1]
++    conf_threshold_set: bool = false, // the threshold env var was set (a set-but-ungated threshold is dead config)
++    mode: ?lanes.stream.LoopMode = null, // TF_DS_LOOP_MODE, parsed at startup (null = unset or empty = the default)
+     dir: ?[]const u8 = null,
+     omega: f32 = 0.0,
+     cd_ref: CdRef = .prev,
+@@ -63,7 +72,11 @@ pub const EnvConfig = struct {
+                 cfg.depth = n + 1; // N extra passes over the baseline
+                 cfg.gated = true;
+             } else {
+-                cfg.depth = std.fmt.parseInt(usize, s, 10) catch 1;
++                // Strict: N extra passes over the baseline (0 = off, depth N + 1). An unparseable value, or
++                // one above the trained depth, fails startup rather than silently turning the loop off.
++                const n = std.fmt.parseInt(usize, s, 10) catch return error.BadLoopDepth;
++                if (n > max_depth - 1) return error.BadLoopDepth;
++                cfg.depth = n + 1;
+             }
+         }
+         if (std.c.getenv("TF_DS_LOOP_CONFIDENCE_THRESHOLD")) |v| {
+@@ -71,6 +84,7 @@ pub const EnvConfig = struct {
+             const t = std.fmt.parseFloat(f32, s) catch return error.BadConfThreshold;
+             if (!(t > 0.0) or t > 1.0) return error.BadConfThreshold; // (0, 1]; a NaN fails t > 0.0
+             cfg.conf_threshold = t;
++            cfg.conf_threshold_set = true;
+         }
+         if (std.c.getenv("TF_DS_LOOP_DIR")) |v| {
+             const s = std.mem.span(v);
+@@ -96,6 +110,22 @@ pub const EnvConfig = struct {
+             const s = std.mem.span(v);
+             cfg.lora_bf16 = std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+         }
++        if (std.c.getenv("TF_DS_LOOP_MODE")) |v| {
++            const s = std.mem.span(v);
++            if (s.len > 0) cfg.mode = lanes.stream.parseLoopMode(s) orelse return error.UnknownLoopMode;
++        }
++        // Cross-check the request-gating mode against the engine gate while the loop is on: a
++        // confidence-gated mode needs TF_DS_LOOP=confidence-N, and a threshold without the gate is
++        // dead config (a warning, not an error). With the loop off every mode is moot. The error
++        // names itself; fromEnv stays log-free at err level like the rest of its refusals.
++        if (cfg.enabled()) {
++            if (cfg.mode) |m| {
++                if (m.gated and !cfg.gated) return error.LoopModeNeedsConfidence;
++            }
++            if (cfg.conf_threshold_set and !cfg.gated) {
++                std.log.warn("dsv41-loop: TF_DS_LOOP_CONFIDENCE_THRESHOLD is set but TF_DS_LOOP is not confidence-N; the confidence gate is inactive", .{});
++            }
++        }
+         return cfg;
+     }
+ };
+@@ -357,7 +387,7 @@ pub const State = struct {
+ 
+         std.log.info(
+             "dsv41-loop: rank {d}/{d} loaded {s} (depth={d} core=[{d},{d}) lora_dtype={s} scale={d:.2} omega={d:.3} ref={s} zero={} replay={} gated={} conf_tau={d:.3} adapter={d:.1} MiB)",
+-            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, @as(f64, @floatFromInt(cfg.conf_threshold)), @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
++            .{ sp.rank, sp.world, dir, cfg.depth, st.core_start, st.core_end, if (cfg.lora_bf16) "bf16" else "fp32", st.lora_scale, cfg.omega, @tagName(cfg.cd_ref), cfg.zero, cfg.replay, cfg.gated, cfg.conf_threshold, @as(f64, @floatFromInt(st.weight_bytes)) / (1024.0 * 1024.0) },
+         );
+         return st;
+     }
+@@ -967,6 +997,8 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expectEqual(@as(usize, 1), cfg.depth);
+     try std.testing.expect(!cfg.gated);
+     try std.testing.expectEqual(@as(f32, 0.9), cfg.conf_threshold);
++    try std.testing.expect(!cfg.conf_threshold_set);
++    try std.testing.expect(cfg.mode == null);
+     try std.testing.expectEqual(@as(f32, 0.0), cfg.omega);
+     try std.testing.expectEqual(CdRef.prev, cfg.cd_ref);
+     try std.testing.expect(!cfg.zero);
+@@ -974,6 +1006,67 @@ test "loop EnvConfig defaults are disabled (stock)" {
+     try std.testing.expect(!cfg.lora_bf16);
+ }
+ 
++test "TF_DS_LOOP counts extra passes over the baseline and refuses anything else" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", null);
++    const off = try EnvConfig.fromEnv();
++    try std.testing.expect(!off.enabled()); // unset: stock
++    try std.testing.expectEqual(@as(usize, 1), off.depth);
++    setEnv("TF_DS_LOOP", "0");
++    const z = try EnvConfig.fromEnv();
++    try std.testing.expect(!z.enabled()); // zero extra passes: stock off
++    try std.testing.expectEqual(@as(usize, 1), z.depth);
++    setEnv("TF_DS_LOOP", "1"); // one extra pass: depth 2 (the old "2")
++    const d2 = try EnvConfig.fromEnv();
++    try std.testing.expect(d2.enabled());
++    try std.testing.expectEqual(@as(usize, 2), d2.depth);
++    setEnv("TF_DS_LOOP", "2");
++    try std.testing.expectEqual(@as(usize, 3), (try EnvConfig.fromEnv()).depth);
++    setEnv("TF_DS_LOOP", "3"); // the trained maximum
++    const d4 = try EnvConfig.fromEnv();
++    try std.testing.expectEqual(@as(usize, 4), d4.depth);
++    // above the trained depth, unparseable, signed, empty, or spaced: startup errors (no silent off)
++    setEnv("TF_DS_LOOP", "4");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "9");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "abc");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "-1");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", " 2");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "2 ");
++    try std.testing.expectError(error.BadLoopDepth, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", null); // leave the environment as we found it
++}
++
++test "open refuses a 2D loop split before touching the GPU" {
++    // Compile guard as well as behaviour: test builds only analyse open() when a test calls it
++    // (the exe build was the only place a type error inside open() surfaced), and the refusal
++    // must happen before the null driver/engine/arena below are ever dereferenced. The 2D path
++    // is chosen over missing-TF_DS_LOOP_DIR because the latter logs at err level, which the
++    // test runner counts as a failure.
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", null);
++    defer setEnv("TF_DS_LOOP", null);
++    var d: cuda.Driver = undefined;
++    var e: prompt.Engine = undefined;
++    var ar: prompt.Arena = undefined;
++    const result = State.open(
++        std.testing.allocator,
++        std.testing.io,
++        &d, &e, &ar,
++        &.{},
++        0,
++        .{ .rank = 0, .world = 4, .pair = 1 },
++        0,
++    );
++    try std.testing.expectError(error.Loop2DNotPortedYet, result);
++}
++
+ test "TF_DS_LOOP confidence-N gates the loop at N extra passes and refuses bad values" {
+     setEnv("TF_DS_LOOP", null);
+     setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
+@@ -1023,6 +1116,69 @@ test "TF_DS_LOOP_CONFIDENCE_THRESHOLD parses a (0, 1] floor and refuses anything
+     setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null); // leave the environment as we found it
+ }
+ 
++test "TF_DS_LOOP_MODE validates at startup and cross-checks the confidence gate" {
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", null);
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++    // unset or empty: the documented default (no mode resolved)
++    try std.testing.expect((try EnvConfig.fromEnv()).mode == null);
++    setEnv("TF_DS_LOOP_MODE", "");
++    try std.testing.expect((try EnvConfig.fromEnv()).mode == null);
++    // every documented mode parses; the gated pair says so
++    const modes = [_]struct { name: []const u8, gated: bool }{
++        .{ .name = "always", .gated = false },
++        .{ .name = "high_or_unset_effort", .gated = false },
++        .{ .name = "high_or_unset_effort_thinking_only", .gated = false },
++        .{ .name = "high_effort", .gated = false },
++        .{ .name = "high_effort_thinking_only", .gated = false },
++        .{ .name = "medium_effort", .gated = false },
++        .{ .name = "medium_effort_thinking_only", .gated = false },
++        .{ .name = "low_effort", .gated = false },
++        .{ .name = "low_effort_thinking_only", .gated = false },
++        .{ .name = "low_confidence", .gated = true },
++        .{ .name = "low_confidence_thinking_only", .gated = true },
++    };
++    for (modes) |m| {
++        setEnv("TF_DS_LOOP_MODE", m.name);
++        const cfg = try EnvConfig.fromEnv();
++        try std.testing.expect(cfg.mode != null);
++        try std.testing.expectEqual(m.gated, cfg.mode.?.gated);
++    }
++    // the pre-0139 names are gone; anything else names no policy
++    const gone = [_][]const u8{ "auto", "effort", "think", "effort_think", "margin", "effort_margin", "bogus", "ALWAYS", " always" };
++    for (gone) |name| {
++        setEnv("TF_DS_LOOP_MODE", name);
++        try std.testing.expectError(error.UnknownLoopMode, EnvConfig.fromEnv());
++    }
++    // cross-check while the loop is on: a confidence-gated mode needs TF_DS_LOOP=confidence-N
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
++    try std.testing.expectError(error.LoopModeNeedsConfidence, EnvConfig.fromEnv());
++    setEnv("TF_DS_LOOP", "confidence-1");
++    const pair = try EnvConfig.fromEnv(); // the intended pair: gated mode + gated engine
++    try std.testing.expect(pair.gated);
++    try std.testing.expect(pair.mode != null);
++    // a non-gated mode never trips the cross-check, gated or not
++    setEnv("TF_DS_LOOP", "1");
++    setEnv("TF_DS_LOOP_MODE", "always");
++    try std.testing.expect((try EnvConfig.fromEnv()).mode != null); // always + plain depth
++    setEnv("TF_DS_LOOP_MODE", "medium_effort_thinking_only");
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", "0.95"); // set but not gated: dead config, not an error
++    const warned = try EnvConfig.fromEnv();
++    try std.testing.expect(warned.mode != null);
++    try std.testing.expect(warned.conf_threshold_set);
++    // with the loop off every mode is moot: no cross-check error
++    setEnv("TF_DS_LOOP", null);
++    setEnv("TF_DS_LOOP_MODE", "low_confidence");
++    const moot = try EnvConfig.fromEnv();
++    try std.testing.expect(!moot.enabled());
++    try std.testing.expect(moot.mode != null);
++    setEnv("TF_DS_LOOP_MODE", null); // leave the environment as we found it
++    setEnv("TF_DS_LOOP_CONFIDENCE_THRESHOLD", null);
++}
++
+ test "isAllZeroF32 detects zeroed gate tensors" {
+     const z = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+     const nz = [_]u8{ 0, 0, 0, 0, 0, 0, 0x80, 0x3f };
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index cff0a2179..cecfeef7f 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -143,47 +143,52 @@ fn flag(f: Value, key: []const u8) ?bool {
+     return v.truthy();
+ }
+ 
+-fn isHighEffort(effort: ?[]const u8) bool {
+-    const e = effort orelse return false;
+-    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
+-}
+-
+-fn isLowEffort(effort: ?[]const u8) bool {
+-    const e = effort orelse return false;
+-    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
++/// The effort rank TF_DS_LOOP_MODE's effort tiers gate on: unset is -1 (only the high_or_unset family
++/// qualifies for it), none=0, minimal=1, low=2, medium=3, high=4, xhigh=5, max=6. An unrecognized effort
++/// string ranks 0: it qualifies for no tier and is not "unset" either.
++fn effortRank(effort: ?[]const u8) i32 {
++    const e = effort orelse return -1;
++    if (std.mem.eql(u8, e, "minimal")) return 1;
++    if (std.mem.eql(u8, e, "low")) return 2;
++    if (std.mem.eql(u8, e, "medium")) return 3;
++    if (std.mem.eql(u8, e, "high")) return 4;
++    if (std.mem.eql(u8, e, "xhigh")) return 5;
++    if (std.mem.eql(u8, e, "max")) return 6;
++    return 0;
+ }
+ 
+-/// Resolves per-request loop_policy (0=always, 1=off, 2=think_only, 3=margin) from TF_DS_LOOP_MODE.
++/// Resolves the per-request loop_policy (lanes.stream.LoopPolicy's u8: 0=always, 1=off, 2=think_only,
++/// 3=low_confidence, 4=low_confidence_thinking_only) from TF_DS_LOOP_MODE. Startup has already refused a
++/// mode string that names nothing (loop.zig's fromEnv validates at load), so an unknown mode here resolves
++/// defensively to off. The confidence modes loop every thinking request; the engine's confidence gate
++/// (TF_DS_LOOP=confidence-N) decides each round's depth, not this policy.
+ fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+-    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
++    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return @intFromEnum(api.LoopPolicy.always);
+     const mode = std.mem.span(raw);
+-    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
+-    if (std.mem.eql(u8, mode, "auto")) {
+-        return if (!thinking or isLowEffort(effort)) 1 else 0;
+-    }
+-    if (std.mem.eql(u8, mode, "effort")) {
+-        return if (thinking and isHighEffort(effort)) 0 else 1;
+-    }
+-    if (std.mem.eql(u8, mode, "think")) {
+-        return if (!thinking or isLowEffort(effort)) 1 else 2;
+-    }
+-    if (std.mem.eql(u8, mode, "effort_think")) {
+-        return if (thinking and isHighEffort(effort)) 2 else 1;
+-    }
+-    if (std.mem.eql(u8, mode, "margin")) {
+-        return if (!thinking or isLowEffort(effort)) 1 else 3;
+-    }
+-    if (std.mem.eql(u8, mode, "effort_margin")) {
+-        return if (thinking and isHighEffort(effort)) 3 else 1;
+-    }
+-    return 0;
++    if (mode.len == 0) return @intFromEnum(api.LoopPolicy.always);
++    const lm = api.parseLoopMode(mode) orelse return @intFromEnum(api.LoopPolicy.off);
++    // "always" loops on every request, thinking or not; every other mode gates on the think block first
++    if (lm.kind != .always and !thinking) return @intFromEnum(api.LoopPolicy.off);
++    const on = switch (lm.kind) {
++        .always => true,
++        // unset qualifies only for the or_unset family; a set effort must reach the tier
++        .high_or_unset_effort => effort == null or effortRank(effort) >= 4,
++        .high_effort => effortRank(effort) >= 4,
++        .medium_effort => effortRank(effort) >= 3,
++        .low_effort => effortRank(effort) >= 2,
++        .low_confidence => true,
++    };
++    if (!on) return @intFromEnum(api.LoopPolicy.off);
++    if (lm.think_only) return @intFromEnum(api.LoopPolicy.think_only);
++    return if (lm.kind == .low_confidence) @intFromEnum(api.LoopPolicy.low_confidence) else @intFromEnum(api.LoopPolicy.always);
+ }
+ 
+ fn loopPolicyLabel(p: u8) []const u8 {
+     return switch (p) {
+         1 => "off",
+         2 => "think",
+-        3 => "margin",
++        3 => "confidence",
++        4 => "confidence_think",
+         else => "on",
+     };
+ }
+@@ -263,7 +268,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         const budget_field = f.get("thinking_budget");
+         const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+-        if ((budget > 0 or request.loop_guard or request.loop_policy == 2) and srv.think_close.len > 0) {
++        if ((budget > 0 or request.loop_guard or request.loop_policy == 2 or request.loop_policy == 4) and srv.think_close.len > 0) {
+             if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
+             request.think_close = srv.thinkClose(request.structure != null);
+             request.think_end = srv.think_close_end;
+@@ -933,63 +938,88 @@ test "TF_DS_LOOP_MODE resolves every documented loop-policy mode" {
+     setEnv("TF_DS_LOOP_MODE", "always");
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "low"));
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
+-    // "auto": off while not thinking or at low effort, on otherwise (unset effort is not low)
+-    setEnv("TF_DS_LOOP_MODE", "auto");
++    // "high_or_unset_effort" (the old auto): off while not thinking or below high; unset qualifies
++    setEnv("TF_DS_LOOP_MODE", "high_or_unset_effort");
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "xhigh"));
+-    // "effort": on only while thinking at high, xhigh or max
+-    setEnv("TF_DS_LOOP_MODE", "effort");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "max"));
++    // "high_effort" (the old effort): on only while thinking at least high; unset does not qualify
++    setEnv("TF_DS_LOOP_MODE", "high_effort");
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "xhigh"));
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "max"));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "minimal"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
++    // "high_effort_thinking_only" (the old effort_think): think policy only at least high
++    setEnv("TF_DS_LOOP_MODE", "high_effort_thinking_only");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "max"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
+-    // "think": on only while the think block is open (thinking and not low effort)
+-    setEnv("TF_DS_LOOP_MODE", "think");
++    // "high_or_unset_effort_thinking_only" (the old think): think policy while unset or at least high
++    setEnv("TF_DS_LOOP_MODE", "high_or_unset_effort_thinking_only");
+     try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "high"));
+     try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, null));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "none"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+-    // "effort_think": think policy only at high effort, off otherwise
+-    setEnv("TF_DS_LOOP_MODE", "effort_think");
+-    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "max"));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
++    // the new medium and low tiers: the threshold steps down; unset still fails every tier gate
++    setEnv("TF_DS_LOOP_MODE", "medium_effort");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
+-    // "margin": degrades to off while not thinking or at low effort, margin policy otherwise
+-    setEnv("TF_DS_LOOP_MODE", "margin");
++    setEnv("TF_DS_LOOP_MODE", "medium_effort_thinking_only");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "xhigh"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "minimal"));
++    setEnv("TF_DS_LOOP_MODE", "low_effort");
++    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "minimal"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "none"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    setEnv("TF_DS_LOOP_MODE", "low_effort_thinking_only");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "medium"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "minimal"));
++    // an unrecognized effort string ranks below every tier (it is not "unset" either)
++    setEnv("TF_DS_LOOP_MODE", "low_effort");
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "ultra"));
++    // "low_confidence" (the old margin): every thinking request loops, engine-gated; the effort gate is gone
++    setEnv("TF_DS_LOOP_MODE", "low_confidence");
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "low"));
+     try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, null));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "medium"));
+     try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+-    // "effort_margin": margin policy only at high effort, off otherwise
+-    setEnv("TF_DS_LOOP_MODE", "effort_margin");
+-    try std.testing.expectEqual(@as(u8, 3), resolveLoopPolicy(true, "xhigh"));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "low"));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
+-    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "max"));
+-    // an unknown mode falls back to the always default; the match is exact (case and spacing)
++    // "low_confidence_thinking_only": the think-scope pair
++    setEnv("TF_DS_LOOP_MODE", "low_confidence_thinking_only");
++    try std.testing.expectEqual(@as(u8, 2), resolveLoopPolicy(true, "low"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "low"));
++    // an unknown mode resolves defensively to off (startup refuses it first); the match is exact
+     setEnv("TF_DS_LOOP_MODE", "bogus");
+-    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "high"));
+     setEnv("TF_DS_LOOP_MODE", "AUTO");
+-    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "high"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
+     setEnv("TF_DS_LOOP_MODE", " always");
+-    try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(false, "high"));
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(false, "high"));
++    // the pre-0139 names are gone: they resolve to off (startup refuses them first)
++    setEnv("TF_DS_LOOP_MODE", "auto");
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, null));
++    setEnv("TF_DS_LOOP_MODE", "margin");
++    try std.testing.expectEqual(@as(u8, 1), resolveLoopPolicy(true, "high"));
+     // an empty value also means the default
+     setEnv("TF_DS_LOOP_MODE", "");
+     try std.testing.expectEqual(@as(u8, 0), resolveLoopPolicy(true, "high"));
+     setEnv("TF_DS_LOOP_MODE", null);
+ }
+ 
+-test "the loop policy label names the four policies and falls back to on" {
++test "the loop policy label names the five policies and falls back to on" {
+     try std.testing.expectEqualStrings("on", loopPolicyLabel(0));
+     try std.testing.expectEqualStrings("off", loopPolicyLabel(1));
+     try std.testing.expectEqualStrings("think", loopPolicyLabel(2));
+-    try std.testing.expectEqualStrings("margin", loopPolicyLabel(3));
++    try std.testing.expectEqualStrings("confidence", loopPolicyLabel(3));
++    try std.testing.expectEqualStrings("confidence_think", loopPolicyLabel(4));
+     try std.testing.expectEqualStrings("on", loopPolicyLabel(255));
+ }
+-- 
+2.56.1
+
